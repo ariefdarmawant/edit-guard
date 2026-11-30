@@ -62,6 +62,10 @@ function fakeConfluence() {
       return view(id, page(id).versions.length);
     }),
     getPageVersion: vi.fn(async (id: string, n: number, _as: 'app' | 'user') => view(id, n)),
+    getVersionDetails: vi.fn(async (id: string, n: number, _as: 'app' | 'user') => {
+      const v = view(id, n);
+      return { version: v.version, message: v.message, authorId: v.authorId };
+    }),
     updatePage: vi.fn(
       async (id: string, storage: string, baseVersion: number, message: string, _as: 'user', title: string) => {
         const p = page(id);
@@ -591,9 +595,13 @@ describe('proposals', () => {
         expect(commentUpdates()).toEqual([expect.stringMatching(approvedLine)]);
       });
 
-      it('the byline: shown as approved, not as a stale proposal', async () => {
+      it('the byline: shown as approved, not as a stale proposal, reading version details and no body', async () => {
         const id = await landBehind503();
+        fake.client.getPageVersion.mockClear();
         const s = await ui.pageStatus({ pageId: PAGE });
+        expect(fake.client.getPageVersion).not.toHaveBeenCalled();
+        expect(fake.client.getVersionDetails).toHaveBeenCalledWith(PAGE, 2, 'user');
+        expect(commentUpdates()).toEqual([expect.stringMatching(approvedLine)]);
         expect(s.proposals ?? []).toEqual([]);
         expect(s.recentProposals).toEqual([expect.objectContaining({ id, status: 'approved', appliedVersion: 2 })]);
         expect((await store.getProposal(id))?.status).toBe('approved');
@@ -603,6 +611,21 @@ describe('proposals', () => {
         const id = await landBehind503();
         const out = (await actions.list_flagged_edits({})) as { proposals: Array<Record<string, unknown>> };
         expect(out.proposals).toEqual([expect.objectContaining({ proposalId: id, status: 'approved', appliedVersion: 2 })]);
+      });
+
+      it('a reader that opens the panel while Approve is writing records nothing and adds no line: one approved line (fix round 2)', async () => {
+        fake.state.actor = APPROVER;
+        const id = await propose();
+        fake.client.updateFooterComment.mockClear();
+        fake.client.updatePage.mockImplementationOnce(async (pid, storage, _base, message) => {
+          fake.page(pid).versions.push({ storage, message, authorId: APPROVER });
+          await ui.pageStatus({ pageId: PAGE }); // before the PUT's answer arrives
+          await actions.list_flagged_edits({});
+          return { newVersion: 2, authorId: APPROVER };
+        });
+        expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
+        expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2 });
+        expect(commentUpdates()).toEqual([expect.stringMatching(approvedLine)]);
       });
 
       it('a version at that number by someone else, or with another message, is not taken for the approval', async () => {
@@ -617,6 +640,33 @@ describe('proposals', () => {
         expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'declined' });
       });
     });
+
+    it('a failed read before the write answers error and gives the claim back, so the next click is not busy (fix round 2)', async () => {
+      const id = await propose();
+      fake.client.getCurrent.mockRejectedValueOnce(new ConfluenceError('page failed with HTTP 503', 503));
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toEqual({
+        status: 'error',
+        message: expect.any(String),
+      });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
+    });
+
+    it.each(['approveProposal', 'declineProposal'] as const)(
+      '%s on an expired proposal answers a clean error when the landed check cannot read the page (fix round 2)',
+      async (action) => {
+        const at = new Date(NOW - 8 * DAY).toISOString();
+        const p = await store.putProposal(
+          { id: `${PAGE}:1:00000002`, pageId: PAGE, spaceId: SPACE, baseVersion: 1, report: { ...report, level: 'wipe' }, reason: 'old', accountId: USER, at, tool: 'safe-update-page', keeps: [], keepsTotal: 0, status: 'proposed' },
+          emptied.after,
+        );
+        await store.updateProposal(p.id, { applying: { version: 2, messageHash: 'x', by: APPROVER, at } }, { expect: 'proposed' });
+        fake.client.getVersionDetails.mockRejectedValueOnce(new ConfluenceError('versions failed with HTTP 503', 503));
+        expect(await ui[action]({ proposalId: p.id }, { pageId: PAGE }, approver)).toEqual({ status: 'error', message: expect.any(String) });
+        expect((await store.getProposal(p.id))?.status).toBe('proposed');
+        expect(await store.claimRestore(`proposal:${p.id}`)).toBe(true); // given back
+      },
+    );
 
     it('answers not-permitted when the user cannot edit the page, and leaves the proposal pending', async () => {
       const id = await propose();

@@ -72,7 +72,10 @@ function fakeConfluence() {
       throw new Error('not used here');
     }),
     currentUserName: vi.fn(async (): Promise<string | undefined> => undefined),
-    getPageVersion: vi.fn(async (id: string, n: number, _as: 'app' | 'user') => view(id, n - 1)),
+    getVersionDetails: vi.fn(async (id: string, n: number, _as: 'app' | 'user') => {
+      const v = view(id, n - 1);
+      return { version: v.version, message: v.message, authorId: v.authorId };
+    }),
     pageOperations: vi.fn(async (id: string) => {
       if (!page(id).canView) return [];
       const ops = [{ operation: 'read', targetType: 'page' }];

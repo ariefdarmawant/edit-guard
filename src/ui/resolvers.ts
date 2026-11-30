@@ -60,7 +60,7 @@ export type UiClient = Pick<
   | 'createFooterComment'
   | 'updatePage'
   | 'currentUserName'
-  | 'getPageVersion'
+  | 'getVersionDetails'
 >;
 
 export type DemoPage = { title: string; body: string };
@@ -517,6 +517,22 @@ export function createUiHandlers(deps: UiDeps) {
     return p !== undefined && proposalStatus(p, now()) === 'proposed';
   }
 
+  /**
+   * Answers a click on a proposal past its 7 days, closing it as expired (or approved, when its approval
+   * landed). A failed read in that check answers a plain error: closeProposal gives its claim back.
+   */
+  async function expire(p: Proposal): Promise<ActionResult> {
+    if (p.status === 'proposed') {
+      try {
+        await closeProposal(p, 'expired', { client, store }, { timeoutMs: deps.followUpTimeoutMs });
+      } catch (e) {
+        logError('proposal-expire', { pageId: p.pageId, version: p.baseVersion }, e);
+        return { status: 'error', message: MESSAGES.error };
+      }
+    }
+    return { status: 'not-allowed', message: MESSAGES.proposalExpired };
+  }
+
   /** A pending proposal the page moved past, recorded approved when the newer version is its approval. */
   const settle = (p: Proposal, currentVersion?: number) =>
     settleApplied(p, currentVersion, { client, store }, deps.followUpTimeoutMs);
@@ -673,72 +689,80 @@ export function createUiHandlers(deps: UiDeps) {
       if (!found) return { status: 'not-found', message: MESSAGES.proposalNotFound };
       const { p } = found;
       const status = proposalStatus(p, now());
-      if (status === 'expired') {
-        if (p.status === 'proposed') await closeProposal(p, 'expired', { client, store });
-        return { status: 'not-allowed', message: MESSAGES.proposalExpired };
-      }
+      if (status === 'expired') return expire(p);
       if (status !== 'proposed') return { status: 'not-allowed', message: MESSAGES.proposalDecided };
       let decided: ProposalFollowUp | undefined;
       const claim = { id: proposalKey(p.id), pageId: p.pageId, version: p.baseVersion };
       const result = await underClaim('approve-proposal', claim, async () => {
-        const fresh = await store.getProposal(p.id);
-        if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
-        const cur = await client.getCurrent(p.pageId, 'user');
-        if (cur.version !== p.baseVersion) {
-          // An earlier approval that landed behind a lost answer is recorded approved (closeProposal).
-          const landed = await landedApproval(fresh, client);
-          if (landed !== undefined && fresh.applying) {
-            await recordApproved(fresh, landed, fresh.applying.by, store);
-            decided = { kind: 'approved', by: fresh.applying.by, version: landed };
-            return { status: 'approved', message: MESSAGES.approved(landed) };
-          }
-          await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
-          return { status: 'changed-since', message: MESSAGES.proposalStale };
-        }
-        const body = await store.getProposalBody(fresh);
-        if (body === undefined) {
-          await closeProposal(fresh, 'expired', { client, store }, { claimed: true, note: MESSAGES.proposalBodyGone });
-          return { status: 'not-allowed', message: MESSAGES.proposalBodyGone };
-        }
-        const name = await client.currentUserName().catch(() => undefined);
-        const message = approveMessage(name);
-        const expected = p.baseVersion + 1;
-        // On the record before the write, so whatever closes the proposal later can tell that this write
-        // landed even after a lost answer, with no time limit (landedApproval).
-        const marked = await store.updateProposal(
-          p.id,
-          { applying: { version: expected, messageHash: messageHash(message), by, at: new Date().toISOString() } },
-          { expect: 'proposed' },
-        );
-        if (!marked) return { status: 'conflict', message: MESSAGES.conflict };
-        await store.putWriteMarker(p.pageId, expected, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS);
-        let written: { newVersion: number };
+        // True from the page write until Confluence said it did not land: only then may a failure leave the
+        // claim held. A failure while only reading answers an error, so underClaim gives the claim back.
+        let sent = false;
         try {
-          written = await client.updatePage(p.pageId, body, p.baseVersion, message, 'user', cur.title);
-        } catch (e) {
-          if (!isNotWritten(e)) throw e; // may have landed: the claim and the marker stay
-          await store.deleteWriteMarker(p.pageId, expected).catch(() => undefined);
-          if (isRefusal(e)) throw e;
-          // The page's version says whether an edit landed in between (Confluence answers 409 or 400).
-          const latest = await client.getCurrent(p.pageId, 'user').catch(() => undefined);
-          if (latest && latest.version !== p.baseVersion) {
+          const fresh = await store.getProposal(p.id);
+          if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
+          const cur = await client.getCurrent(p.pageId, 'user');
+          if (cur.version !== p.baseVersion) {
+            // An earlier approval that landed behind a lost answer is recorded approved (closeProposal).
+            const landed = await landedApproval(fresh, client);
+            if (landed !== undefined && fresh.applying) {
+              if (await recordApproved(fresh, landed, fresh.applying.by, store)) {
+                decided = { kind: 'approved', by: fresh.applying.by, version: landed };
+              }
+              return { status: 'approved', message: MESSAGES.approved(landed) };
+            }
             await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
             return { status: 'changed-since', message: MESSAGES.proposalStale };
           }
+          const body = await store.getProposalBody(fresh);
+          if (body === undefined) {
+            await closeProposal(fresh, 'expired', { client, store }, { claimed: true, note: MESSAGES.proposalBodyGone });
+            return { status: 'not-allowed', message: MESSAGES.proposalBodyGone };
+          }
+          const name = await client.currentUserName().catch(() => undefined);
+          const message = approveMessage(name);
+          const expected = p.baseVersion + 1;
+          // On the record before the write, so whatever closes the proposal later can tell that this write
+          // landed even after a lost answer, with no time limit (landedApproval).
+          const marked = await store.updateProposal(
+            p.id,
+            { applying: { version: expected, messageHash: messageHash(message), by, at: new Date().toISOString() } },
+            { expect: 'proposed' },
+          );
+          if (!marked) return { status: 'conflict', message: MESSAGES.conflict };
+          await store.putWriteMarker(p.pageId, expected, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS);
+          let written: { newVersion: number };
+          try {
+            sent = true;
+            written = await client.updatePage(p.pageId, body, p.baseVersion, message, 'user', cur.title);
+          } catch (e) {
+            if (!isNotWritten(e)) throw e; // may have landed: the claim and the marker stay
+            sent = false;
+            await store.deleteWriteMarker(p.pageId, expected).catch(() => undefined);
+            if (isRefusal(e)) throw e;
+            // The page's version says whether an edit landed in between (Confluence answers 409 or 400).
+            const latest = await client.getCurrent(p.pageId, 'user').catch(() => undefined);
+            if (latest && latest.version !== p.baseVersion) {
+              await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
+              return { status: 'changed-since', message: MESSAGES.proposalStale };
+            }
+            logError('approve-proposal', claim, e);
+            return { status: 'error', message: e instanceof Conflict ? MESSAGES.approveNeedsApproval : MESSAGES.approveRejected };
+          }
+          const version = written.newVersion;
+          if (version !== expected) {
+            // A v2 PUT names its version, so this should not happen; keep the marker on the version written.
+            await store
+              .putWriteMarker(p.pageId, version, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS)
+              .then(() => store.deleteWriteMarker(p.pageId, expected))
+              .catch(() => undefined);
+          }
+          if (await recordApproved(fresh, version, by, store)) decided = { kind: 'approved', by, version };
+          return { status: 'approved', message: MESSAGES.approved(version) };
+        } catch (e) {
+          if (sent || isRefusal(e)) throw e;
           logError('approve-proposal', claim, e);
-          return { status: 'error', message: e instanceof Conflict ? MESSAGES.approveNeedsApproval : MESSAGES.approveRejected };
+          return { status: 'error', message: MESSAGES.error };
         }
-        const version = written.newVersion;
-        if (version !== expected) {
-          // A v2 PUT names its version, so this should not happen; keep the marker on the version written.
-          await store
-            .putWriteMarker(p.pageId, version, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS)
-            .then(() => store.deleteWriteMarker(p.pageId, expected))
-            .catch(() => undefined);
-        }
-        await recordApproved(fresh, version, by, store);
-        decided = { kind: 'approved', by, version };
-        return { status: 'approved', message: MESSAGES.approved(version) };
       });
       await proposalFollowUp(p, decided);
       return result;
@@ -755,10 +779,7 @@ export function createUiHandlers(deps: UiDeps) {
       if (!found) return { status: 'not-found', message: MESSAGES.proposalNotFound };
       const { p } = found;
       const status = proposalStatus(p, now());
-      if (status === 'expired') {
-        if (p.status === 'proposed') await closeProposal(p, 'expired', { client, store });
-        return { status: 'not-allowed', message: MESSAGES.proposalExpired };
-      }
+      if (status === 'expired') return expire(p);
       if (status !== 'proposed') return { status: 'not-allowed', message: MESSAGES.proposalDecided };
       let decided: ProposalFollowUp | undefined;
       const claim = { id: proposalKey(p.id), pageId: p.pageId, version: p.baseVersion };
@@ -780,8 +801,9 @@ export function createUiHandlers(deps: UiDeps) {
           if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
           const landed = await landedApproval(fresh, client);
           if (landed !== undefined && fresh.applying) {
-            await recordApproved(fresh, landed, fresh.applying.by, store);
-            decided = { kind: 'approved', by: fresh.applying.by, version: landed };
+            if (await recordApproved(fresh, landed, fresh.applying.by, store)) {
+              decided = { kind: 'approved', by: fresh.applying.by, version: landed };
+            }
             return { status: 'approved', message: MESSAGES.alreadyApplied(landed) };
           }
           const updated = await store.updateProposal(

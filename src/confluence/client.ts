@@ -17,6 +17,7 @@ import api, { assumeTrustedRoute, route, type Route } from '@forge/api';
  *  - v2 POST /wiki/api/v2/pages: body `{ spaceId, status, title, body { representation, value } }`, scope
  *    `write:page:confluence`; v2 GET /wiki/api/v2/spaces/{id}/pages?title=, scope `read:page:confluence`.
  *    Used by the demo pages button, as the user (scripts/seed-demo.ts makes the same two calls).
+ *  - v2 GET /wiki/api/v2/pages/{id}/versions/{n}: one version's details (number, message, authorId), no body.
  *  - v2 GET /wiki/api/v2/spaces?ids=: comma-separated space ids, `limit`; results are SpaceBulk (`id`, `key`,
  *    `name`), only spaces the user can view. Scope `read:space:confluence`.
  */
@@ -146,6 +147,31 @@ export async function getPageVersion(
   );
   check(res, `page ${pageId} v${version}`);
   return toPageVersion(pageId, (await res.json()) as PageResponse);
+}
+
+/**
+ * One version's number, message and author, without the body: v2 GET /pages/{page-id}/versions/{version-number}
+ * (operationId getPageVersionDetails, scope `read:page:confluence`, response DetailedVersion with `number`,
+ * `authorId`, `message`; openapi-v2.v3.json, read 2026-12-01) [unverified live]. A 404 throws NotFound.
+ */
+export async function getVersionDetails(
+  pageId: string,
+  version: number,
+  as: As,
+): Promise<{ version: number; message: string; authorId: string }> {
+  const res = await request(as)(route`/wiki/api/v2/pages/${pageId}/versions/${version}`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, `page ${pageId} version ${version} details`);
+  const v = (await res.json()) as { number?: unknown; message?: unknown; authorId?: unknown };
+  if (typeof v?.number !== 'number') {
+    throw new ConfluenceError(`page ${pageId} version ${version} details: response has no version number`);
+  }
+  return {
+    version: v.number,
+    message: typeof v.message === 'string' ? v.message : '',
+    authorId: typeof v.authorId === 'string' ? v.authorId : '',
+  };
 }
 
 export async function getCurrent(pageId: string, as: As): Promise<PageVersion> {

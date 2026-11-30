@@ -25,6 +25,7 @@ import {
   createPage,
   getCurrent,
   getPageVersion,
+  getVersionDetails,
   currentUserName,
   isSiteAdmin,
   pageOperations,
@@ -359,6 +360,31 @@ describe('viewPage version (proposals)', () => {
   it('leaves the version out when the response has none, rather than guessing', async () => {
     requestConfluence.mockResolvedValue(res(200, { title: 'Runbook' }));
     expect(await viewPage('1')).toEqual({ title: 'Runbook', webui: undefined });
+  });
+});
+
+describe('getVersionDetails (proposals, fix round 2)', () => {
+  it('reads one version\'s number, message and author, without the body, as the given identity', async () => {
+    requestConfluence.mockResolvedValue(
+      res(200, { number: 4, authorId: 'acct-approver', message: "Applied an AI agent's change", createdAt: '2026-12-01T00:00:00Z', minorEdit: false }),
+    );
+    expect(await getVersionDetails('98765', 4, 'user')).toEqual({ version: 4, authorId: 'acct-approver', message: "Applied an AI agent's change" });
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/pages/98765/versions/4');
+  });
+
+  it('throws NotFound on 404 and a ConfluenceError on 5xx, and refuses a response without a number', async () => {
+    requestConfluence.mockResolvedValueOnce(res(404));
+    await expect(getVersionDetails('1', 9, 'user')).rejects.toBeInstanceOf(NotFound);
+    requestConfluence.mockResolvedValueOnce(res(503));
+    await expect(getVersionDetails('1', 9, 'user')).rejects.toMatchObject({ status: 503 });
+    requestConfluence.mockResolvedValueOnce(res(200, { message: 'x' }));
+    await expect(getVersionDetails('1', 9, 'user')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+
+  it('reads an absent message or author as empty', async () => {
+    requestConfluence.mockResolvedValue(res(200, { number: 2 }));
+    expect(await getVersionDetails('1', 2, 'user')).toEqual({ version: 2, authorId: '', message: '' });
   });
 });
 

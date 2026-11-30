@@ -407,7 +407,14 @@ Replaces the write-then-revert flow of round 2 for Edit Guard's own tools. Unit-
 - Approve wrote version 28, "Applied an AI agent's change, approved by Tinkers through Edit Guard", which was not restored after 25 s. So the display name lookup and the trigger's marker skip work live.
 - The comment updated to "Update: approved by @user, now version 28."
 
-Not checked live: Decline, stale, a flag-only space, the all-spaces section, a second account.
+On 6.4.0 the same call again returned `review-pending`; since fix round 1 (6.5.0) the same caller, base version and body get their own proposal back (below).
+
+**Live on 6.5.0 (controller, 2026-12-01).**
+- A confirmed `edit-section` that removed 28% of the text was written as an ordinary edit (version 31): below the destructive threshold, as designed.
+- A confirmed `safe-update-page` to "Retired." returned `proposed` (`4554797:31:648164be`). The identical call again returned `proposed` with the same id, and nothing else was stored.
+- Decline from the space review page answered "Declined. Nothing was written, and the page stays as it is.", and the row read "Declined by <user>, just now". `list-flagged-edits` showed status `declined` with `resolvedBy` and `resolvedAt`.
+
+Not checked live: stale, a flag-only space, the all-spaces section, a second account.
 
 - **P1 Stored, not written.** A destructive change (flag or wipe, wipe-shaped changes counted as wipes, dropped macros as flags) that any of the four write tools gets with `confirm_destructive: true` and a reason is stored as a proposal; the tool answers `{ status: 'proposed', proposalId, message }` and never calls the page update (src/mcp/actions.ts `propose`). It does not read the auto-restore setting. Only a user whose page operations include `update` can propose (checked as them before anything is stored), so a viewer's agent cannot leave proposals and comments. A proposed body over 1,000,000 characters is refused as `rejected`.
 - **Storage** (src/store/proposals.ts). The record `proposal:<pageId>:<baseVersion>:<hex8>` holds page, space, base version, the damage report (counts, removed headings, excerpt), the reason, the caller, the time, the tool, the proposed body's section titles (at most 10) and a SHA-256 of the body. The body is in chunks `proposal-body:<id>:<n>` of 32,000 UTF-16 units, never splitting a surrogate pair. Forge's documented limit is 240 KiB per value and 500 characters per key (https://developer.atlassian.com/platform/forge/limits-kvs-ce/, read 2026-11-30); JSON writes a control character as six bytes, so a chunk is at most 192,000 bytes. Reassembly needs every chunk and a matching hash, else the body reads as missing. TTLs: body and slot 7 days, record and its index keys 14 days (so it can show as expired), all counted from the proposal time. The body is deleted, and the excerpt, section titles and outline cleared, when a proposal leaves `proposed`.
@@ -427,6 +434,11 @@ Not checked live: Decline, stale, a flag-only space, the all-spaces section, a s
 - The proposal record is written after its body chunks and its index keys, so a failed write never leaves a record without them.
 - A retried call after a lost reply (same user, base version and body hash) gets its own `proposed` result and id back, not `review-pending`, and no second comment.
 - The byline title reads one `inc:<pageId>:` prefix query (as before proposals), the `proposal-slot:<pageId>` key and, when a slot exists, one `proposal:<id>` record. Never a body, never the page's proposal list, no Confluence call (tested). The 10 s title load seen once on 6.4.0 is not explained by these reads [assumption: a cold start after the deploy; not measured].
+
+**Fix round 2 (review), 6.6.0 (development).** Unit-tested; not checked live.
+- The readers' check (`settleApplied`) takes the proposal's decision claim, as `closeProposal` does. While Approve or Decline holds the claim it records nothing. Every path adds the "Update: approved" comment line only when its own write recorded the approval, so the line is added once (test: a reader opens the byline and `list-flagged-edits` while Approve's PUT is in flight).
+- Approve answers a clean error and gives the claim back when only a read failed before the page write (current page, landed check, body). The claim stays only from the write until Confluence said it did not land. Approve's and Decline's expiry branches answer an error instead of throwing when the landed check cannot read the page.
+- The landed check reads the version's details only: v2 `GET /pages/{id}/versions/{n}` (operationId `getPageVersionDetails`, scope `read:page:confluence`, already granted; response `DetailedVersion`: number, authorId, message, no body; from openapi-v2.v3.json, read 2026-12-01) [unverified live].
 
 ## Product limits (for the install guide)
 

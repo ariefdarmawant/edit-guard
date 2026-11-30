@@ -56,7 +56,7 @@ export function proposalStatus(
 }
 
 export type ProposalDeps = {
-  client: Pick<typeof confluence, 'createFooterComment' | 'updateFooterComment' | 'getPageVersion'>;
+  client: Pick<typeof confluence, 'createFooterComment' | 'updateFooterComment' | 'getVersionDetails'>;
   store: IncidentStore;
 };
 
@@ -116,19 +116,19 @@ export async function releaseProposal(p: Proposal, store: IncidentStore): Promis
 /**
  * The version an approval of `p` wrote, when one landed behind a lost answer: the proposal records the
  * version, message hash and user before the write (`applying`), and that version of the page, read as the
- * user, carries that message by that user. Undefined when nothing was being applied or that version is not
+ * user (its details only, never the body), carries that message by that user. Undefined when nothing was being applied or that version is not
  * the approval's (absent, another message, another author). A failed read other than 403/404 throws, so a
  * closer never records the opposite of what happened on a guess.
  */
 export async function landedApproval(
   p: Pick<Proposal, 'pageId' | 'applying'>,
-  client: Pick<typeof confluence, 'getPageVersion'>,
+  client: Pick<typeof confluence, 'getVersionDetails'>,
 ): Promise<number | undefined> {
   const a = p.applying;
   if (!a) return undefined;
   let v;
   try {
-    v = await client.getPageVersion(p.pageId, a.version, 'user');
+    v = await client.getVersionDetails(p.pageId, a.version, 'user');
   } catch (e) {
     if (isRefusal(e)) return undefined;
     throw e;
@@ -154,17 +154,30 @@ export async function recordApproved(p: Proposal, version: number, by: string, s
 /**
  * For readers that saw a pending proposal the page moved past (the byline, the review pages,
  * list-flagged-edits): when the newer version is an approval of it that landed behind a lost answer,
- * records it approved and returns the record as it now is. Anything else is returned unchanged. Never
- * throws: a reader shows what it has.
+ * records it approved and returns the record as it now is. Under the proposal's decision claim, like
+ * closeProposal: while Approve or Decline holds it, the reader records nothing and leaves the comment line
+ * to them. The line is added only when this call recorded the approval. Anything else is returned
+ * unchanged. Never throws: a reader shows what it has.
  */
 export async function settleApplied(p: Proposal, currentVersion: number | undefined, deps: ProposalDeps, timeoutMs?: number): Promise<Proposal> {
   if (p.status !== 'proposed' || !p.applying || currentVersion === undefined || currentVersion < p.applying.version) return p;
+  const { store } = deps;
+  const claim = proposalKey(p.id);
+  let recorded: { version: number; by: string } | undefined;
   try {
-    const version = await landedApproval(p, deps.client);
-    if (version === undefined) return p;
-    const by = p.applying.by;
-    if (await recordApproved(p, version, by, deps.store)) await followUpProposal(p, { kind: 'approved', by, version }, deps, timeoutMs);
-    return (await deps.store.getProposal(p.id)) ?? p;
+    if (!(await store.claimRestore(claim))) return p;
+    try {
+      const fresh = await store.getProposal(p.id);
+      if (!fresh || fresh.status !== 'proposed' || !fresh.applying) return fresh ?? p;
+      const version = await landedApproval(fresh, deps.client);
+      if (version === undefined) return fresh;
+      const by = fresh.applying.by;
+      if (await recordApproved(fresh, version, by, store)) recorded = { version, by };
+    } finally {
+      await store.releaseRestore(claim).catch(() => undefined);
+    }
+    if (recorded) await followUpProposal(p, { kind: 'approved', ...recorded }, deps, timeoutMs);
+    return (await store.getProposal(p.id)) ?? p;
   } catch (e) {
     console.error(JSON.stringify({ action: 'proposal-settle', pageId: p.pageId, result: 'error', status: statusOf(e) }));
     return p;
