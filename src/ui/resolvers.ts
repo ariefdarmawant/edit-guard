@@ -2,18 +2,19 @@ import Resolver from '@forge/resolver';
 import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
 import { appendToComment, FOLLOW_UP_TIMEOUT_MS } from '../guard/comment-update';
-import { markerFor } from '../guard/markers';
 import { followUpLine, type FollowUp, type ProposalFollowUp } from '../guard/notify';
 import {
   APPROVE_MARKER_TTL_SECONDS,
-  APPROVE_PREFIX,
   approveMessage,
   closeProposal,
   followUpProposal,
+  landedApproval,
   PROPOSAL_ID,
   proposalKey,
   proposalStatus,
+  recordApproved,
   releaseProposal,
+  settleApplied,
 } from '../guard/proposals';
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
 import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
@@ -23,6 +24,7 @@ import {
   type Incident,
   type IncidentStatus,
   type IncidentStore,
+  messageHash,
   type ResolvedSettings,
   type SpaceSettings,
 } from '../store/incidents';
@@ -58,6 +60,7 @@ export type UiClient = Pick<
   | 'createFooterComment'
   | 'updatePage'
   | 'currentUserName'
+  | 'getPageVersion'
 >;
 
 export type DemoPage = { title: string; body: string };
@@ -269,6 +272,8 @@ export const MESSAGES = {
   proposalBodyGone:
     'Edit Guard can no longer read the proposed change, so nothing was written. Ask the agent to propose it again.',
   proposalDecided: 'This proposal was already decided, so there is nothing to do.',
+  alreadyApplied: (version: number) =>
+    `The agent's change was already applied as version ${version}, so there is nothing to decline.`,
   approveRejected:
     'Confluence refused the change, so nothing was written. Ask the agent to read the page again and propose it again.',
   approveNeedsApproval:
@@ -492,7 +497,10 @@ export function createUiHandlers(deps: UiDeps) {
   }
 
   /** Proposal rows of pages the user can view, with their edit right on those still open. */
-  async function proposalRows(items: Array<{ item: Proposal; view: PageView }>): Promise<ProposalRow[]> {
+  async function proposalRows(listed: Array<{ item: Proposal; view: PageView }>): Promise<ProposalRow[]> {
+    const items = await Promise.all(
+      listed.map(async ({ item, view }) => ({ item: await settle(item, view.version), view })),
+    );
     const rows = items.map(({ item, view }) => toProposalRow(item, view, now()));
     const isOpen = (k: number) => items[k].item.status === 'proposed' && OPEN_PROPOSAL.has(rows[k].status);
     const open = [...new Set(rows.filter((_r, k) => isOpen(k)).map((r) => r.pageId))];
@@ -509,16 +517,9 @@ export function createUiHandlers(deps: UiDeps) {
     return p !== undefined && proposalStatus(p, now()) === 'proposed';
   }
 
-  /** Records an approval whose write landed: who, when and the version; frees the page. */
-  async function recordApproved(p: Proposal, version: number, by: string): Promise<void> {
-    const out = await store.updateProposal(
-      p.id,
-      { status: 'approved', appliedVersion: version, resolvedBy: by, resolvedAt: new Date().toISOString() },
-      { expect: 'proposed' },
-    );
-    if (!out) logAction({ action: 'approve-not-recorded', pageId: p.pageId, version, result: 'error' });
-    await releaseProposal(p, store);
-  }
+  /** A pending proposal the page moved past, recorded approved when the newer version is its approval. */
+  const settle = (p: Proposal, currentVersion?: number) =>
+    settleApplied(p, currentVersion, { client, store }, deps.followUpTimeoutMs);
 
   /** Incidents of a page for the panel, and the byline title, from Edit Guard's records only. */
   async function statusOf(pageId: string): Promise<PageStatus> {
@@ -625,7 +626,8 @@ export function createUiHandlers(deps: UiDeps) {
     async pageStatus({ pageId }: { pageId: string }): Promise<PageStatus> {
       const view = await client.viewPage(pageId);
       if (!view) return { open: [] };
-      const [status, all] = await Promise.all([statusOf(pageId), store.proposalsForPage(pageId)]);
+      const [status, listed] = await Promise.all([statusOf(pageId), store.proposalsForPage(pageId)]);
+      const all = await Promise.all(listed.map((p) => settle(p, view.version)));
       const rows = all.map((p) => toProposalRow(p, view, now()));
       // Still waiting in the records: a stale one here is one the page moved past, which only Decline closes.
       const open = rows.filter((r, k) => all[k].status === 'proposed' && OPEN_PROPOSAL.has(r.status));
@@ -683,14 +685,12 @@ export function createUiHandlers(deps: UiDeps) {
         if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
         const cur = await client.getCurrent(p.pageId, 'user');
         if (cur.version !== p.baseVersion) {
-          // This approval's own write, landed behind a lost response: its version carries the marker.
-          if (cur.version === p.baseVersion + 1 && cur.message.startsWith(APPROVE_PREFIX)) {
-            const m = await markerFor(store, p.pageId, cur.version, cur.message);
-            if (m?.accountId && m.accountId === cur.authorId) {
-              await recordApproved(fresh, cur.version, m.accountId);
-              decided = { kind: 'approved', by: m.accountId, version: cur.version };
-              return { status: 'approved', message: MESSAGES.approved(cur.version) };
-            }
+          // An earlier approval that landed behind a lost answer is recorded approved (closeProposal).
+          const landed = await landedApproval(fresh, client);
+          if (landed !== undefined && fresh.applying) {
+            await recordApproved(fresh, landed, fresh.applying.by, store);
+            decided = { kind: 'approved', by: fresh.applying.by, version: landed };
+            return { status: 'approved', message: MESSAGES.approved(landed) };
           }
           await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
           return { status: 'changed-since', message: MESSAGES.proposalStale };
@@ -703,6 +703,14 @@ export function createUiHandlers(deps: UiDeps) {
         const name = await client.currentUserName().catch(() => undefined);
         const message = approveMessage(name);
         const expected = p.baseVersion + 1;
+        // On the record before the write, so whatever closes the proposal later can tell that this write
+        // landed even after a lost answer, with no time limit (landedApproval).
+        const marked = await store.updateProposal(
+          p.id,
+          { applying: { version: expected, messageHash: messageHash(message), by, at: new Date().toISOString() } },
+          { expect: 'proposed' },
+        );
+        if (!marked) return { status: 'conflict', message: MESSAGES.conflict };
         await store.putWriteMarker(p.pageId, expected, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS);
         let written: { newVersion: number };
         try {
@@ -728,7 +736,7 @@ export function createUiHandlers(deps: UiDeps) {
             .then(() => store.deleteWriteMarker(p.pageId, expected))
             .catch(() => undefined);
         }
-        await recordApproved(fresh, version, by);
+        await recordApproved(fresh, version, by, store);
         decided = { kind: 'approved', by, version };
         return { status: 'approved', message: MESSAGES.approved(version) };
       });
@@ -766,6 +774,16 @@ export function createUiHandlers(deps: UiDeps) {
             return { status: 'error', message: MESSAGES.error };
           }
           if (!allowed) return { status: 'not-permitted', message: MESSAGES.noEditRight };
+          // An approval that landed behind a lost answer: the page holds the agent's change, so it is
+          // recorded approved, never declined.
+          const fresh = await store.getProposal(p.id);
+          if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
+          const landed = await landedApproval(fresh, client);
+          if (landed !== undefined && fresh.applying) {
+            await recordApproved(fresh, landed, fresh.applying.by, store);
+            decided = { kind: 'approved', by: fresh.applying.by, version: landed };
+            return { status: 'approved', message: MESSAGES.alreadyApplied(landed) };
+          }
           const updated = await store.updateProposal(
             p.id,
             { status: 'declined', resolvedBy: by, resolvedAt: new Date().toISOString() },

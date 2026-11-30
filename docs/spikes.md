@@ -396,7 +396,18 @@ Live on 6.2.0 after the owner approved the upgrade (install on major 6):
 
 Deployed twice from the same commit: 6.3.0 and 6.4.0 hold the same code (a verbose rerun of a deploy whose first attempt failed with a transient BundlerError also went through). Major version 6, no scope change, so no install upgrade or approval is needed.
 
-Replaces the write-then-revert flow of round 2 for Edit Guard's own tools. Unit-tested (test/actions.test.ts "proposals", test/resolvers.test.ts, test/incidents.test.ts "ProposalStore", test/notify.test.ts, test/copy.test.ts, test/on-update.test.ts); **not checked live yet** (no site access for the implementer; the controller's checks go here).
+Replaces the write-then-revert flow of round 2 for Edit Guard's own tools. Unit-tested (test/actions.test.ts "proposals", test/resolvers.test.ts, test/incidents.test.ts "ProposalStore", test/notify.test.ts, test/copy.test.ts, test/on-update.test.ts).
+
+**Live on 6.4.0 (controller, 2026-12-01).** On the spike runbook at version 27:
+- `safe-update-page` to "Retired." was refused with the proposal hint.
+- Confirmed with a reason, it returned `proposed` (id `4554797:27:137f7d03`), and no new version was written.
+- The same call again returned `review-pending`.
+- `list-flagged-edits` showed the proposal with status `proposed` and `agentReason { text, note }`.
+- The byline read "Edit Guard: 3 risky edits, 1 proposed change". The card showed "An AI agent proposes a change", "Nothing has been changed on the page", the reason "(not checked)", the removed sections, "It would leave no sections.", Approve and Decline.
+- Approve wrote version 28, "Applied an AI agent's change, approved by Tinkers through Edit Guard", which was not restored after 25 s. So the display name lookup and the trigger's marker skip work live.
+- The comment updated to "Update: approved by @user, now version 28."
+
+Not checked live: Decline, stale, a flag-only space, the all-spaces section, a second account.
 
 - **P1 Stored, not written.** A destructive change (flag or wipe, wipe-shaped changes counted as wipes, dropped macros as flags) that any of the four write tools gets with `confirm_destructive: true` and a reason is stored as a proposal; the tool answers `{ status: 'proposed', proposalId, message }` and never calls the page update (src/mcp/actions.ts `propose`). It does not read the auto-restore setting. Only a user whose page operations include `update` can propose (checked as them before anything is stored), so a viewer's agent cannot leave proposals and comments. A proposed body over 1,000,000 characters is refused as `rejected`.
 - **Storage** (src/store/proposals.ts). The record `proposal:<pageId>:<baseVersion>:<hex8>` holds page, space, base version, the damage report (counts, removed headings, excerpt), the reason, the caller, the time, the tool, the proposed body's section titles (at most 10) and a SHA-256 of the body. The body is in chunks `proposal-body:<id>:<n>` of 32,000 UTF-16 units, never splitting a surrogate pair. Forge's documented limit is 240 KiB per value and 500 characters per key (https://developer.atlassian.com/platform/forge/limits-kvs-ce/, read 2026-11-30); JSON writes a control character as six bytes, so a chunk is at most 192,000 bytes. Reassembly needs every chunk and a matching hash, else the body reads as missing. TTLs: body and slot 7 days, record and its index keys 14 days (so it can show as expired), all counted from the proposal time. The body is deleted, and the excerpt, section titles and outline cleared, when a proposal leaves `proposed`.
@@ -409,6 +420,13 @@ Replaces the write-then-revert flow of round 2 for Edit Guard's own tools. Unit-
 - **Removed**: agent intents (`agent-intent:` keys, the trigger's intent branch, the agent exemption from the restore cap, the agent wording in incident comments), `held-for-review`, `AGENT_CONFIRMED_MESSAGE`. Incidents with `agentReason` recorded before this version still display as before.
 - **UI**: byline cards (src/ui/proposal-card.tsx) with Approve and Decline for people who can edit the page (as-user page operations), "Edit Guard: 1 proposed change" in the byline title (from the slot, no Confluence call), recent proposal decisions under "Recent decisions"; the space page and all-spaces page list proposals above the edits.
 - **Scopes**: unchanged.
+
+**Fix round 1 (review), 6.5.0 (development).** Unit-tested; not checked live.
+- An approval that landed behind a 5xx or timeout is no longer recorded the opposite way. Before the PUT the record stores `applying { version, messageHash, by, at }`. Every closer records `approved` (with the comment's approved line) when that version of the page, read as the user, carries that message by that user: Approve's next click, Decline, `closeProposal` when the agent proposes again, and the readers' staleness check (byline, review pages, `list-flagged-edits`). This works without the 1 h write marker. A failed read other than 403/404 refuses the close instead of guessing.
+- The slot records when it was taken. A slot whose proposal record is not there yet is taken over only after 120 s (`PROPOSAL_SLOT_GRACE_MS`), so a concurrent call still storing its body keeps it.
+- The proposal record is written after its body chunks and its index keys, so a failed write never leaves a record without them.
+- A retried call after a lost reply (same user, base version and body hash) gets its own `proposed` result and id back, not `review-pending`, and no second comment.
+- The byline title reads one `inc:<pageId>:` prefix query (as before proposals), the `proposal-slot:<pageId>` key and, when a slot exists, one `proposal:<id>` record. Never a body, never the page's proposal list, no Confluence call (tested). The 10 s title load seen once on 6.4.0 is not explained by these reads [assumption: a cold start after the deploy; not measured].
 
 ## Product limits (for the install guide)
 

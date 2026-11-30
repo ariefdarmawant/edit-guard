@@ -21,6 +21,7 @@ import {
   type McpDeps,
 } from '../src/mcp/actions';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
+import { PROPOSAL_SLOT_GRACE_MS } from '../src/store/proposals';
 
 const fixture = (name: string, side: 'before' | 'after'): string =>
   readFileSync(new URL(`./fixtures/${name}.${side}.xml`, import.meta.url), 'utf8');
@@ -340,6 +341,29 @@ describe('proposals', () => {
       expect(fake.client.updatePage).not.toHaveBeenCalled();
     });
 
+    it('answers a retried call (same caller, base version and body) with its own proposal, not review-pending', async () => {
+      const id = await propose();
+      expect(await actions.safe_update_page(confirmed(), caller)).toEqual({ status: 'proposed', proposalId: id, message: PROPOSED_MESSAGE });
+      expect(await store.proposalsForPage(PAGE)).toHaveLength(1);
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+      // Another user's agent with the same body is still refused.
+      expect(await actions.safe_update_page(confirmed(), { accountId: 'acct-other' })).toMatchObject({ status: 'review-pending' });
+    });
+
+    it('does not take over a slot another call just took and has not stored yet; does after the grace period', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        await store.takeProposalSlot(PAGE, `${PAGE}:1:0000beef`); // a concurrent call, before its putProposal
+        expect(await actions.safe_update_page(confirmed(), caller)).toMatchObject({ status: 'review-pending' });
+        expect(await store.proposalsForPage(PAGE)).toEqual([]);
+        expect(await store.pendingProposalId(PAGE)).toBe(`${PAGE}:1:0000beef`);
+        vi.setSystemTime(Date.now() + PROPOSAL_SLOT_GRACE_MS + 1000);
+        await propose();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('refuses a second confirmed change while one is pending, and writes nothing', async () => {
       await propose();
       for (let k = 0; k < 3; k++) {
@@ -526,9 +550,72 @@ describe('proposals', () => {
       expect((await store.getProposal(id))?.status).toBe('proposed');
       expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'busy' });
       await store.releaseRestore(`proposal:${id}`); // the claim's TTL ends
+      await store.deleteWriteMarker(PAGE, 2); // the marker's hour is over: the record alone must say it landed
       expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
       expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER });
       expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
+    });
+
+    describe('an approval that landed behind a 503 is recorded approved by whoever closes the proposal next (fix round 1)', () => {
+      const landBehind503 = async () => {
+        fake.state.actor = APPROVER;
+        const id = await propose();
+        fake.client.updatePage.mockImplementationOnce(async (pid, storage, _base, message) => {
+          fake.page(pid).versions.push({ storage, message, authorId: APPROVER });
+          throw new ConfluenceError('update failed with HTTP 503', 503);
+        });
+        expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'error' });
+        expect(await store.getProposal(id)).toMatchObject({ status: 'proposed', applying: { version: 2, by: APPROVER } });
+        await store.releaseRestore(`proposal:${id}`); // the claim's TTL ends
+        await store.deleteWriteMarker(PAGE, 2); // and the marker's hour
+        fake.client.updateFooterComment.mockClear();
+        return id;
+      };
+      const approvedLine = new RegExp(`<p>Update: approved by <ac:link><ri:user ri:account-id="${APPROVER}" /></ac:link>, now version 2\\.</p>$`);
+
+      it('Decline: records approved, writes nothing, and the comment says approved', async () => {
+        const id = await landBehind503();
+        const out = await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, { accountId: 'acct-someone' });
+        expect(out).toEqual({ status: 'approved', message: "The agent's change was already applied as version 2, so there is nothing to decline." });
+        expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER });
+        expect(commentUpdates()).toEqual([expect.stringMatching(approvedLine)]);
+        expect(commentUpdates().join('')).not.toMatch(/declined|could not be applied/);
+        expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
+      });
+
+      it('a new proposal on the page: the old one is recorded approved, not stale', async () => {
+        const id = await landBehind503();
+        fake.page(PAGE).versions.push({ storage: emptied.before, message: '', authorId: 'acct-human' }); // v3: put back by hand
+        await propose(confirmed(emptied.after, 3));
+        expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER });
+        expect(commentUpdates()).toEqual([expect.stringMatching(approvedLine)]);
+      });
+
+      it('the byline: shown as approved, not as a stale proposal', async () => {
+        const id = await landBehind503();
+        const s = await ui.pageStatus({ pageId: PAGE });
+        expect(s.proposals ?? []).toEqual([]);
+        expect(s.recentProposals).toEqual([expect.objectContaining({ id, status: 'approved', appliedVersion: 2 })]);
+        expect((await store.getProposal(id))?.status).toBe('approved');
+      });
+
+      it('list-flagged-edits: shown as approved', async () => {
+        const id = await landBehind503();
+        const out = (await actions.list_flagged_edits({})) as { proposals: Array<Record<string, unknown>> };
+        expect(out.proposals).toEqual([expect.objectContaining({ proposalId: id, status: 'approved', appliedVersion: 2 })]);
+      });
+
+      it('a version at that number by someone else, or with another message, is not taken for the approval', async () => {
+        fake.state.actor = APPROVER;
+        const id = await propose();
+        fake.client.updatePage.mockImplementationOnce(async (pid) => {
+          fake.page(pid).versions.push({ storage: '<p>someone</p>', message: '', authorId: 'acct-human' });
+          throw new ConfluenceError('update failed with HTTP 503', 503);
+        });
+        await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver);
+        await store.releaseRestore(`proposal:${id}`);
+        expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'declined' });
+      });
     });
 
     it('answers not-permitted when the user cannot edit the page, and leaves the proposal pending', async () => {

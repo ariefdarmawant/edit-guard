@@ -1,6 +1,6 @@
 import type * as confluence from '../confluence/client';
-import { ConfluenceError } from '../confluence/client';
-import type { IncidentStore, SpaceSettings } from '../store/incidents';
+import { ConfluenceError, isRefusal } from '../confluence/client';
+import { messageHash, type IncidentStore, type SpaceSettings } from '../store/incidents';
 import { PROPOSAL_WINDOW_SECONDS, type Proposal, type ProposalStatus } from '../store/proposals';
 import { appendToComment, FOLLOW_UP_TIMEOUT_MS } from './comment-update';
 import { proposalCommentBody, proposalFollowUpLine, type ProposalFollowUp } from './notify';
@@ -56,7 +56,7 @@ export function proposalStatus(
 }
 
 export type ProposalDeps = {
-  client: Pick<typeof confluence, 'createFooterComment' | 'updateFooterComment'>;
+  client: Pick<typeof confluence, 'createFooterComment' | 'updateFooterComment' | 'getPageVersion'>;
   store: IncidentStore;
 };
 
@@ -114,10 +114,69 @@ export async function releaseProposal(p: Proposal, store: IncidentStore): Promis
 }
 
 /**
+ * The version an approval of `p` wrote, when one landed behind a lost answer: the proposal records the
+ * version, message hash and user before the write (`applying`), and that version of the page, read as the
+ * user, carries that message by that user. Undefined when nothing was being applied or that version is not
+ * the approval's (absent, another message, another author). A failed read other than 403/404 throws, so a
+ * closer never records the opposite of what happened on a guess.
+ */
+export async function landedApproval(
+  p: Pick<Proposal, 'pageId' | 'applying'>,
+  client: Pick<typeof confluence, 'getPageVersion'>,
+): Promise<number | undefined> {
+  const a = p.applying;
+  if (!a) return undefined;
+  let v;
+  try {
+    v = await client.getPageVersion(p.pageId, a.version, 'user');
+  } catch (e) {
+    if (isRefusal(e)) return undefined;
+    throw e;
+  }
+  return messageHash(v.message) === a.messageHash && v.authorId === a.by ? a.version : undefined;
+}
+
+/**
+ * Records an approval whose write landed: status, version, who and when; frees the page. False when the
+ * proposal was no longer pending (someone recorded it meanwhile). The caller adds the comment line.
+ */
+export async function recordApproved(p: Proposal, version: number, by: string, store: IncidentStore): Promise<boolean> {
+  const out = await store.updateProposal(
+    p.id,
+    { status: 'approved', appliedVersion: version, resolvedBy: by, resolvedAt: new Date().toISOString() },
+    { expect: 'proposed' },
+  );
+  if (!out) console.log(JSON.stringify({ action: 'approve-not-recorded', pageId: p.pageId, version, result: 'conflict' }));
+  await releaseProposal(p, store);
+  return Boolean(out);
+}
+
+/**
+ * For readers that saw a pending proposal the page moved past (the byline, the review pages,
+ * list-flagged-edits): when the newer version is an approval of it that landed behind a lost answer,
+ * records it approved and returns the record as it now is. Anything else is returned unchanged. Never
+ * throws: a reader shows what it has.
+ */
+export async function settleApplied(p: Proposal, currentVersion: number | undefined, deps: ProposalDeps, timeoutMs?: number): Promise<Proposal> {
+  if (p.status !== 'proposed' || !p.applying || currentVersion === undefined || currentVersion < p.applying.version) return p;
+  try {
+    const version = await landedApproval(p, deps.client);
+    if (version === undefined) return p;
+    const by = p.applying.by;
+    if (await recordApproved(p, version, by, deps.store)) await followUpProposal(p, { kind: 'approved', by, version }, deps, timeoutMs);
+    return (await deps.store.getProposal(p.id)) ?? p;
+  } catch (e) {
+    console.error(JSON.stringify({ action: 'proposal-settle', pageId: p.pageId, result: 'error', status: statusOf(e) }));
+    return p;
+  }
+}
+
+/**
  * Closes a pending proposal that can no longer be applied: `stale` (the page moved past its base version)
  * or `expired` (the window passed, or its body can no longer be read). Under the proposal's decision
  * claim (taken here unless the caller holds it, `claimed`), so it never overwrites an approval in flight:
- * false when the claim is held elsewhere or the proposal is no longer pending. A stale one gets its
+ * false when the claim is held elsewhere or the proposal is no longer pending. An approval of it that
+ * landed behind a lost answer is recorded `approved` instead (landedApproval). A stale one gets its
  * comment line.
  */
 export async function closeProposal(
@@ -130,19 +189,29 @@ export async function closeProposal(
   const claim = proposalKey(p.id);
   if (!opts.claimed && !(await store.claimRestore(claim))) return false;
   let closed: Proposal | undefined | false;
+  let approved: { version: number; by: string } | undefined;
   try {
-    closed = await store.updateProposal(
-      p.id,
-      { status, resolvedAt: new Date().toISOString(), ...(opts.note ? { note: opts.note } : {}) },
-      { expect: 'proposed' },
-    );
+    const fresh = (await store.getProposal(p.id)) ?? p;
+    const version = fresh.status === 'proposed' ? await landedApproval(fresh, deps.client) : undefined;
+    if (version !== undefined && fresh.applying) {
+      approved = { version, by: fresh.applying.by };
+      closed = (await recordApproved(fresh, version, approved.by, store)) ? fresh : false;
+    } else {
+      closed = await store.updateProposal(
+        p.id,
+        { status, resolvedAt: new Date().toISOString(), ...(opts.note ? { note: opts.note } : {}) },
+        { expect: 'proposed' },
+      );
+    }
   } finally {
     if (!opts.claimed) await store.releaseRestore(claim).catch(() => undefined);
   }
   // Still free the page when someone else closed it but left the slot (a crash between their steps).
   if (closed === false && (await store.getProposal(p.id))?.status === 'proposed') return false;
   await releaseProposal(p, store);
-  console.log(JSON.stringify({ action: `proposal-${status}`, pageId: p.pageId, version: p.baseVersion, result: closed ? 'ok' : 'already-closed' }));
-  if (closed && status === 'stale') await followUpProposal(p, { kind: 'stale' }, deps, opts.timeoutMs);
+  const result = approved ? 'approved' : closed ? 'ok' : 'already-closed';
+  console.log(JSON.stringify({ action: `proposal-${status}`, pageId: p.pageId, version: p.baseVersion, result }));
+  if (closed && approved) await followUpProposal(p, { kind: 'approved', ...approved }, deps, opts.timeoutMs);
+  else if (closed && status === 'stale') await followUpProposal(p, { kind: 'stale' }, deps, opts.timeoutMs);
   return true;
 }

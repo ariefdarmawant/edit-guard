@@ -13,8 +13,11 @@ import type { DamageReport } from '../score/damage';
  *   proposal-body:<id>:<n>                          chunk n of the proposed body, PROPOSAL_WINDOW_SECONDS
  *   proposal-space:<spaceId>:<invertedEpochMs>:<id> index of a space, value = id, record TTL
  *   proposal-recent:<invertedEpochMs>:<id>          index of every space, value = id, record TTL
- *   proposal-slot:<pageId>                          { id, expiresAt }: the one pending proposal of a page,
- *                                                   FAIL_IF_EXISTS, PROPOSAL_WINDOW_SECONDS
+ *   proposal-slot:<pageId>                          { id, takenAt, expiresAt }: the one pending proposal of
+ *                                                   a page, FAIL_IF_EXISTS, PROPOSAL_WINDOW_SECONDS
+ *
+ * Write order: body chunks, index keys, then the record. A record is therefore never read without its
+ * body and index keys; a failed write leaves at most keys that point to nothing, which every read skips.
  *
  * Limits (developer.atlassian.com/platform/forge/limits-kvs-ce/, read 2026-11-30): a value is at most
  * 240 KiB, a key at most 500 characters. A chunk of PROPOSAL_CHUNK_CHARS UTF-16 units is at most 6 bytes per
@@ -59,9 +62,17 @@ export type Proposal = {
   /** When it was approved, declined, or found stale or expired (ISO time). */
   resolvedAt?: string;
   note?: string;
+  /**
+   * Set right before an approval's page write: the version it will create, a SHA-256 of its exact version
+   * message and the approving user. A write that may have landed (5xx, timeout) is found by these later,
+   * whatever closes the proposal next, without the hour-long write marker.
+   */
+  applying?: ProposalApplying;
 };
 
-export type NewProposal = Omit<Proposal, 'chunks' | 'bodyHash' | 'bodyChars'>;
+export type ProposalApplying = { version: number; messageHash: string; by: string; at: string };
+
+export type NewProposal = Omit<Proposal, 'chunks' | 'bodyHash' | 'bodyChars' | 'applying'>;
 export type ProposalPage = { proposals: Proposal[]; cursor?: string };
 
 /** A proposal waits this long for a person; its body and the page's slot expire then. */
@@ -70,6 +81,11 @@ export const PROPOSAL_WINDOW_SECONDS = 7 * 86_400;
 export const PROPOSAL_RECORD_TTL_SECONDS = 14 * 86_400;
 /** Characters per body chunk (see the limits above). */
 export const PROPOSAL_CHUNK_CHARS = 32_000;
+/**
+ * A slot whose proposal record is not there yet may belong to a call still storing its body: it is only
+ * taken over once it is this old. Storing even a 1,000,000-character body is a few KVS writes.
+ */
+export const PROPOSAL_SLOT_GRACE_MS = 120_000;
 const MIN_TTL_SECONDS = 60;
 const QUERY_PAGE = 100;
 
@@ -97,6 +113,8 @@ export interface ProposalStore {
   takeProposalSlot(pageId: string, id: string): Promise<string | undefined>;
   /** The id holding the page's slot, if any. */
   pendingProposalId(pageId: string): Promise<string | undefined>;
+  /** The page's slot: who holds it and when it was taken (epoch ms). */
+  proposalSlot(pageId: string): Promise<{ id: string; takenAt: number } | undefined>;
   /** Gives the slot back, only when `id` holds it. */
   releaseProposalSlot(pageId: string, id: string): Promise<void>;
 }
@@ -106,6 +124,8 @@ const IMMUTABLE: ReadonlyArray<keyof Proposal> = [
 ];
 
 const hashOf = (body: string) => createHash('sha256').update(body, 'utf8').digest('hex');
+/** The hash a proposal keeps of its body, to recognise a retried call that proposes the same change. */
+export const proposalBodyHash = hashOf;
 
 function epochOf(p: Pick<Proposal, 'id' | 'at'>): number {
   const t = Date.parse(p.at);
@@ -154,7 +174,13 @@ function stored(p: NewProposal, body: string, chunks: number): Proposal {
   return { ...p, chunks, bodyHash: hashOf(body), bodyChars: body.length };
 }
 
-type Slot = { id: string; expiresAt: number };
+type Slot = { id: string; takenAt?: number; expiresAt: number };
+const newSlot = (id: string): Slot => {
+  const takenAt = Date.now();
+  return { id, takenAt, expiresAt: takenAt + PROPOSAL_WINDOW_SECONDS * 1000 };
+};
+/** A slot written before takenAt existed counts as taken a full window before it expires. */
+const takenAtOf = (s: Slot) => s.takenAt ?? s.expiresAt - PROPOSAL_WINDOW_SECONDS * 1000;
 
 /** In memory, for tests. Times are not expired here: callers decide what a proposal's age means. */
 export function createMemoryProposals(): ProposalStore {
@@ -208,11 +234,15 @@ export function createMemoryProposals(): ProposalStore {
     async takeProposalSlot(pageId, id) {
       const held = live(pageId);
       if (held) return held.id;
-      slots.set(pageId, { id, expiresAt: Date.now() + PROPOSAL_WINDOW_SECONDS * 1000 });
+      slots.set(pageId, newSlot(id));
       return undefined;
     },
     async pendingProposalId(pageId) {
       return live(pageId)?.id;
+    },
+    async proposalSlot(pageId) {
+      const s = live(pageId);
+      return s && { id: s.id, takenAt: takenAtOf(s) };
     },
     async releaseProposalSlot(pageId, id) {
       if (slots.get(pageId)?.id === id) slots.delete(pageId);
@@ -256,14 +286,14 @@ export function createKvsProposals(): ProposalStore {
       const rec = stored(p, body, chunks.length);
       const bodyTtl = seconds(ttlFrom(rec, PROPOSAL_WINDOW_SECONDS));
       await Promise.all(chunks.map((c, n) => kvs.set(chunkKey(rec.id, n), c, { ttl: bodyTtl })));
-      // The record after the body: a record is only ever read with every chunk already written.
       const ttl = seconds(ttlFrom(rec, PROPOSAL_RECORD_TTL_SECONDS));
-      await kvs.set(recordKey(rec.id), rec, { ttl });
       await Promise.all(
         [`${spacePrefix(rec.spaceId)}${inverted(rec)}:${rec.id}`, `${RECENT_PREFIX}${inverted(rec)}:${rec.id}`].map((k) =>
           kvs.set(k, rec.id, { ttl }),
         ),
       );
+      // Last: a record exists only with its whole body and its index keys written.
+      await kvs.set(recordKey(rec.id), rec, { ttl });
       return rec;
     },
     getProposal: get,
@@ -302,11 +332,10 @@ export function createKvsProposals(): ProposalStore {
       // Twice at most: once more after clearing a slot KVS has not deleted past its expiry.
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await kvs.set(
-            slotKey(pageId),
-            { id, expiresAt: Date.now() + PROPOSAL_WINDOW_SECONDS * 1000 } satisfies Slot,
-            { keyPolicy: 'FAIL_IF_EXISTS', ttl: seconds(PROPOSAL_WINDOW_SECONDS) },
-          );
+          await kvs.set(slotKey(pageId), newSlot(id), {
+            keyPolicy: 'FAIL_IF_EXISTS',
+            ttl: seconds(PROPOSAL_WINDOW_SECONDS),
+          });
           return undefined;
         } catch (e) {
           // As claimRestore: decide by re-reading, not by the error code.
@@ -321,6 +350,10 @@ export function createKvsProposals(): ProposalStore {
     async pendingProposalId(pageId) {
       const s = await kvs.get<Slot>(slotKey(pageId));
       return s && typeof s.expiresAt === 'number' && s.expiresAt > Date.now() ? s.id : undefined;
+    },
+    async proposalSlot(pageId) {
+      const s = await kvs.get<Slot>(slotKey(pageId));
+      return s && typeof s.expiresAt === 'number' && s.expiresAt > Date.now() ? { id: s.id, takenAt: takenAtOf(s) } : undefined;
     },
     async releaseProposalSlot(pageId, id) {
       if ((await kvs.get<Slot>(slotKey(pageId)))?.id === id) await kvs.delete(slotKey(pageId));

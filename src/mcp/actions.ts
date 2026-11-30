@@ -3,10 +3,17 @@ import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
 import { lossSummary } from '../score/summary';
 import { scoreEdit, wipeShaped, type DamageReport } from '../score/damage';
-import { closeProposal, notifyProposal, proposalStatus } from '../guard/proposals';
+import { closeProposal, notifyProposal, proposalStatus, settleApplied } from '../guard/proposals';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
-import { chunkBody, type NewProposal, type Proposal, type ProposalStatus } from '../store/proposals';
+import {
+  chunkBody,
+  proposalBodyHash,
+  PROPOSAL_SLOT_GRACE_MS,
+  type NewProposal,
+  type Proposal,
+  type ProposalStatus,
+} from '../store/proposals';
 import { createUiHandlers, type UiClient } from '../ui/resolvers';
 import { listViewable, listViewableItems } from '../ui/viewable';
 import {
@@ -638,9 +645,14 @@ export function createMcpActions(deps: McpDeps) {
   /**
    * Stores a confirmed destructive change as a proposal; never writes the page. Only for a user who may edit
    * the page (checked as them), so nobody's agent can leave proposals and comments on a page they cannot
-   * change. One proposal per page waits at a time (the store's slot): a pending one answers review-pending,
-   * while one that can no longer be applied (expired, or the page moved past its base version) is closed
-   * first and the new one takes its place. The page comment mentions the calling user.
+   * change. One proposal per page waits at a time (the store's slot):
+   * - a pending one answers review-pending, unless it is this same call again (same user, base version and
+   *   body, a retry after a lost answer), which gets its own proposal back;
+   * - one that can no longer be applied (expired, or the page moved past its base version) is closed first
+   *   and the new one takes its place;
+   * - a slot whose record is missing is taken over only after PROPOSAL_SLOT_GRACE_MS, since a concurrent
+   *   call may still be storing it.
+   * The page comment mentions the calling user.
    */
   async function propose(
     req: {
@@ -683,10 +695,21 @@ export function createMcpActions(deps: McpDeps) {
       if (holder !== undefined) {
         const held = await store.getProposal(holder);
         const status = held && proposalStatus(held, now(), req.version);
-        if (status === 'proposed') return pending();
+        if (held && status === 'proposed') {
+          const same =
+            held.accountId === accountId && held.baseVersion === baseVersion && held.bodyHash === proposalBodyHash(storage);
+          if (!same) return pending();
+          line('proposed-again');
+          return { status: 'proposed', proposalId: held.id, message: MESSAGES.proposed };
+        }
         if (held?.status === 'proposed') {
           if (!(await closeProposal(held, status === 'expired' ? 'expired' : 'stale', { client, store }))) return pending();
         } else {
+          if (!held) {
+            // No record yet: a concurrent call may still be storing it.
+            const slot = await store.proposalSlot(pageId);
+            if (slot?.id === holder && Date.now() - slot.takenAt < PROPOSAL_SLOT_GRACE_MS) return pending();
+          }
           // Its record is gone or decided, but the slot was left behind.
           await store.releaseProposalSlot(pageId, holder);
         }
@@ -893,7 +916,11 @@ export function createMcpActions(deps: McpDeps) {
         ),
       ]);
       edits = found.items.map(({ incident, view }) => toFlaggedEdit(incident, view.title));
-      proposals = proposed.items.map(({ item, view }) => toFlaggedProposal(item, view, now()));
+      proposals = await Promise.all(
+        proposed.items.map(async ({ item, view }) =>
+          toFlaggedProposal(await settleApplied(item, view.version, { client, store }), view, now()),
+        ),
+      );
       more = found.more || proposed.more;
       reads = found.reads + proposed.reads;
     } catch (e) {

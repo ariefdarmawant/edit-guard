@@ -851,6 +851,27 @@ describe('ProposalStore on KVS: chunks, TTLs, integrity', () => {
     expect(await store.pendingProposalId('p1')).toBe('p1:4:bbbbbbbb');
   });
 
+  it('writes the record last, so a failed index write leaves no record without its keys (fix round 1)', async () => {
+    const { kvs } = await import('@forge/kvs');
+    const real = kvs.set.bind(kvs);
+    const spy = vi.spyOn(kvs, 'set').mockImplementation((async (k: string, v: unknown, o?: unknown) => {
+      if (k.startsWith('proposal-space:')) throw new Error('kvs down');
+      return real(k, v, o as never);
+    }) as typeof kvs.set);
+    await expect(createKvsStore().putProposal(newProposal(), '<p/>')).rejects.toThrow('kvs down');
+    expect([...data.keys()].filter((k) => k.startsWith('proposal:'))).toEqual([]);
+    spy.mockRestore();
+  });
+
+  it('remembers when the slot was taken', async () => {
+    const store = createKvsStore();
+    const before = Date.now();
+    await store.takeProposalSlot('p1', 'p1:4:aaaaaaaa');
+    const slot = await store.proposalSlot('p1');
+    expect(slot?.id).toBe('p1:4:aaaaaaaa');
+    expect(slot?.takenAt).toBeGreaterThanOrEqual(before);
+  });
+
   it('rethrows a storage failure when taking the slot that is not a held slot', async () => {
     const { kvs } = await import('@forge/kvs');
     const spy = vi.spyOn(kvs, 'set').mockRejectedValueOnce(new Error('kvs down'));

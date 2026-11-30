@@ -72,6 +72,7 @@ function fakeConfluence() {
       throw new Error('not used here');
     }),
     currentUserName: vi.fn(async (): Promise<string | undefined> => undefined),
+    getPageVersion: vi.fn(async (id: string, n: number, _as: 'app' | 'user') => view(id, n - 1)),
     pageOperations: vi.fn(async (id: string) => {
       if (!page(id).canView) return [];
       const ops = [{ operation: 'read', targetType: 'page' }];
@@ -1386,6 +1387,18 @@ describe('pageStatus and the byline title: proposals', () => {
     await store.put(incident({ version: 1 }));
     expect((await ui.pageTitle(onPage)).title).toBe('Edit Guard: 1 risky edit, 1 proposed change');
     expect(fake.client.viewPage).not.toHaveBeenCalled();
+  });
+
+  it('the title reads the slot and one record, never a body or the page list of proposals (fix round 1)', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    const body = vi.spyOn(store, 'getProposalBody');
+    const all = vi.spyOn(store, 'proposalsForPage');
+    const one = vi.spyOn(store, 'getProposal');
+    await ui.pageTitle(onPage);
+    expect(body).not.toHaveBeenCalled();
+    expect(all).not.toHaveBeenCalled();
+    expect(one).toHaveBeenCalledTimes(1);
   });
 
   it('bylineTitle leaves out an expired proposal', async () => {
