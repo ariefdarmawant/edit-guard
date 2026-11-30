@@ -46,8 +46,8 @@ export type StorageAnalysis = {
 export type ContentStructure = {
   images: string[];
   /**
-   * Each table's blocks (cell text, nested tables included), whether each is a header cell (in its first
-   * row, or a th), and its images.
+   * Each table's blocks (cell text, nested tables included), whether each is a header cell (a th, or in
+   * the first row of a table with more than one row), and its images.
    */
   tables: Array<{ blocks: string[]; header: boolean[]; images: string[] }>;
   /** Signature of every content-bearing macro, nested ones included. */
@@ -101,8 +101,9 @@ type OpenStructure = {
   imageStart: number;
   /** Tables: rows opened directly in it so far. */
   rows: number;
-  /** Tables: indices in `blocks` of its header cells (first row, or th). */
-  headerBlocks: Set<number>;
+  /** Tables: indices in `blocks` of the cells in its first row, and of its th cells. */
+  firstRowBlocks: Set<number>;
+  thBlocks: Set<number>;
 };
 
 // Targets of an ac:link that lead to other content. ri:user (a mention) and ri:attachment do not.
@@ -179,7 +180,11 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
         const inside = blocks.slice(o.blockStart);
         content.tables.push({
           blocks: inside,
-          header: inside.map((_, k) => o.headerBlocks.has(o.blockStart + k)),
+          // The first row is a header row only when the table has more rows: a one-row table is all data,
+          // unless its cells are th.
+          header: inside.map(
+            (_, k) => o.thBlocks.has(o.blockStart + k) || (o.rows >= 2 && o.firstRowBlocks.has(o.blockStart + k)),
+          ),
           images: content.images.slice(o.imageStart),
         });
         fill();
@@ -218,7 +223,8 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     blockStart: blocks.length,
     imageStart: content.images.length,
     rows: 0,
-    headerBlocks: new Set<number>(),
+    firstRowBlocks: new Set<number>(),
+    thBlocks: new Set<number>(),
   });
   // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
   let headingStart = -1;
@@ -236,7 +242,9 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     for (const t of openTables) tableBlocks[t].push(blocks.length);
     const th = thOwners[thOwners.length - 1];
     for (const o of open) {
-      if (o.kind === 'table' && (o.rows <= 1 || th === o)) o.headerBlocks.add(blocks.length);
+      if (o.kind !== 'table') continue;
+      if (o.rows <= 1) o.firstRowBlocks.add(blocks.length);
+      if (th === o) o.thBlocks.add(blocks.length);
     }
     fill();
     blocks.push(block);

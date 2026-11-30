@@ -890,3 +890,31 @@ describe('round 2 fix round 3: linear table matching, header rows, emptied check
     });
   });
 });
+
+describe('round 2 fix round 4: a one-row table has no header row', () => {
+  const prose = '<p>' + 'Runbook step text that matters a lot here. '.repeat(100) + '</p>';
+  const row = (...cells: string[]) => `<table><tbody><tr>${cells.map((c) => `<td>${c}</td>`).join('')}</tr></tbody></table>`;
+  const kv = (k: string, v: string) =>
+    `<table><tbody><tr><th>Owner</th><th>Status</th></tr><tr><td>${k}</td><td>${v}</td></tr></tbody></table>`;
+
+  it.each(['normal', 'strict'] as const)('keeps an unchanged one-row table when the prose is deleted: flag, not stub, %s', (s) => {
+    for (const t of [row('Owner', 'Payments'), row('a', 'b'), row('Owner', 'Payments', 'Region', 'EU')]) {
+      const report = scoreEdit(prose + t, t, s);
+      expect(report.level).toBe('flag');
+      expect(report.stub).toBeUndefined();
+    }
+    // A cell edited in a one-row table of two cells: half survive, still kept (regress R5).
+    expect(scoreEdit(prose + row('Owner', 'Payments'), row('Owner', 'Billing'), s)).toMatchObject({ level: 'flag' });
+    expect(scoreEdit(prose + row('Owner', 'Payments'), row('Owner', 'Billing'), s).stub).toBeUndefined();
+  });
+
+  it.each(['normal', 'strict'] as const)('still needs a data cell in a table with a header row, %s', (s) => {
+    const junk = 'lorem ipsum filler '.repeat(20);
+    const ten = Array.from({ length: 10 }, (_, i) => kv(`team${i}`, `state${i}`)).join('');
+    expect(scoreEdit(prose + ten, kv(junk, 'y') + kv('p', 'q'), s).level).toBe('wipe'); // H4
+    expect(scoreEdit(prose + kv('team', 'ok'), kv(junk, 'y'), s).level).toBe('wipe'); // H5
+    // A one-row table of th cells is all header: it alone keeps nothing.
+    const thRow = '<table><tbody><tr><th>Owner</th><th>Status</th></tr></tbody></table>';
+    expect(scoreEdit(prose + thRow, thRow + `<p>${junk}</p>`.repeat(1), s).level).not.toBe('ignore');
+  });
+});

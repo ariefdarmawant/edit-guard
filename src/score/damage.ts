@@ -170,9 +170,10 @@ function kept(before: string[], after: string[]): number {
  * How many tables of `after` are a table of `before` that survived. Tables are told apart by their
  * identifying cells: text that sits in exactly one before-table (a cell shared by several, such as "N/A",
  * identifies none). A before-table survives in an after-table when at least half of its identifying
- * cells are there and at least one of them is not a header cell (first row or th), so a reused header row
- * alone keeps nothing. A table with no text survives as a table with no text and the same images. Each
- * before-table is matched once. Linear in the size of both: one index, one pass per after-table.
+ * cells are there and at least one of them is not a header cell (a th, or the first row of a table with
+ * more rows), so a reused header row alone keeps nothing. A table with no text survives as a table with
+ * no text and the same images. Each before-table is matched once. Linear in the size of both: one index,
+ * one pass per after-table.
  */
 function keptTables(before: ContentStructure['tables'], after: ContentStructure['tables']): number {
   if (after.length === 0) return 0;
