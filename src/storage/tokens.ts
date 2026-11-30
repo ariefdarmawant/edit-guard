@@ -39,8 +39,9 @@ export const INLINE = new Set([
   'ac:plain-text-link-body', 'ac:inline-comment-marker', 'ac:emoticon',
 ]);
 
-// Elements whose text is configuration or bookkeeping, not page content.
-export const NON_CONTENT = new Set(['ac:parameter', 'ac:task-id', 'ac:task-uuid', 'ac:task-status']);
+// Elements whose text is configuration or bookkeeping, not page content. An ac:placeholder holds the
+// editor's prompt text ("Type here"), which readers of the page never see.
+export const NON_CONTENT = new Set(['ac:parameter', 'ac:task-id', 'ac:task-uuid', 'ac:task-status', 'ac:placeholder']);
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0',

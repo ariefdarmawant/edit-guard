@@ -18,6 +18,11 @@ export type DamageReport = {
    * chars. Page content, like the excerpt. Absent on incidents recorded before it existed.
    */
   removedHeadings?: string[];
+  /**
+   * Set when the edit would be a wipe but left a short note (STUB_MIN_CHARS to STUB_MAX_CHARS visible
+   * characters): scored `flag` instead, never restored automatically, and always commented on.
+   */
+  stub?: true;
 };
 
 type Sensitivity = 'normal' | 'strict';
@@ -26,8 +31,13 @@ type Sensitivity = 'normal' | 'strict';
 // earlier on every axis.
 /** Below this much text a page is a stub: emptying it is no wipe, and its text ratio is noise. */
 const WIPE_MIN_BEFORE_CHARS = 40;
-/** Removing this share of the text with no image, table or macro left is a wipe, restored automatically. */
+/** Removing this share of the text, with little content-bearing structure left, is a wipe. */
 const WIPE_RATIO = 0.9;
+/**
+ * A wipe keeps at most this share of the before-version's content-bearing structure (images, tables and
+ * macros with content, src/score/stats.ts): one leftover element does not save a page that had many.
+ */
+const WIPE_RETAINED_STRUCTURE = 0.1;
 /** A lost table or image is a real loss once this share of the text went with it. */
 const STRUCTURE_LOSS_WITH_TEXT_RATIO = 0.25;
 /** Removing this share of the text flags on its own, whatever else changed. */
@@ -53,12 +63,12 @@ const SECTION_LOSS: Record<Sensitivity, ReadonlyArray<{ headings: number; textRa
 };
 const EXCERPT_MAX = 200;
 /**
- * An after-version with this much visible text, no more, that links elsewhere reads as a move or retirement
- * stub ("Moved to <link>"), never a wipe. Below the minimum it says nothing a person could act on, so an
- * empty or one-letter link cannot shield a wipe.
+ * A wipe that leaves this much visible text, no more, reads as a short note ("Moved to <link>", "Retired,
+ * ask the payments team"), so it is flagged for a person, never restored automatically. Below the minimum
+ * it says nothing a person could act on, so a stray letter cannot shield a wipe.
  */
-const MOVE_STUB_MIN_CHARS = 5;
-const MOVE_STUB_MAX_CHARS = 300;
+const STUB_MIN_CHARS = 5;
+const STUB_MAX_CHARS = 300;
 const REMOVED_HEADINGS_MAX = 5;
 const HEADING_MAX = 80;
 
@@ -141,6 +151,11 @@ function tableLoss(a: StorageAnalysis, b: StorageAnalysis): number {
   return withWords + Math.min(dropped - withWords, wordless);
 }
 
+/** How many items of `after` have a counterpart in `before` (multiset match). */
+function kept(before: string[], after: string[]): number {
+  return after.length - removed(after, before).length;
+}
+
 /** Largest block of `before` that has no remaining counterpart in `after`. */
 function largestRemovedBlock(before: string[], after: string[]): string {
   let largest = '';
@@ -169,12 +184,18 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     lost.images + lost.tables + lost.macros + lost.headings + lost.links * LINK_LOSS_WEIGHT,
   );
 
-  // Nothing left at all (no text, image, table or macro) after a page that had text or structure.
-  const emptiedAfter =
-    b.stats.textChars === 0 && b.stats.images === 0 && b.stats.tables === 0 && b.stats.macros === 0;
+  const ca = a.content;
+  const cb = b.content;
+  const structureBefore = ca.images + ca.tables + ca.macros.length;
+  const structureAfter = cb.images + cb.tables + cb.macros.length;
+  const retained = Math.min(ca.images, cb.images) + Math.min(ca.tables, cb.tables) + kept(ca.macros, cb.macros);
+  // A macro that shows content from elsewhere and was not on the page before (an include, a Jira macro):
+  // the page may have moved there, so it can flag but is never a wipe. A new panel's text is page text.
+  const addedFromElsewhere = removed(cb.fromElsewhere, ca.fromElsewhere).length > 0;
+  // Nothing left that carries content, after a page that had text or structure.
+  const emptiedAfter = b.stats.textChars === 0 && structureAfter === 0;
   // Headings and links alone do not count: emptying a "<h2>TBD</h2>" stub is not a wipe.
-  const hadContent =
-    a.stats.textChars >= WIPE_MIN_BEFORE_CHARS || a.stats.images + a.stats.tables + a.stats.macros > 0;
+  const hadContent = a.stats.textChars >= WIPE_MIN_BEFORE_CHARS || structureBefore > 0;
   // Below the same 40-char floor a text ratio is noise: a stub that shrinks is not a risky edit.
   const substantialText = a.stats.textChars >= WIPE_MIN_BEFORE_CHARS;
   const lostAllImages = a.stats.images >= LOST_ALL_IMAGES_MIN && b.stats.images === 0;
@@ -182,24 +203,23 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   const sectionsLost = SECTION_LOSS[sensitivity].some(
     (r) => lost.headings >= r.headings && textRemovedRatio >= r.textRatio,
   );
+  const lostCode = cb.codeBlocks < ca.codeBlocks;
 
-  // "Moved to <link>" or "Retired, see <link>": a person may well mean it, so it is flagged for review
-  // but never restored automatically.
-  const moveStub =
-    b.outboundLinks > 0 && b.stats.textChars >= MOVE_STUB_MIN_CHARS && b.stats.textChars <= MOVE_STUB_MAX_CHARS;
+  const wipeShaped =
+    hadContent &&
+    (emptiedAfter ||
+      (substantialText &&
+        textRemovedRatio >= WIPE_RATIO &&
+        retained <= WIPE_RETAINED_STRUCTURE * structureBefore &&
+        !addedFromElsewhere));
+  // A short note left in place of the page: a person may well mean it, so it is flagged, not restored.
+  const stub = wipeShaped && b.stats.textChars >= STUB_MIN_CHARS && b.stats.textChars <= STUB_MAX_CHARS;
 
   let level: Level = 'ignore';
-  if (
-    (emptiedAfter && hadContent) ||
-    (a.stats.textChars >= WIPE_MIN_BEFORE_CHARS &&
-      textRemovedRatio >= WIPE_RATIO &&
-      b.stats.images === 0 &&
-      b.stats.tables === 0 &&
-      // Replacing a page with an include or excerpt-include macro is a normal edit; it can still flag.
-      b.stats.macros === 0)
-  ) {
-    level = moveStub ? 'flag' : 'wipe';
+  if (wipeShaped) {
+    level = stub ? 'flag' : 'wipe';
   } else if (
+    lostCode ||
     lostAllImages ||
     lostAllTables ||
     (substantialText && textRemovedRatio >= FLAG_RATIO[sensitivity]) ||
@@ -218,5 +238,6 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     removedHeadings: removed(a.headings, b.headings)
       .slice(0, REMOVED_HEADINGS_MAX)
       .map((h) => h.slice(0, HEADING_MAX)),
+    ...(stub ? { stub: true as const } : {}),
   };
 }

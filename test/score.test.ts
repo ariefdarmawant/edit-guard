@@ -70,8 +70,13 @@ describe('scoreEdit levels', () => {
     expect(score(name).level).toBe('flag');
   });
 
-  it.each(['body-emptied', 'ninety-five-percent-removed'])('%s is wipe', (name) => {
-    expect(score(name).level).toBe('wipe');
+  it('body-emptied is wipe', () => {
+    expect(score('body-emptied').level).toBe('wipe');
+  });
+
+  it('ninety-five-percent-removed is a flag marked stub: it leaves a short note of 65 characters (C3)', () => {
+    const report = score('ninety-five-percent-removed');
+    expect(report).toMatchObject({ level: 'flag', stub: true });
   });
 
   it('keeps section-rewrite at ignore under strict', () => {
@@ -235,7 +240,7 @@ describe('scoreEdit performance', () => {
       `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[SELECT * FROM jobs WHERE id = ${i};]]></ac:plain-text-body></ac:structured-macro>\n`;
     let before = '';
     for (let i = 0; before.length < 4_500_000; i++) before += section(i);
-    const emptied = '<p>Page cleared.</p>';
+    const emptied = '<p />';
     const halved = before.split('\n').filter((_, n) => n % 2 === 0).join('\n');
     expect(before.length).toBeGreaterThanOrEqual(4_500_000);
 
@@ -267,17 +272,24 @@ describe('scoreEdit: move and retirement stubs (A3)', () => {
     ['a link with one character of text', '<p><a href="https://x.example">x</a></p>'],
     ['a same-page anchor', '<p>.<a href="#">x</a></p>'],
     ['a mailto link', '<p>x<a href="mailto:a@b.c">m</a></p>'],
-    ['a mailto link with more text', '<p>Ask the payments team: <a href="mailto:pay@example.com">mail us</a></p>'],
-    ['a tel link', '<p>Call <a href="tel:+15550100">on-call</a></p>'],
     ['zero-width spaces as entities and an empty link', '<p>&#8203;&#8203;&#8203;&#8203;&#8203;<a href="https://x.example"></a></p>'],
     ['zero-width characters and an empty link', '<p>\u200b\u200c\u200d\ufeff\u200b\u2060<a href="https://x.example"></a></p>'],
     ['hex zero-width entities and an empty link', '<p>&#x200B;&#x200b;&#xFEFF;&#x200D;&#x200C;<a href="https://x.example"></a></p>'],
+  ])('still wipes a page emptied to %s, under 5 visible characters (fix round 1, finding 3)', (_name, after) => {
+    expect(scoreEdit(runbook, after, 'normal').level).toBe('wipe');
+  });
+
+  // Round 2 (C3) changed these from wipe to flag: 5 to 300 visible characters left is a short note,
+  // with or without a link that leads elsewhere.
+  it.each([
+    ['a mailto link with more text', '<p>Ask the payments team: <a href="mailto:pay@example.com">mail us</a></p>'],
+    ['a tel link', '<p>Call <a href="tel:+15550100">on-call</a></p>'],
     ['a mailto ri:url link', '<p>Mail us <ac:link><ri:url ri:value="mailto:a@b.c" /><ac:plain-text-link-body><![CDATA[here]]></ac:plain-text-link-body></ac:link></p>'],
     ['a tel ri:url link', '<p>Call us <ac:link><ri:url ri:value="tel:+15550100" /></ac:link></p>'],
     ['an anchor ri:url link', '<p>Read on <ac:link><ri:url ri:value="#steps" /></ac:link></p>'],
     ['an encoded mailto href', '<p>Mail us <a href="&#109;ailto:a@b.c">here</a></p>'],
-  ])('still wipes a page emptied to %s (fix round 1, finding 3)', (_name, after) => {
-    expect(scoreEdit(runbook, after, 'normal').level).toBe('wipe');
+  ])('flags as a short note a page emptied to %s (C3)', (_name, after) => {
+    expect(scoreEdit(runbook, after, 'normal')).toMatchObject({ level: 'flag', stub: true });
   });
 
   it('flags a stub that links to a web page through ri:url', () => {
@@ -305,10 +317,13 @@ describe('scoreEdit: move and retirement stubs (A3)', () => {
     expect(scoreEdit(images, stub, 'normal').level).toBe('flag');
   });
 
-  it('still wipes when the only link left points inside the page or at a person', () => {
-    expect(scoreEdit(runbook, '<p>See <a href="#top">top</a></p>', 'normal').level).toBe('wipe');
+  it('wipes when under 5 visible characters are left, whatever the link points at', () => {
     expect(scoreEdit(runbook, '<p>Ask <ac:link><ri:user ri:account-id="abc" /></ac:link></p>', 'normal').level).toBe('wipe');
-    expect(scoreEdit(runbook, '<p><ac:link ac:anchor="steps"><ac:plain-text-link-body><![CDATA[steps]]></ac:plain-text-link-body></ac:link></p>', 'normal').level).toBe('wipe');
+  });
+
+  it('flags as a short note 5 or more visible characters left with an anchor link (C3, was wipe)', () => {
+    expect(scoreEdit(runbook, '<p>See <a href="#top">top</a></p>', 'normal').level).toBe('flag');
+    expect(scoreEdit(runbook, '<p><ac:link ac:anchor="steps"><ac:plain-text-link-body><![CDATA[steps]]></ac:plain-text-link-body></ac:link></p>', 'normal').level).toBe('flag');
   });
 
   it('still wipes when the text left with the link is not short', () => {
@@ -588,5 +603,111 @@ describe('scoreEdit: noise cut (N1), on the demo pages', () => {
       // Customer communication alone: about 12.5%.
       expect(scoreEdit(runbook, withoutSections('Customer communication'), 'strict').level).toBe('ignore');
     });
+  });
+});
+
+describe('round 2: the wipe rule (C2), short notes (C3), placeholders (C4), code blocks (C5)', () => {
+  const levels = ['normal', 'strict'] as const;
+  const prose = '<p>' + 'Settlement runs nightly and pages on-call when it fails. '.repeat(4) + '</p>';
+  const runbook = fixture('ninety-five-percent-removed', 'before');
+  const long = '<p>' + 'Settlement runs nightly and pages on-call when it fails. '.repeat(120) + '</p>';
+  const jira = (key: string) =>
+    `<ac:structured-macro ac:name="jira" ac:schema-version="1" ac:macro-id="m-${key}"><ac:parameter ac:name="server">System JIRA</ac:parameter><ac:parameter ac:name="key">${key}</ac:parameter></ac:structured-macro>`;
+  const emptyInfo = '<ac:structured-macro ac:name="info" ac:schema-version="1"><ac:rich-text-body><p /></ac:rich-text-body></ac:structured-macro>';
+  const emptyTable = '<table><tbody><tr><td><p /></td><td><p>&nbsp;</p></td></tr></tbody></table>';
+  const image = '<ac:image><ri:attachment ri:filename="diagram.png" /></ac:image>';
+  const include =
+    '<ac:structured-macro ac:name="include" ac:schema-version="1"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Shared runbook" /></ac:link></ac:parameter></ac:structured-macro>';
+  const code = (body: string, name = 'code') =>
+    `<ac:structured-macro ac:name="${name}" ac:schema-version="1"><ac:parameter ac:name="language">bash</ac:parameter><ac:plain-text-body><![CDATA[${body}]]></ac:plain-text-body></ac:structured-macro>`;
+
+  describe.each(levels)('%s', (s) => {
+    it('wipes a page emptied down to one empty info panel', () => {
+      expect(scoreEdit(runbook, emptyInfo, s).level).toBe('wipe');
+    });
+
+    it('wipes a page emptied down to one empty table', () => {
+      expect(scoreEdit(runbook, emptyTable, s).level).toBe('wipe');
+    });
+
+    it('wipes a page with 12 Jira macros cut down to one of them', () => {
+      const keys = Array.from({ length: 12 }, (_, n) => `PAY-${n + 1}`);
+      expect(scoreEdit(prose + keys.map(jira).join(''), jira('PAY-1'), s).level).toBe('wipe');
+    });
+
+    it('flags, not wipes, a page of text and one image with the text deleted and the image kept', () => {
+      expect(scoreEdit(prose + image, image, s).level).toBe('flag');
+    });
+
+    it('flags, not wipes, a page with 3 macros that keeps 1', () => {
+      expect(scoreEdit(prose + jira('A-1') + jira('A-2') + jira('A-3'), jira('A-2'), s).level).toBe('flag');
+    });
+
+    it('flags, not wipes, a page replaced by a new include macro', () => {
+      expect(scoreEdit(prose, include, s).level).toBe('flag');
+      expect(scoreEdit(runbook, include, s).level).toBe('flag');
+    });
+
+    it('flags, not wipes, a page whose one kept Jira macro now names another issue', () => {
+      // A Jira macro the before did not have brings content from elsewhere, like an include.
+      expect(scoreEdit(prose + jira('B-1'), jira('B-2'), s).level).toBe('flag');
+    });
+
+    it('still wipes when a new panel with a few characters is added to the emptied page', () => {
+      const panel = '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>x</p></ac:rich-text-body></ac:structured-macro>';
+      expect(scoreEdit(runbook, panel, s).level).toBe('wipe');
+    });
+
+    it('scores a wipe that leaves a short note (5 to 300 visible characters) as a flag marked stub', () => {
+      for (const [before, after] of [
+        [runbook, '<p>Being rewritten, back soon.</p>'],
+        [runbook, '<p>Moved to <ac:link><ri:page ri:content-title="New" /></ac:link></p>'],
+        [runbook, '<p>Mail us</p>'],
+        [long, '<p>' + 'x'.repeat(300) + '</p>'],
+      ]) {
+        const report = scoreEdit(before, after, s);
+        expect(report.level).toBe('flag');
+        expect(report.stub).toBe(true);
+      }
+    });
+
+    it('still wipes when fewer than 5 or more than 300 visible characters are left, and marks no stub', () => {
+      for (const [before, after] of [
+        [runbook, '<p>TBD</p>'],
+        [runbook, '<p />'],
+        [long, '<p>' + 'x'.repeat(301) + '</p>'],
+      ]) {
+        const report = scoreEdit(before, after, s);
+        expect(report.level).toBe('wipe');
+        expect(report.stub).toBeUndefined();
+      }
+    });
+
+    it('does not mark an ordinary flag as a stub', () => {
+      expect(score('half-deleted', s).stub).toBeUndefined();
+    });
+
+    it('counts text moved into placeholders as removed', () => {
+      const hidden = `<p><ac:placeholder>${'Settlement runs nightly and pages on-call. '.repeat(30)}</ac:placeholder></p>`;
+      expect(scoreEdit(runbook, hidden, s).level).toBe('wipe');
+    });
+
+    it('flags removing a code or noformat block that had content', () => {
+      for (const name of ['code', 'noformat']) {
+        const block = code('kubectl rollout restart deploy/payments-api', name);
+        expect(scoreEdit(runbook + block, runbook, s).level).toBe('flag');
+        // Emptied in place counts the same.
+        expect(scoreEdit(runbook + block, runbook + code('', name), s).level).toBe('flag');
+      }
+    });
+
+    it('does not flag removing an empty code block, or editing one', () => {
+      expect(scoreEdit(runbook + code(''), runbook, s).level).toBe('ignore');
+      expect(scoreEdit(runbook + code('make test'), runbook + code('make check'), s).level).toBe('ignore');
+    });
+  });
+
+  it('does not count placeholder text as page text', () => {
+    expect(storageStats('<p><ac:placeholder>Type your notes here</ac:placeholder></p>').textChars).toBe(0);
   });
 });

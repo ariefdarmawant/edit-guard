@@ -27,12 +27,55 @@ export type StorageAnalysis = {
    * attachments do not count.
    */
   outboundLinks: number;
+  /** What on the page carries content besides its text (see ContentStructure). */
+  content: ContentStructure;
+};
+
+/**
+ * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts). Every image
+ * counts. A table counts when it holds text, an image or a content-bearing macro. A macro counts when its
+ * body holds any of those, or when it has no body and is not a body macro (BODY_MACROS): a Jira, include
+ * or children macro shows content from elsewhere. An empty panel, an empty code block and an empty table
+ * do not count. Decorative macros never count.
+ */
+export type ContentStructure = {
+  images: number;
+  tables: number;
+  /** Signature (name and parameters) of each content-bearing macro, nested ones included. */
+  macros: string[];
+  /** Signatures of the content-bearing macros with no body: their content comes from elsewhere. */
+  fromElsewhere: string[];
+  /** Code and noformat macros whose body has text. */
+  codeBlocks: number;
 };
 
 // Macros that only decorate or navigate the page (a table of contents, an anchor, a status lozenge).
 // They are neither content nor structure: a page left with only these is empty, and removing them is
 // no loss. Emoticons (ac:emoticon) are never counted anywhere, so they need no entry.
-const DECORATIVE_MACROS = new Set(['toc', 'anchor', 'status']);
+export const DECORATIVE_MACROS = new Set(['toc', 'anchor', 'status']);
+
+/** Macros whose content is their body: without a body, or with an empty one, they show nothing. */
+const BODY_MACROS = new Set([
+  'info', 'note', 'warning', 'tip', 'panel', 'expand', 'code', 'noformat', 'section', 'column', 'excerpt', 'details',
+]);
+const CODE_MACROS = new Set(['code', 'noformat']);
+
+/** A table or macro still open during the scan, with what has been seen inside it so far. */
+type OpenStructure = {
+  kind: 'table' | 'macro';
+  /** Macro name, lower case. */
+  name: string;
+  /** Holds text, an image or a content-bearing macro. */
+  filled: boolean;
+  /** A macro with an ac:rich-text-body or ac:plain-text-body of its own. */
+  hasBody: boolean;
+  /** Raw markup of the macro's own parameters, for its signature. */
+  params: string;
+  /** Start of the macro's own ac:parameter being read, or -1. */
+  paramStart: number;
+  /** Index in `blocks` of the first block inside it. */
+  blockStart: number;
+};
 
 // Targets of an ac:link that lead to other content. ri:user (a mention) and ri:attachment do not.
 const OUTBOUND_TARGETS = new Set(['ri:page', 'ri:blog-post', 'ri:url', 'ri:space', 'ri:content-entity']);
@@ -60,10 +103,25 @@ function attribute(tag: string, name: string): string | undefined {
  * (src/storage/tokens.ts). Unknown or malformed markup is skipped, never thrown on.
  *
  * Text counted: everything between tags, CDATA sections included (so code macro
- * bodies count), entities decoded, whitespace and zero-width characters ignored. Text inside ac:parameter and
- * task bookkeeping elements is not content and is skipped. Comments are skipped.
+ * bodies count), entities decoded, whitespace and zero-width characters ignored. Text inside ac:parameter,
+ * ac:placeholder and task bookkeeping elements is not content and is skipped. Comments are skipped.
+ *
+ * Malformed markup cannot hide content: when such an element is never closed, its opening tag is dropped
+ * and the page read again, so its text and everything after it count as usual.
  */
 export function analyzeStorage(storage: string): StorageAnalysis {
+  const first = scan(storage);
+  if (first.unclosed.length === 0) return first.analysis;
+  let cut = '';
+  let from = 0;
+  for (const [start, end] of first.unclosed) {
+    cut += storage.slice(from, start);
+    from = end;
+  }
+  return scan(cut + storage.slice(from)).analysis;
+}
+
+function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[number, number]> } {
   const stats: StorageStats = { textChars: 0, images: 0, tables: 0, macros: 0, headings: 0, links: 0 };
   const blocks: string[] = [];
   const headings: string[] = [];
@@ -71,15 +129,55 @@ export function analyzeStorage(storage: string): StorageAnalysis {
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
   let outboundLinks = 0;
+  const content: ContentStructure = { images: 0, tables: 0, macros: [], fromElsewhere: [], codeBlocks: 0 };
+  const open: OpenStructure[] = [];
+  const top = (): OpenStructure | undefined => open[open.length - 1];
+  const fill = (): void => {
+    for (const o of open) o.filled = true;
+  };
+  const finish = (o: OpenStructure): void => {
+    if (o.kind === 'table') {
+      if (o.filled) {
+        content.tables++;
+        fill();
+      }
+      return;
+    }
+    if (DECORATIVE_MACROS.has(o.name)) return;
+    const bodyMacro = o.hasBody || BODY_MACROS.has(o.name);
+    if (bodyMacro && !o.filled) return;
+    // A body macro is the same one only with the same text: a new panel does not stand in for an old one.
+    const body = bodyMacro ? blocks.slice(o.blockStart).join(' ') : '';
+    const signature = `${o.name}|${o.params.replace(/\s+/g, ' ').trim()}|${body}`;
+    content.macros.push(signature);
+    if (!bodyMacro) content.fromElsewhere.push(signature);
+    if (CODE_MACROS.has(o.name)) content.codeBlocks++;
+    fill();
+  };
+  /** Closes the innermost open structure of `kind` and everything opened inside it (malformed input). */
+  const close = (kind: OpenStructure['kind']): void => {
+    if (!open.some((o) => o.kind === kind)) return;
+    for (let o = open.pop(); o; o = open.pop()) {
+      finish(o);
+      if (o.kind === kind) return;
+    }
+  };
+  const structure = (kind: OpenStructure['kind'], name: string): OpenStructure => ({
+    kind,
+    name,
+    filled: false,
+    hasBody: false,
+    params: '',
+    paramStart: -1,
+    blockStart: blocks.length,
+  });
   // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
   let headingStart = -1;
   // Inside an ac:link whose target has not been seen yet.
   let linkTargetPending = false;
   let current = '';
-  let skipDepth = 0;
-  // Text seen while inside a skipped element. Normally discarded; if the element is
-  // never closed, it is restored at end of input so malformed markup cannot hide text.
-  let skipped = '';
+  // Open non-content elements (start and end of each opening tag), innermost last.
+  const skipping: Array<[number, number]> = [];
 
   const flush = (): void => {
     if (current === '') return;
@@ -87,28 +185,21 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     current = '';
     if (block === '') return;
     for (const t of openTables) tableBlocks[t].push(blocks.length);
+    fill();
     blocks.push(block);
     stats.textChars += block.replace(/ /g, '').length;
-  };
-
-  const addText = (raw: string): void => {
-    if (raw === '') return;
-    const text = raw.includes('&') ? decodeEntities(raw) : raw;
-    if (skipDepth > 0) skipped += text;
-    else current += text;
   };
 
   for (const t of tokens(storage)) {
     if (t.kind === 'text' || t.kind === 'stray') {
       // A stray '<' ("a < b") or a tag cut off at the end of input is kept as text, so nothing is lost.
-      addText(storage.slice(t.start, t.end));
+      const raw = storage.slice(t.start, t.end);
+      if (skipping.length === 0 && raw !== '') current += raw.includes('&') ? decodeEntities(raw) : raw;
       continue;
     }
     if (t.kind === 'cdata') {
       // CDATA is literal: no entity decoding. An unclosed section runs to the end of input.
-      const body = storage.slice(t.bodyStart, t.bodyEnd);
-      if (skipDepth > 0) skipped += body;
-      else current += body;
+      if (skipping.length === 0) current += storage.slice(t.bodyStart, t.bodyEnd);
       continue;
     }
     if (t.kind !== 'tag') continue; // comments and declarations; an unclosed one skips only its opener
@@ -117,7 +208,16 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     if (!INLINE.has(name)) flush();
 
     if (closing) {
-      if (NON_CONTENT.has(name) && skipDepth > 0) skipDepth--;
+      if (name === 'ac:parameter') {
+        const m = top();
+        if (m?.kind === 'macro' && m.paramStart !== -1) {
+          m.params += storage.slice(m.paramStart, t.end);
+          m.paramStart = -1;
+        }
+      }
+      if (name === 'table') close('table');
+      if (name === 'ac:structured-macro') close('macro');
+      if (NON_CONTENT.has(name)) skipping.pop();
       if (name === 'ac:link') linkTargetPending = false;
       if (name === 'table') openTables.pop();
       if (isHeading(name) && headingStart !== -1) {
@@ -127,19 +227,42 @@ export function analyzeStorage(storage: string): StorageAnalysis {
       }
       continue;
     }
-    if (NON_CONTENT.has(name) && !selfClosing) skipDepth++;
+    if (NON_CONTENT.has(name) && !selfClosing) skipping.push([t.start, t.end]);
     const tag = storage.slice(t.nameEnd, t.end - 1);
 
     switch (name) {
-      case 'ac:image': stats.images++; break;
+      case 'ac:image':
+        stats.images++;
+        content.images++;
+        fill();
+        break;
       case 'table':
         stats.tables++;
         tableBlocks.push([]);
-        if (!selfClosing) openTables.push(tableBlocks.length - 1);
+        if (!selfClosing) {
+          openTables.push(tableBlocks.length - 1);
+          open.push(structure('table', name));
+        }
         break;
-      case 'ac:structured-macro':
-        if (!DECORATIVE_MACROS.has((attribute(tag, 'ac:name') ?? '').trim().toLowerCase())) stats.macros++;
+      case 'ac:structured-macro': {
+        const macro = (attribute(tag, 'ac:name') ?? '').trim().toLowerCase();
+        if (!DECORATIVE_MACROS.has(macro)) stats.macros++;
+        const m = structure('macro', macro);
+        if (selfClosing) finish(m);
+        else open.push(m);
         break;
+      }
+      case 'ac:rich-text-body':
+      case 'ac:plain-text-body': {
+        const m = top();
+        if (m?.kind === 'macro') m.hasBody = true;
+        break;
+      }
+      case 'ac:parameter': {
+        const m = top();
+        if (m?.kind === 'macro' && m.paramStart === -1 && !selfClosing) m.paramStart = t.start;
+        break;
+      }
       case 'a': {
         stats.links++;
         if (leadsElsewhere(attribute(tag, 'href'))) outboundLinks++;
@@ -161,13 +284,9 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     }
   }
   flush();
-  if (skipDepth > 0) {
-    // An ac:parameter (or similar) was never closed: its suppressed text is page content after all.
-    skipDepth = 0;
-    current = skipped;
-    flush();
-  }
-  return { stats, blocks, headings, tableBlocks, outboundLinks };
+  // Tables and macros never closed end with the input.
+  for (let o = open.pop(); o; o = open.pop()) finish(o);
+  return { analysis: { stats, blocks, headings, tableBlocks, outboundLinks, content }, unclosed: skipping };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;
