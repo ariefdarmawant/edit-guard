@@ -200,6 +200,16 @@ Tool names Claude Code listed: `mcp__edit-guard__get-page_development`, `mcp__ed
 
 Verified live by this run (were assumptions): the action context carries `principal.accountId` (logged as `caller: known`); the v2 PUT as the user with `version.number = baseVersion + 1` writes the next version; removing a scope did not require re-authenticating the MCP connection. Not exercised live: the trigger-first order of a confirmed write (unit-tested both orders in `test/actions.test.ts` and `test/on-update.test.ts`), a 409 from a stale PUT (the v2 spec documents 409 only for spaces that need approval; the tool re-reads the version to tell conflict from refusal), truncation of a body over 200,000 characters.
 
+## Part A changes (judge tweaks, 2026-11-30)
+
+Deployed to development as **5.0.0** (major: new scope `write:comment:confluence`). The site install is still on 4 ("Outdated app" in `npx forge install list`) until the owner approves the update; none of the items below runs on the site before that.
+
+Verified live: `forge lint` and `forge deploy -e development --approve MAJOR_VERSION_RULE` passed; nothing else yet. Unit-tested only, to check live after the upgrade:
+
+- Loop guard: a version whose message starts with "Restored by Edit Guard" is skipped only when a `write-marker:<pageId>:<sha256 of message>` key (10 min TTL) exists, written before each Edit Guard write; otherwise it is scored and logged `prefix-without-marker`.
+- Page comment as the app (v2 `POST /wiki/api/v2/footer-comments`, scope from `x-atlassian-oauth2-scopes` in openapi-v2.v3.json) that mentions the editor with `<ac:link><ri:user ri:account-id="..." /></ac:link>`. Whether Confluence sends a mention notification for an app-authored comment is not documented [unverified]. Event log lines carry `notify: posted|failed|duplicate`.
+- Incidents and index keys expire 90 days after the incident time (KVS TTL; KVS may return a key up to 48 h past its TTL, so reads also check the time). Restored, kept and dismissed incidents drop the excerpt and section titles.
+
 ## Product limits (for the install guide)
 
 - **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them (Confluence lists "Edit Guard - Can edit" in the Share dialog for pages the app created; for other restricted pages it is presumably absent unless added [assumption, not tested]), observed: the app gets **no event** for edits, and an **app-side read of the page fails**. A manual one-click restore as the user (who can see the page) is **unverified**: the spike's app-side guard threw before it ran. Fix for the user: add Edit Guard to the page's restrictions. Owner step 4; S1 and S2.
