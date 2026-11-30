@@ -244,8 +244,20 @@ describe('scoreEdit: move and retirement stubs (A3)', () => {
     for (const s of ['normal', 'strict'] as const) expect(scoreEdit(runbook, stub, s).level).toBe('flag');
   });
 
-  it('flags, never wipes, a stub with a bodyless page link and no text at all', () => {
-    const stub = '<p><ac:link><ri:page ri:content-title="Payments Runbook" /></ac:link></p>';
+  it.each([
+    ['a bodyless page link and no text at all', '<p><ac:link><ri:page ri:content-title="Payments Runbook" /></ac:link></p>'],
+    ['an empty link', '<p><a href="https://x.example"></a></p>'],
+    ['a link with one character of text', '<p><a href="https://x.example">x</a></p>'],
+    ['a same-page anchor', '<p>.<a href="#">x</a></p>'],
+    ['a mailto link', '<p>x<a href="mailto:a@b.c">m</a></p>'],
+    ['a mailto link with more text', '<p>Ask the payments team: <a href="mailto:pay@example.com">mail us</a></p>'],
+    ['a tel link', '<p>Call <a href="tel:+15550100">on-call</a></p>'],
+  ])('still wipes a page emptied to %s (fix round 1, finding 3)', (_name, after) => {
+    expect(scoreEdit(runbook, after, 'normal').level).toBe('wipe');
+  });
+
+  it('flags a stub with a few visible words and a page link', () => {
+    const stub = '<p>Moved to <ac:link><ri:page ri:content-title="New" /></ac:link></p>';
     expect(scoreEdit(runbook, stub, 'normal').level).toBe('flag');
   });
 

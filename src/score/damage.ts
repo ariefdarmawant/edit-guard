@@ -26,7 +26,12 @@ const STRUCTURE_LOSS_WITH_TEXT_RATIO = 0.25;
 const FLAG_RATIO: Record<Sensitivity, number> = { normal: 0.5, strict: 0.3 };
 const FLAG_STRUCTURAL_LOSSES: Record<Sensitivity, number> = { normal: 3, strict: 2 };
 const EXCERPT_MAX = 200;
-/** An after-version this short that links elsewhere reads as a move or retirement stub, never a wipe. */
+/**
+ * An after-version with this much visible text, no more, that links elsewhere reads as a move or retirement
+ * stub ("Moved to <link>"), never a wipe. Below the minimum it says nothing a person could act on, so an
+ * empty or one-letter link cannot shield a wipe.
+ */
+const MOVE_STUB_MIN_CHARS = 5;
 const MOVE_STUB_MAX_CHARS = 300;
 const REMOVED_HEADINGS_MAX = 5;
 const HEADING_MAX = 80;
@@ -84,7 +89,8 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
 
   // "Moved to <link>" or "Retired, see <link>": a person may well mean it, so it is flagged for review
   // but never restored automatically.
-  const moveStub = b.outboundLinks > 0 && b.stats.textChars <= MOVE_STUB_MAX_CHARS;
+  const moveStub =
+    b.outboundLinks > 0 && b.stats.textChars >= MOVE_STUB_MIN_CHARS && b.stats.textChars <= MOVE_STUB_MAX_CHARS;
 
   let level: Level = 'ignore';
   if (

@@ -14,8 +14,8 @@ export type StorageAnalysis = {
   /** Normalised text of each h1-h6 that has text, in document order. */
   headings: string[];
   /**
-   * Links that lead somewhere else: an `a` whose href is not a same-page anchor, or an `ac:link` to a
-   * page, blog post, URL, space or other content. Links to people, attachments and anchors do not count.
+   * Links that lead somewhere else: an `a` to a web URL or path, or an `ac:link` to a page, blog post,
+   * URL, space or other content. Anchors, mailto:/tel: and other schemes, people and attachments do not count.
    */
   outboundLinks: number;
 };
@@ -59,6 +59,17 @@ const isNameStart = (c: string): boolean => (c >= 'a' && c <= 'z') || (c >= 'A' 
 
 const isHeading = (name: string): boolean =>
   name.length === 2 && name[0] === 'h' && name[1] >= '1' && name[1] <= '6';
+
+/**
+ * Whether an href leads to another page or site: a web URL or a path. Not a same-page anchor, and not
+ * mailto:, tel: or any other scheme, which point at a person or a program rather than where content moved.
+ */
+function leadsElsewhere(href: string | undefined): boolean {
+  const h = href?.trim().toLowerCase() ?? '';
+  if (h === '' || h.startsWith('#')) return false;
+  const scheme = /^([a-z][a-z0-9+.-]*):/.exec(h)?.[1];
+  return scheme === undefined || scheme === 'http' || scheme === 'https';
+}
 
 /** Value of attribute `name` in the text of one start tag, entities left as they are; undefined if absent. */
 function attribute(tag: string, name: string): string | undefined {
@@ -199,8 +210,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
         break;
       case 'a': {
         stats.links++;
-        const href = attribute(tag, 'href')?.trim();
-        if (href && !href.startsWith('#')) outboundLinks++;
+        if (leadsElsewhere(attribute(tag, 'href'))) outboundLinks++;
         break;
       }
       case 'ac:link':
