@@ -752,6 +752,20 @@ describe('edit_section', () => {
     expect(await incidents()).toEqual([]);
   });
 
+  it('says in the written result what the change removed, when it removed anything', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const out = await actions.edit_section(
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p>Call the lead.</p>' },
+      caller,
+    );
+    expect((out as { message: string }).message).toMatch(/^Section 2 was changed \(removed \d+% of text\)\. The page is now version 2\.$/);
+    const same = await actions.edit_section(
+      { pageId: PAGE, baseVersion: 2, heading: 'Triage', storage: '<p>Call the lead now.</p>' },
+      caller,
+    );
+    expect((same as { message: string }).message).toBe('Section 2 was changed. The page is now version 3.');
+  });
+
   it('edits by sectionIndex and renames, on a page built from layouts', async () => {
     fake.addPage(PAGE, [layoutPage]);
     const out = await actions.edit_section(
@@ -883,6 +897,17 @@ describe('replace_text', () => {
     const out = await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'two percent', replace: '2%' }, caller);
     expect(out).toEqual({ status: 'written', version: 2, replaced: 1, message: expect.stringMatching(/1 occurrence.+version 2/) });
     expect(writtenBody()).toBe(runbook.replace('two percent', '2%'));
+  });
+
+  it('says what a replace removed only when it removed something', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const small = await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'two percent', replace: '2 percent' }, caller);
+    expect((small as { message: string }).message).toBe('Replaced 1 occurrence. The page is now version 2.');
+    const cut = await actions.replace_text(
+      { pageId: PAGE, baseVersion: 2, find: ' Confirm it is real before you page anyone else.', replace: '' },
+      caller,
+    );
+    expect((cut as { message: string }).message).toMatch(/^Replaced 1 occurrence \(removed \d+% of text\)\. The page is now version 3\.$/);
   });
 
   it('asks for all: true when the text occurs more than once, then replaces every one', async () => {

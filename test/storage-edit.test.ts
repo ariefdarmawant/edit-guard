@@ -1,8 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { analyzeStorage } from '../src/score/stats';
 import { appendToPage, checkFragment, editSection, outline, replaceText, type Edited } from '../src/storage/edit';
 
 const layout = readFileSync(new URL('./fixtures/edit-layout.xml', import.meta.url), 'utf8');
+/** Top-level sections around a layout with headings and a layout without any. */
+const mixed = readFileSync(new URL('./fixtures/edit-mixed.xml', import.meta.url), 'utf8');
 const demo = JSON.parse(readFileSync(new URL('../scripts/demo-pages.json', import.meta.url), 'utf8')) as {
   pages: Array<{ title: string; body: string }>;
 };
@@ -85,6 +88,19 @@ describe('checkFragment', () => {
   });
 
   it.each([
+    ['<P>x</p>', /<\/p>.*<P>/],
+    ['<p>a ]]> b</p>', /]]>/],
+    ['<a href="?a=1&b=2">x</a>', /&amp;/],
+    ['<p class="a" class="b">x</p>', /class.*twice/],
+  ])('refuses what XML does not allow: %s', (s, reason) => {
+    expect(checkFragment(s)).toMatch(reason);
+  });
+
+  it('accepts an escaped & in an attribute', () => {
+    expect(checkFragment('<a href="?a=1&amp;b=2" title=\'x\'>x</a>')).toBeUndefined();
+  });
+
+  it.each([
     ['<p>unclosed', /<p>.*never closed/],
     ['<p>x</div>', /<\/div>/],
     ['</p>', /<\/p>/],
@@ -136,6 +152,33 @@ describe('editSection', () => {
     expect(overview.storage).toContain('<h2>Overview</h2><p>New.</p></ac:layout-cell><ac:layout-cell><h2>Owners</h2>');
     const qa = ok(editSection(layout, { heading: 'Q&A' }, '<p>Ask us.</p>'));
     expect(qa.storage.endsWith('<h2>Q&amp;A</h2><p>Ask us.</p></ac:layout-cell></ac:layout-section></ac:layout>')).toBe(true);
+  });
+
+  it('ends a top-level section where a layout holding section headings starts (reviewer repro)', () => {
+    const repro =
+      '<h2>Intro</h2><p>Hello.</p><ac:layout><ac:layout-section ac:type="two_equal"><ac:layout-cell><h2>Left</h2><p>l</p>' +
+      '</ac:layout-cell><ac:layout-cell><h2>Right</h2><p>r</p></ac:layout-cell></ac:layout-section></ac:layout><h2>Next</h2><p>n</p>';
+    expect(ok(editSection(repro, { heading: 'Intro' }, '<p>New intro.</p>')).storage).toBe(
+      repro.replace('<p>Hello.</p>', '<p>New intro.</p>'),
+    );
+    expect(ok(appendToPage(repro, '<p>z</p>', { heading: 'Intro' })).storage).toBe(
+      repro.replace('<p>Hello.</p>', '<p>Hello.</p><p>z</p>'),
+    );
+  });
+
+  it('on a page mixing top-level sections and layouts, never spans a layout that holds sections', () => {
+    expect(outline(mixed)?.map((s) => s.title)).toEqual(['Ledger guide', 'Intro', 'Left', 'Right', 'Next', 'Last']);
+    const h1 = ok(editSection(mixed, { heading: 'Ledger guide' }, '<p>New.</p>')).storage;
+    expect(h1).toBe('<h1>Ledger guide</h1><p>New.</p>' + mixed.slice(mixed.indexOf('<ac:layout>')));
+    const left = ok(editSection(mixed, { heading: 'Left' }, '<p>L</p>')).storage;
+    expect(left).toBe(mixed.replace('<p>Left text.</p>', '<p>L</p>'));
+    // A layout with no section headings in it is part of the section before it.
+    const next = ok(editSection(mixed, { heading: 'Next' }, '<p>N</p>')).storage;
+    expect(next).toBe(mixed.slice(0, mixed.indexOf('<h2>Next</h2>')) + '<h2>Next</h2><p>N</p>' + mixed.slice(mixed.indexOf('<h2>Last</h2>')));
+    expect(ok(appendToPage(mixed, '<p>z</p>', { heading: 'Ledger guide' })).storage).toBe(
+      mixed.replace('<p>Hello.</p>', '<p>Hello.</p><p>z</p>'),
+    );
+    expect(ok(appendToPage(mixed, '<p>z</p>')).storage).toBe(mixed + '<p>z</p>');
   });
 
   it('carries headings inside macros and tables along with the section around them', () => {
@@ -261,6 +304,16 @@ describe('replaceText', () => {
     expect(out.storage).toContain('# Runbook: restart the ledger consumer');
     expect(out.storage).toContain('deploy restart ledger-consumer');
     expect(out.storage).toContain('Page the books on-call.');
+  });
+
+  it('leaves ADF attributes alone, which the scorer still counts as text', () => {
+    const page =
+      '<ac:adf-extension><ac:adf-node type="panel"><ac:adf-attribute key="panel-type">warning</ac:adf-attribute>' +
+      '<ac:adf-content><p>Read the warning first.</p></ac:adf-content></ac:adf-node></ac:adf-extension>';
+    const out = ok(replaceText(page, 'warning', 'caution', false));
+    expect(out.replaced).toBe(1);
+    expect(out.storage).toBe(page.replace('the warning', 'the caution'));
+    expect(analyzeStorage(page).stats.textChars).toBe('warning'.length + 'Readthewarningfirst.'.length);
   });
 
   it('matches text written with entities and escapes the replacement', () => {

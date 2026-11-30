@@ -9,8 +9,9 @@ import { decodeEntities, ENTITY, INLINE, INVISIBLE, isHeading, NON_CONTENT, toke
  *
  * Sections: a heading (h1-h6) at the top level of the page or directly in a layout cell starts one. It
  * runs to the next such heading of the same or a higher level in the same place (the top level or the
- * same cell), or to the end of that place. Headings inside tables, lists and macros (expand, panel,
- * info, ...) are part of the section around them, not sections of their own.
+ * same cell), or to the end of that place. A section never spans another place that holds sections: a
+ * top-level section also ends where a layout with headings in its cells starts. Headings inside tables,
+ * lists and macros (expand, panel, info, ...) are part of the section around them, not sections.
  */
 
 export type OutlineEntry = { index: number; level: number; title: string };
@@ -67,7 +68,10 @@ type Heading = {
   title: string;
   /** -1 for the top level, else the start of the layout cell's open tag. */
   container: number;
-  /** Where the section ends: the next heading of its level or higher in the same place, or the place's end. */
+  /**
+   * Where the section ends: the next heading of its level or higher in the same place, or the place's
+   * end; for a top-level section, also where a top-level element holding sections (a layout) starts.
+   */
   sectionEnd: number;
 };
 
@@ -88,6 +92,12 @@ const VOID = new Set([
 ]);
 const LONE_AMP = /&(?!(?:#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);)/i;
 const ATTRIBUTES = /^(?:\s+[a-z_][\w:.-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*$/i;
+const ATTRIBUTE = /([a-z_][\w:.-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/gi;
+/**
+ * Text the edit tools never treat as page text: the scorer's non-content elements, plus ADF node
+ * attributes (a panel's type, say), which are settings even though the scorer counts their text.
+ */
+const EDIT_NON_CONTENT = new Set([...NON_CONTENT, 'ac:adf-attribute']);
 
 const collapse = (s: string): string => s.replace(INVISIBLE, '').replace(/\s+/g, ' ').trim();
 const escapeText = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -98,7 +108,8 @@ const escapeText = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g,
  */
 function parse(storage: string): Doc | string {
   const n = storage.length;
-  const stack: Array<{ name: string; start: number }> = [];
+  // `raw` is the name as written: XML names are case-sensitive, so <P> is not closed by </p>.
+  const stack: Array<{ name: string; raw: string; start: number }> = [];
   const headings: Heading[] = [];
   const runs: Doc['runs'] = [];
   const containerEnds = new Map<number, number>([[-1, n]]);
@@ -109,6 +120,9 @@ function parse(storage: string): Doc | string {
   let lastTop: { name: string; start: number } | undefined;
   let lastCellClose = -1;
   let newBlock = true;
+  // Starts of top-level elements that hold a section of their own (a layout with headings in its cells):
+  // a top-level section ends where one starts, since a layout cannot be split.
+  const barriers = new Set<number>();
 
   const container = (): number | undefined => {
     if (stack.length === 0) return -1;
@@ -133,6 +147,7 @@ function parse(storage: string): Doc | string {
       case 'text': {
         const raw = storage.slice(t.start, t.end);
         if (LONE_AMP.test(raw)) return 'a bare & in the text (write &amp;)';
+        if (raw.includes(']]>')) return 'a ]]> in the text (write ]]&gt;)';
         if (nonContent === 0) {
           runs.push({ start: t.start, end: t.end, newBlock });
           newBlock = false;
@@ -149,6 +164,13 @@ function parse(storage: string): Doc | string {
     if (t.closing ? attrs.trim() !== '' : !ATTRIBUTES.test(attrs)) {
       return `an attribute of <${name}> is not written as name="value"`;
     }
+    const seen = new Set<string>();
+    for (const [, attr, double, single] of attrs.matchAll(ATTRIBUTE)) {
+      if (seen.has(attr)) return `the attribute ${attr} is written twice in <${name}>`;
+      seen.add(attr);
+      if (LONE_AMP.test(double ?? single ?? '')) return `a bare & in an attribute of <${name}> (write &amp;)`;
+    }
+    const rawName = storage.slice(t.start + (t.closing ? 2 : 1), t.nameEnd);
     if (!INLINE.has(name)) {
       newBlock = true;
       if (open) title += ' ';
@@ -157,12 +179,12 @@ function parse(storage: string): Doc | string {
     if (t.closing) {
       const top = stack.pop();
       if (!top) return `</${name}> closes nothing`;
-      if (top.name !== name) {
+      if (top.raw !== rawName) {
         return VOID.has(top.name)
-          ? `<${top.name}> is never closed: write it as <${top.name}/>`
-          : `</${name}> does not match the open <${top.name}>`;
+          ? `<${top.raw}> is never closed: write it as <${top.raw}/>`
+          : `</${rawName}> does not match the open <${top.raw}>`;
       }
-      if (NON_CONTENT.has(name)) nonContent--;
+      if (EDIT_NON_CONTENT.has(name)) nonContent--;
       if (name === 'ac:layout-cell') {
         containerEnds.set(top.start, t.start);
         lastCellClose = t.start;
@@ -170,6 +192,7 @@ function parse(storage: string): Doc | string {
       if (open && top.start === open.start) {
         const full = collapse(decodeEntities(title));
         headings.push({ ...open, closeStart: t.start, end: t.end, title: full, sectionEnd: n });
+        if (open.container !== -1 && lastTop) barriers.add(lastTop.start);
         open = undefined;
       }
       continue;
@@ -182,24 +205,31 @@ function parse(storage: string): Doc | string {
       if (t.selfClosing) {
         const empty = { closeStart: -1, end: t.end, title: '', sectionEnd: n };
         headings.push({ level, start: t.start, openEnd: t.end, container: place, ...empty });
+        if (place !== -1 && lastTop) barriers.add(lastTop.start);
       } else {
         open = { level, start: t.start, openEnd: t.end, container: place };
         title = '';
       }
     }
     if (!t.selfClosing) {
-      stack.push({ name, start: t.start });
-      if (NON_CONTENT.has(name)) nonContent++;
+      stack.push({ name, raw: rawName, start: t.start });
+      if (EDIT_NON_CONTENT.has(name)) nonContent++;
     }
   }
   if (stack.length > 0) {
-    const name = stack[stack.length - 1].name;
-    return VOID.has(name) ? `<${name}> is never closed: write it as <${name}/>` : `<${name}> is never closed`;
+    const { name, raw } = stack[stack.length - 1];
+    return VOID.has(name) ? `<${raw}> is never closed: write it as <${raw}/>` : `<${raw}> is never closed`;
   }
 
+  const barrierStarts = [...barriers].sort((a, b) => a - b);
   headings.forEach((h, k) => {
     const next = headings.slice(k + 1).find((o) => o.container === h.container && o.level <= h.level);
-    h.sectionEnd = next ? next.start : containerEnds.get(h.container) ?? n;
+    let end = next ? next.start : containerEnds.get(h.container) ?? n;
+    if (h.container === -1) {
+      const barrier = barrierStarts.find((b) => b > h.start);
+      if (barrier !== undefined && barrier < end) end = barrier;
+    }
+    h.sectionEnd = end;
   });
   const pageEnd = lastTop?.name === 'ac:layout' && lastCellClose > lastTop.start ? lastCellClose : n;
   return { headings, runs, pageEnd };

@@ -40,8 +40,8 @@ modules:
       actionVerb: UPDATE
       description: >-
         Change one section of a page; prefer this to safe-update-page. Read the outline with get-page, pass
-        baseVersion. A section ends at the next heading of its level or higher; headings in tables or macros
-        do not count. Big removals need confirm_destructive.
+        baseVersion. A section ends at the next heading of its level or higher, or where a layout with
+        headings starts. Big removals need confirm_destructive.
       inputs:
         pageId:
           title: Page id
@@ -56,7 +56,9 @@ modules:
         heading:
           title: Heading
           type: string
-          description: The exact heading text of the section, as in the get-page outline. Or pass sectionIndex.
+          description: >-
+            The exact heading text of the section, as in the get-page outline, or pass sectionIndex. Headings
+            inside tables and macros are not sections and cannot be named here.
           required: false
         sectionIndex:
           title: Section index
@@ -92,9 +94,9 @@ modules:
       function: mcp-append-to-page
       actionVerb: UPDATE
       description: >-
-        Add content at the end of a page, or of one section with afterHeading; prefer this to safe-update-
-        page. Read the outline with get-page first and pass baseVersion. The write is checked like any
-        other.
+        Add content at the end of a page, or of one section with afterHeading; prefer this to
+        safe-update-page. Read the outline with get-page first and pass baseVersion. The write is checked
+        like any other.
       inputs:
         pageId:
           title: Page id

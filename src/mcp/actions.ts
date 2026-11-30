@@ -161,12 +161,14 @@ export const MESSAGES = {
   noOutline:
     "Edit Guard could not read this page's structure, so there is no outline and edit-section, append-to-page " +
     'and replace-text cannot change it. Use safe-update-page with the full new body.',
-  sectionWritten: (index: number, version: number) => `Section ${index} was changed. The page is now version ${version}.`,
+  sectionWritten: (index: number, version: number, removed?: string) =>
+    `Section ${index} was changed${removed ? ` (removed ${removed})` : ''}. The page is now version ${version}.`,
   appended: (version: number, index?: number) =>
     `The content was added at the end of ${index === undefined ? 'the page' : `section ${index}`}. ` +
     `The page is now version ${version}.`,
-  replaced: (count: number, version: number) =>
-    `Replaced ${count} occurrence${count === 1 ? '' : 's'}. The page is now version ${version}.`,
+  replaced: (count: number, version: number, removed?: string) =>
+    `Replaced ${count} occurrence${count === 1 ? '' : 's'}${removed ? ` (removed ${removed})` : ''}. ` +
+    `The page is now version ${version}.`,
   conflict: 'The page changed since you read it. Read it again with get-page and redo your change on the new version.',
   rejected: 'Confluence rejected the new body. Check that storage is valid Confluence storage format.',
   needsApproval:
@@ -326,7 +328,13 @@ type WriteRequest<P> = {
   /** The full new body, from the current body at baseVersion; or why it cannot be built. */
   build: (current: string) => Edited | P;
 };
-type Written = { status: 'written'; version: number; edited: Edited };
+type Written = { status: 'written'; version: number; edited: Edited; report: DamageReport };
+
+/** What a written change removed, in counts ("12% of text, 1 table"); undefined when it removed nothing. */
+function removedOf(report: DamageReport): string | undefined {
+  const removedText = Math.round(report.textRemovedRatio * 100) > 0;
+  return removedText || Object.values(report.lost).some((n) => n > 0) ? lossSummary(report) : undefined;
+}
 
 export function createMcpActions(deps: McpDeps) {
   const { client, store } = deps;
@@ -573,7 +581,7 @@ export function createMcpActions(deps: McpDeps) {
       };
     }
     line('written', { version, level: report.level });
-    return { status: 'written', version, edited };
+    return { status: 'written', version, edited, report };
   }
 
   /** Replaces the whole body with the one the agent sent. */
@@ -628,7 +636,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       sectionIndex: index,
-      message: MESSAGES.sectionWritten(index, out.version),
+      message: MESSAGES.sectionWritten(index, out.version, removedOf(out.report)),
     };
   }
 
@@ -689,7 +697,12 @@ export function createMcpActions(deps: McpDeps) {
     );
     if (out.status !== 'written') return out;
     const count = out.edited.replaced ?? 0;
-    return { status: 'written', version: out.version, replaced: count, message: MESSAGES.replaced(count, out.version) };
+    return {
+      status: 'written',
+      version: out.version,
+      replaced: count,
+      message: MESSAGES.replaced(count, out.version, removedOf(out.report)),
+    };
   }
 
   /**
