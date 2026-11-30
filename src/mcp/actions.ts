@@ -6,12 +6,28 @@ import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
 import { createUiHandlers, type UiClient } from '../ui/resolvers';
 import { listViewable } from '../ui/viewable';
+import {
+  appendToPage,
+  checkFragment,
+  editSection,
+  EDIT_MESSAGES,
+  MIN_FIND_CHARS,
+  outline,
+  replaceText,
+  type EditProblem,
+  type Edited,
+  type OutlineEntry,
+  type Target,
+} from '../storage/edit';
 
 /*
- * The MCP tools (`rovo:mcp` module `edit-guard-mcp`): get-page, safe-update-page, list-flagged-edits,
- * restore-page. Every Confluence call runs as the calling user, so an agent can never read or change
- * more than its user can. Results are small JSON for the agent; errors are `{ status, message }`, and a
- * page the user cannot view is answered as not found, with no title, excerpt or note.
+ * The MCP tools (`rovo:mcp` module `edit-guard-mcp`): get-page, edit-section, append-to-page,
+ * replace-text, safe-update-page, list-flagged-edits, restore-page. Every Confluence call runs as the
+ * calling user, so an agent can never read or change more than its user can. Results are small JSON for
+ * the agent; errors are `{ status, message }`, and a page the user cannot view is answered as not found,
+ * with no title, excerpt or note. The four writers share one write path (guardedWrite); the three edit
+ * tools build the full new body on the server from the current version, so the agent never sends a
+ * whole page back.
  */
 
 export type McpClient = UiClient & Pick<typeof confluence, 'updatePage' | 'spaceIdByKey'>;
@@ -53,14 +69,16 @@ export type GetPageResult =
       spaceId: string;
       title: string;
       version: number;
+      /** The page's sections, from the full body; absent when its storage cannot be read. */
+      sections?: OutlineEntry[];
       storage: string;
       truncated: boolean;
       note?: string;
     }
+  | { pageId: string; spaceId: string; title: string; version: number; sections?: OutlineEntry[]; note?: string }
   | Failure;
 
-export type SafeUpdateResult =
-  | { status: 'written'; version: number }
+type NotWritten =
   /** Written, but not as baseVersion + 1: another edit landed after the read, and this write replaced it. */
   | { status: 'written-over-newer-edit'; version: number; expectedVersion: number; message: string }
   | {
@@ -76,6 +94,14 @@ export type SafeUpdateResult =
   /** Written, but Edit Guard restored it (or is restoring it): the trigger saw the write without the intent. */
   | { status: 'auto-restored'; version: number; restoredVersion?: number; message: string }
   | Failure;
+
+export type SafeUpdateResult = { status: 'written'; version: number } | NotWritten;
+
+/** edit-section, append-to-page and replace-text: a written result says what changed, in one line. */
+export type EditResult =
+  | { status: 'written'; version: number; message: string; sectionIndex?: number; replaced?: number }
+  | NotWritten
+  | EditProblem;
 
 /**
  * No removed text or section titles: a list reaches the agent's context and transcripts, which outlive
@@ -122,7 +148,25 @@ export const MESSAGES = {
   badUpdate: 'Pass pageId, storage (the full new body in storage format) and baseVersion (the version number get-page returned).',
   notFound: 'No such page, or you cannot view it.',
   noEditRight: 'You do not have permission to edit this page.',
-  truncated: `The body is longer than ${MAX_STORAGE_CHARS} characters and was cut. Do not write it back with safe-update-page.`,
+  badEdit:
+    'Pass pageId, baseVersion (the version get-page returned), storage (the new section body in storage ' +
+    'format, without the heading) and heading or sectionIndex.',
+  badAppend: 'Pass pageId, baseVersion (the version get-page returned) and storage (the content to add, in storage format).',
+  badReplace:
+    'Pass pageId, baseVersion (the version get-page returned), find and replace (plain text; replace may be empty).',
+  badSectionIndex: 'sectionIndex must be a whole number from 0, as in the get-page outline.',
+  truncated:
+    `The body is longer than ${MAX_STORAGE_CHARS} characters and was cut. Do not write it back with ` +
+    'safe-update-page. edit-section, append-to-page and replace-text work on the full page.',
+  noOutline:
+    "Edit Guard could not read this page's structure, so there is no outline and edit-section, append-to-page " +
+    'and replace-text cannot change it. Use safe-update-page with the full new body.',
+  sectionWritten: (index: number, version: number) => `Section ${index} was changed. The page is now version ${version}.`,
+  appended: (version: number, index?: number) =>
+    `The content was added at the end of ${index === undefined ? 'the page' : `section ${index}`}. ` +
+    `The page is now version ${version}.`,
+  replaced: (count: number, version: number) =>
+    `Replaced ${count} occurrence${count === 1 ? '' : 's'}. The page is now version ${version}.`,
   conflict: 'The page changed since you read it. Read it again with get-page and redo your change on the new version.',
   rejected: 'Confluence rejected the new body. Check that storage is valid Confluence storage format.',
   needsApproval:
@@ -145,8 +189,8 @@ export const MESSAGES = {
   noIncident: 'Edit Guard has no record of that edit, or you cannot view its page.',
   noUser:
     'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
-  hint: (summary: string) =>
-    `This change would remove ${summary}, so it was not written. If that is intended, call safe-update-page again ` +
+  hint: (summary: string, tool: WriteTool = 'safe-update-page') =>
+    `This change would remove ${summary}, so it was not written. If that is intended, call ${tool} again ` +
     'with confirm_destructive: true and a reason saying why; the reason is recorded in the space review list for ' +
     'people to check. Otherwise read the page again with get-page and make a smaller change.',
 } as const;
@@ -210,7 +254,7 @@ function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
   };
 }
 
-export type GetPageInput = { pageId?: unknown };
+export type GetPageInput = { pageId?: unknown; outlineOnly?: unknown };
 export type SafeUpdateInput = {
   pageId?: unknown;
   storage?: unknown;
@@ -218,8 +262,71 @@ export type SafeUpdateInput = {
   confirm_destructive?: unknown;
   reason?: unknown;
 };
+type Confirmation = { confirm_destructive?: unknown; reason?: unknown };
+export type EditSectionInput = Confirmation & {
+  pageId?: unknown;
+  baseVersion?: unknown;
+  heading?: unknown;
+  sectionIndex?: unknown;
+  storage?: unknown;
+  newHeading?: unknown;
+};
+export type AppendInput = Confirmation & {
+  pageId?: unknown;
+  baseVersion?: unknown;
+  storage?: unknown;
+  afterHeading?: unknown;
+  sectionIndex?: unknown;
+};
+export type ReplaceTextInput = Confirmation & {
+  pageId?: unknown;
+  baseVersion?: unknown;
+  find?: unknown;
+  replace?: unknown;
+  all?: unknown;
+};
 export type ListInput = { spaceId?: unknown; limit?: unknown };
 export type RestoreInput = { incidentId?: unknown };
+
+const yes = (v: unknown): boolean => v === true || v === 'true';
+
+/** Absent, or a whole number from 0 (a numeric string too); `false` when it is something else. */
+function sectionIndexOf(v: unknown): number | undefined | false {
+  if (v === undefined || v === null || v === '') return undefined;
+  const n = typeof v === 'string' && /^\s*\d+\s*$/.test(v) ? Number(v) : v;
+  return typeof n === 'number' && Number.isInteger(n) && n >= 0 ? n : false;
+}
+
+/** heading or afterHeading plus sectionIndex, or the failure to answer. */
+function targetOf(heading: unknown, sectionIndex: unknown): Target | Failure {
+  const index = sectionIndexOf(sectionIndex);
+  if (index === false) return { status: 'invalid', message: MESSAGES.badSectionIndex };
+  const text = typeof heading === 'string' && heading.trim() !== '' ? heading : undefined;
+  return { ...(text !== undefined ? { heading: text } : {}), ...(index !== undefined ? { sectionIndex: index } : {}) };
+}
+
+const malformed = (storage: string): Failure | undefined => {
+  const problem = checkFragment(storage);
+  return problem ? { status: 'invalid', message: EDIT_MESSAGES.malformed(problem) } : undefined;
+};
+
+type WriteTool = 'safe-update-page' | 'edit-section' | 'append-to-page' | 'replace-text';
+const LOG_ACTION: Record<WriteTool, string> = {
+  'safe-update-page': 'mcp-safe-update',
+  'edit-section': 'mcp-edit-section',
+  'append-to-page': 'mcp-append-to-page',
+  'replace-text': 'mcp-replace-text',
+};
+
+type WriteRequest<P> = {
+  tool: WriteTool;
+  pageId: string;
+  baseVersion: number;
+  confirm: Confirmation;
+  /** The full new body, from the current body at baseVersion; or why it cannot be built. */
+  build: (current: string) => Edited | P;
+};
+type Written = { status: 'written'; version: number; edited: Edited };
 
 export function createMcpActions(deps: McpDeps) {
   const { client, store } = deps;
@@ -240,6 +347,7 @@ export function createMcpActions(deps: McpDeps) {
   async function get_page(input: GetPageInput): Promise<GetPageResult> {
     const pageId = pageIdOf(input?.pageId);
     if (!pageId) return { status: 'invalid', message: MESSAGES.badPageId };
+    const outlineOnly = yes(input?.outlineOnly);
     let page;
     try {
       page = await current(pageId);
@@ -251,41 +359,62 @@ export function createMcpActions(deps: McpDeps) {
       logLine({ action: 'mcp-get-page', pageId, result: 'not-found' });
       return { status: 'not-found', message: MESSAGES.notFound };
     }
+    // From the full body, so a page over the cap can still be edited one part at a time.
+    const sections = outline(page.storage);
     const truncated = page.storage.length > MAX_STORAGE_CHARS;
-    logLine({ action: 'mcp-get-page', pageId, version: page.version, result: 'ok', truncated });
-    return {
+    logLine({
+      action: 'mcp-get-page',
+      pageId,
+      version: page.version,
+      result: 'ok',
+      truncated,
+      outlineOnly,
+      sections: sections?.length,
+    });
+    const notes = [
+      ...(truncated && !outlineOnly ? [MESSAGES.truncated] : []),
+      ...(sections ? [] : [MESSAGES.noOutline]),
+    ];
+    const head = {
       pageId: page.pageId,
       spaceId: page.spaceId,
       title: page.title,
       version: page.version,
+      ...(sections ? { sections } : {}),
+    };
+    if (outlineOnly) return { ...head, ...(notes.length ? { note: notes.join(' ') } : {}) };
+    return {
+      ...head,
       storage: truncated ? page.storage.slice(0, MAX_STORAGE_CHARS) : page.storage,
       truncated,
-      ...(truncated ? { note: MESSAGES.truncated } : {}),
+      ...(notes.length ? { note: notes.join(' ') } : {}),
     };
   }
 
   /**
-   * Writes the new body only if it scores "ignore" against the current version, or the agent confirms a
-   * destructive change with a reason. A confirmed write stores its intent before the PUT, so the trigger
-   * records it with the reason and never auto-restores it, whichever of the two records it first.
+   * The one write path of every writer. Writes the new body only if it scores "ignore" against the
+   * current version, or the agent confirms a destructive change with a reason. A confirmed write stores
+   * its intent before the PUT, so the trigger records it with the reason and never auto-restores it,
+   * whichever of the two records it first. The edit tools' bodies are built here from the current
+   * version, after the version check, so the damage score always covers the whole page.
    */
-  async function safe_update_page(input: SafeUpdateInput, caller: Caller = {}): Promise<SafeUpdateResult> {
-    const pageId = pageIdOf(input?.pageId);
-    const baseVersion = versionOf(input?.baseVersion);
-    const storage = input?.storage;
-    if (!pageId || baseVersion === undefined || typeof storage !== 'string') {
-      return { status: 'invalid', message: MESSAGES.badUpdate };
-    }
-    const confirm = input.confirm_destructive === true || input.confirm_destructive === 'true';
-    const reason = typeof input.reason === 'string' ? input.reason.trim().slice(0, MAX_REASON_CHARS) : '';
+  async function guardedWrite<P extends EditProblem = never>(
+    req: WriteRequest<P>,
+    caller: Caller,
+  ): Promise<Written | NotWritten | P> {
+    const { tool, pageId, baseVersion } = req;
+    const action = LOG_ACTION[tool];
+    const confirm = yes(req.confirm.confirm_destructive);
+    const reason =
+      typeof req.confirm.reason === 'string' ? req.confirm.reason.trim().slice(0, MAX_REASON_CHARS) : '';
     const line = (result: string, extra: Record<string, unknown> = {}) =>
-      logLine({ action: 'mcp-safe-update', pageId, baseVersion, result, caller: caller.accountId ? 'known' : 'unknown', ...extra });
+      logLine({ action, pageId, baseVersion, result, caller: caller.accountId ? 'known' : 'unknown', ...extra });
 
     let cur;
     try {
       cur = await current(pageId);
     } catch (e) {
-      logError('mcp-safe-update', pageId, e);
+      logError(action, pageId, e);
       return failureOf(e, MESSAGES.error);
     }
     if (!cur) {
@@ -296,12 +425,18 @@ export function createMcpActions(deps: McpDeps) {
       line('conflict', { currentVersion: cur.version });
       return { status: 'conflict', currentVersion: cur.version, message: MESSAGES.conflict };
     }
+    const edited = req.build(cur.storage);
+    if ('status' in edited) {
+      line(edited.status);
+      return edited;
+    }
+    const storage = edited.storage;
 
     let settings;
     try {
       settings = await store.getSettings(cur.spaceId);
     } catch (e) {
-      logError('mcp-safe-update', pageId, e);
+      logError(action, pageId, e);
       return { status: 'error', message: MESSAGES.error };
     }
     const report = scoreEdit(cur.storage, storage, settings.sensitivity);
@@ -316,7 +451,7 @@ export function createMcpActions(deps: McpDeps) {
         textRemovedRatio: Math.round(report.textRemovedRatio * 1000) / 1000,
         excerpt: report.excerpt,
         summary,
-        hint: MESSAGES.hint(summary),
+        hint: MESSAGES.hint(summary, tool),
       };
     }
 
@@ -327,7 +462,7 @@ export function createMcpActions(deps: McpDeps) {
       try {
         await store.putIntent(id, intent);
       } catch (e) {
-        logError('mcp-safe-update-intent', pageId, e);
+        logError(`${action}-intent`, pageId, e);
         return { status: 'error', message: MESSAGES.error };
       }
     }
@@ -366,7 +501,7 @@ export function createMcpActions(deps: McpDeps) {
         line('rejected', { status });
         return { status: 'rejected', message: e instanceof Conflict ? MESSAGES.needsApproval : MESSAGES.rejected };
       }
-      logError('mcp-safe-update', pageId, e);
+      logError(action, pageId, e);
       return { status: 'error', message: MESSAGES.uncertain };
     }
 
@@ -376,10 +511,10 @@ export function createMcpActions(deps: McpDeps) {
       // A v2 PUT names its version, so this should not happen. If it does, the intent and the incident
       // must follow the version that was written, or the trigger would not find the reason.
       console.error(
-        JSON.stringify({ action: 'mcp-safe-update', pageId, result: 'unexpected-version', expected: baseVersion + 1, got: version }),
+        JSON.stringify({ action, pageId, result: 'unexpected-version', expected: baseVersion + 1, got: version }),
       );
       if (destructive) {
-        await store.putIntent(`${pageId}:${version}`, intent).catch((e) => logError('mcp-safe-update-intent', pageId, e));
+        await store.putIntent(`${pageId}:${version}`, intent).catch((e) => logError(`${action}-intent`, pageId, e));
         await dropIntent();
       }
     }
@@ -416,7 +551,7 @@ export function createMcpActions(deps: McpDeps) {
         await store.deleteIntent(realId).catch(() => undefined);
       } catch (e) {
         // The page is written; the intent stays, so the trigger still records the reason.
-        logError('mcp-safe-update-record', pageId, e);
+        logError(`${action}-record`, pageId, e);
       }
     }
     if (restored) {
@@ -438,7 +573,123 @@ export function createMcpActions(deps: McpDeps) {
       };
     }
     line('written', { version, level: report.level });
-    return { status: 'written', version };
+    return { status: 'written', version, edited };
+  }
+
+  /** Replaces the whole body with the one the agent sent. */
+  async function safe_update_page(input: SafeUpdateInput, caller: Caller = {}): Promise<SafeUpdateResult> {
+    const pageId = pageIdOf(input?.pageId);
+    const baseVersion = versionOf(input?.baseVersion);
+    const storage = input?.storage;
+    if (!pageId || baseVersion === undefined || typeof storage !== 'string') {
+      return { status: 'invalid', message: MESSAGES.badUpdate };
+    }
+    const out = await guardedWrite<never>(
+      { tool: 'safe-update-page', pageId, baseVersion, confirm: input, build: () => ({ storage }) },
+      caller,
+    );
+    return out.status === 'written' ? { status: 'written', version: out.version } : out;
+  }
+
+  /** Replaces one section's body (and renames it, if asked), built on the server from the current version. */
+  async function edit_section(input: EditSectionInput, caller: Caller = {}): Promise<EditResult> {
+    const pageId = pageIdOf(input?.pageId);
+    const baseVersion = versionOf(input?.baseVersion);
+    const storage = input?.storage;
+    const newHeading = input?.newHeading ?? undefined;
+    const headingOk = newHeading === undefined || typeof newHeading === 'string';
+    if (!pageId || baseVersion === undefined || typeof storage !== 'string' || !headingOk) {
+      return { status: 'invalid', message: MESSAGES.badEdit };
+    }
+    if (newHeading !== undefined && newHeading.trim() === '') {
+      return { status: 'invalid', message: EDIT_MESSAGES.badNewHeading };
+    }
+    const target = targetOf(input.heading, input.sectionIndex);
+    if ('status' in target) return target;
+    if (target.heading === undefined && target.sectionIndex === undefined) {
+      return { status: 'invalid', message: MESSAGES.badEdit };
+    }
+    const bad = malformed(storage);
+    if (bad) return bad;
+
+    const out = await guardedWrite(
+      {
+        tool: 'edit-section',
+        pageId,
+        baseVersion,
+        confirm: input,
+        build: (page) => editSection(page, target, storage, newHeading),
+      },
+      caller,
+    );
+    if (out.status !== 'written') return out;
+    const index = out.edited.sectionIndex ?? 0;
+    return {
+      status: 'written',
+      version: out.version,
+      sectionIndex: index,
+      message: MESSAGES.sectionWritten(index, out.version),
+    };
+  }
+
+  /** Adds content at the end of the page, or of one section. */
+  async function append_to_page(input: AppendInput, caller: Caller = {}): Promise<EditResult> {
+    const pageId = pageIdOf(input?.pageId);
+    const baseVersion = versionOf(input?.baseVersion);
+    const storage = input?.storage;
+    if (!pageId || baseVersion === undefined || typeof storage !== 'string') {
+      return { status: 'invalid', message: MESSAGES.badAppend };
+    }
+    if (storage.trim() === '') return { status: 'invalid', message: EDIT_MESSAGES.emptyAppend };
+    const target = targetOf(input.afterHeading, input.sectionIndex);
+    if ('status' in target) return target;
+    const bad = malformed(storage);
+    if (bad) return bad;
+
+    const out = await guardedWrite(
+      {
+        tool: 'append-to-page',
+        pageId,
+        baseVersion,
+        confirm: input,
+        build: (page) => appendToPage(page, storage, target),
+      },
+      caller,
+    );
+    if (out.status !== 'written') return out;
+    const index = out.edited.sectionIndex;
+    return {
+      status: 'written',
+      version: out.version,
+      ...(index !== undefined ? { sectionIndex: index } : {}),
+      message: MESSAGES.appended(out.version, index),
+    };
+  }
+
+  /** Replaces plain text in the page text: once, or every occurrence with all. */
+  async function replace_text(input: ReplaceTextInput, caller: Caller = {}): Promise<EditResult> {
+    const pageId = pageIdOf(input?.pageId);
+    const baseVersion = versionOf(input?.baseVersion);
+    const { find, replace } = input ?? {};
+    if (!pageId || baseVersion === undefined || typeof find !== 'string' || typeof replace !== 'string') {
+      return { status: 'invalid', message: MESSAGES.badReplace };
+    }
+    if (find.trim().length < MIN_FIND_CHARS) return { status: 'invalid', message: EDIT_MESSAGES.findTooShort };
+    const all = yes(input.all);
+
+    const out = await guardedWrite(
+      {
+        tool: 'replace-text',
+        pageId,
+        baseVersion,
+        confirm: input,
+        build: (page) => replaceText(page, find, replace, all),
+      },
+      caller,
+    );
+    if (out.status !== 'written') return out;
+    const count = out.edited.replaced ?? 0;
+    return { status: 'written', version: out.version, replaced: count, message: MESSAGES.replaced(count, out.version) };
   }
 
   /**
@@ -509,7 +760,7 @@ export function createMcpActions(deps: McpDeps) {
     return { status: out.status, message: out.message };
   }
 
-  return { get_page, safe_update_page, list_flagged_edits, restore_page };
+  return { get_page, edit_section, append_to_page, replace_text, safe_update_page, list_flagged_edits, restore_page };
 }
 
 /* Forge wiring: one function per action. Only the declared inputs are read from the payload, which also
@@ -521,7 +772,53 @@ type Payload = Record<string, unknown> | undefined;
 let actions: ReturnType<typeof createMcpActions> | undefined;
 const live = () => (actions ??= createMcpActions({ client: confluence, store: createKvsStore() }));
 
-export const mcpGetPage = (payload: Payload) => live().get_page({ pageId: payload?.pageId });
+export const mcpGetPage = (payload: Payload) =>
+  live().get_page({ pageId: payload?.pageId, outlineOnly: payload?.outlineOnly });
+
+const callerOf = (context?: ActionContext): Caller => ({ accountId: str(context?.principal?.accountId) });
+
+export const mcpEditSection = (payload: Payload, context?: ActionContext) =>
+  live().edit_section(
+    {
+      pageId: payload?.pageId,
+      baseVersion: payload?.baseVersion,
+      heading: payload?.heading,
+      sectionIndex: payload?.sectionIndex,
+      storage: payload?.storage,
+      newHeading: payload?.newHeading,
+      confirm_destructive: payload?.confirm_destructive,
+      reason: payload?.reason,
+    },
+    callerOf(context),
+  );
+
+export const mcpAppendToPage = (payload: Payload, context?: ActionContext) =>
+  live().append_to_page(
+    {
+      pageId: payload?.pageId,
+      baseVersion: payload?.baseVersion,
+      storage: payload?.storage,
+      afterHeading: payload?.afterHeading,
+      sectionIndex: payload?.sectionIndex,
+      confirm_destructive: payload?.confirm_destructive,
+      reason: payload?.reason,
+    },
+    callerOf(context),
+  );
+
+export const mcpReplaceText = (payload: Payload, context?: ActionContext) =>
+  live().replace_text(
+    {
+      pageId: payload?.pageId,
+      baseVersion: payload?.baseVersion,
+      find: payload?.find,
+      replace: payload?.replace,
+      all: payload?.all,
+      confirm_destructive: payload?.confirm_destructive,
+      reason: payload?.reason,
+    },
+    callerOf(context),
+  );
 
 export const mcpSafeUpdatePage = (payload: Payload, context?: ActionContext) =>
   live().safe_update_page(
@@ -532,11 +829,11 @@ export const mcpSafeUpdatePage = (payload: Payload, context?: ActionContext) =>
       confirm_destructive: payload?.confirm_destructive,
       reason: payload?.reason,
     },
-    { accountId: str(context?.principal?.accountId) },
+    callerOf(context),
   );
 
 export const mcpListFlaggedEdits = (payload: Payload) =>
   live().list_flagged_edits({ spaceId: payload?.spaceId, limit: payload?.limit });
 
 export const mcpRestorePage = (payload: Payload, context?: ActionContext) =>
-  live().restore_page({ incidentId: payload?.incidentId }, { accountId: str(context?.principal?.accountId) });
+  live().restore_page({ incidentId: payload?.incidentId }, callerOf(context));

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { appendToPage, checkFragment, editSection, outline, replaceText, type Edited } from '../src/storage/edit';
 
@@ -48,6 +48,18 @@ describe('outline', () => {
       { index: 1, level: 3, title: 'x'.repeat(120) },
       { index: 2, level: 4, title: '' },
     ]);
+  });
+
+  it('reads every real storage fixture and demo page', () => {
+    const dir = new URL('./fixtures/', import.meta.url);
+    const pages = readdirSync(dir)
+      .filter((f) => f.endsWith('.xml'))
+      .map((f) => readFileSync(new URL(f, dir), 'utf8'));
+    for (const f of ['live/page-v2-version.json', 'api/page-v2-version.json']) {
+      pages.push(JSON.parse(readFileSync(new URL(f, dir), 'utf8')).body.storage.value);
+    }
+    pages.push(...demo.pages.map((p) => p.body));
+    for (const page of pages) expect(outline(page)).toBeDefined();
   });
 
   it('is undefined for storage it cannot read', () => {
@@ -147,6 +159,10 @@ describe('editSection', () => {
     const page = '<h2 style="color: red;">Old &amp; tired</h2><p>body</p>';
     const out = ok(editSection(page, { heading: 'Old & tired' }, '<p>body</p>', 'R&D <plan>'));
     expect(out.storage).toBe('<h2 style="color: red;">R&amp;D &lt;plan&gt;</h2><p>body</p>');
+  });
+
+  it('gives a self-closing heading a body when it is renamed', () => {
+    expect(ok(editSection('<h2 /><p>a</p>', { sectionIndex: 0 }, '<p>b</p>', 'Title')).storage).toBe('<h2>Title</h2><p>b</p>');
   });
 
   it('answers no-match for an unknown heading or index, and lists the indexes of a repeated heading', () => {

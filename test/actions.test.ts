@@ -12,6 +12,8 @@ import { Conflict, ConfluenceError, NotFound, NotPermitted, type PageVersion } f
 import { onPageUpdate } from '../src/guard/on-update';
 import { RESTORE_PREFIX } from '../src/guard/restore';
 import {
+  AGENT_CONFIRMED_MESSAGE,
+  AGENT_EDIT_MESSAGE,
   createMcpActions,
   MAX_STORAGE_CHARS,
   type McpClient,
@@ -149,6 +151,7 @@ describe('get_page', () => {
       spaceId: SPACE,
       title: `Page ${PAGE}`,
       version: 2,
+      sections: [],
       storage: '<p>two</p>',
       truncated: false,
     });
@@ -673,5 +676,261 @@ describe('restore_page', () => {
     await store.put(incident({ version: 2 }));
     await store.claimRestore(`${PAGE}:2`);
     expect(await actions.restore_page({ incidentId: `${PAGE}:2` }, caller)).toMatchObject({ status: 'busy' });
+  });
+});
+
+/* ---- Edit tools: one part of a page, built on the server, through safe-update-page's write path ---- */
+
+const demoPages = JSON.parse(readFileSync(new URL('../scripts/demo-pages.json', import.meta.url), 'utf8')) as {
+  pages: Array<{ body: string }>;
+};
+const runbook = demoPages.pages[0].body;
+const layoutPage = readFileSync(new URL('./fixtures/edit-layout.xml', import.meta.url), 'utf8');
+/** A long piece of the runbook the write results must never carry. */
+const runbookText = 'Decide the severity within ten minutes';
+const writtenBody = () => fake.client.updatePage.mock.calls[0][1];
+
+describe('get_page outline', () => {
+  it('lists the sections next to the body', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const out = (await actions.get_page({ pageId: PAGE })) as { sections: unknown[]; storage: string };
+    expect(out.storage).toBe(runbook);
+    expect(out.sections).toHaveLength(6);
+    expect(out.sections[2]).toEqual({ index: 2, level: 2, title: 'Triage' });
+  });
+
+  it('returns title, version and sections without the body when outlineOnly is true', async () => {
+    fake.addPage(PAGE, [layoutPage]);
+    for (const outlineOnly of [true, 'true']) {
+      const out = await actions.get_page({ pageId: PAGE, outlineOnly });
+      expect(out).toEqual({
+        pageId: PAGE,
+        spaceId: SPACE,
+        title: `Page ${PAGE}`,
+        version: 1,
+        sections: [
+          { index: 0, level: 2, title: 'Overview' },
+          { index: 1, level: 3, title: 'Scope' },
+          { index: 2, level: 2, title: 'Owners' },
+          { index: 3, level: 2, title: 'Runbook' },
+          { index: 4, level: 3, title: 'Escalation' },
+          { index: 5, level: 2, title: 'Q&A' },
+        ],
+      });
+    }
+  });
+
+  it('outlines a page over the storage cap from its full body', async () => {
+    fake.addPage(PAGE, [`<h2>First</h2><p>${'x'.repeat(MAX_STORAGE_CHARS)}</p><h2>Last</h2><p>end</p>`]);
+    const out = (await actions.get_page({ pageId: PAGE })) as { sections: Array<{ title: string }>; truncated: boolean; note: string };
+    expect(out.truncated).toBe(true);
+    expect(out.sections.map((s) => s.title)).toEqual(['First', 'Last']);
+    expect(out.note).toMatch(/edit-section/);
+  });
+
+  it('says so when it cannot read the page structure, instead of an outline', async () => {
+    fake.addPage(PAGE, ['<h2>Open<p>never closed']);
+    const out = await actions.get_page({ pageId: PAGE, outlineOnly: true });
+    expect(out).not.toHaveProperty('sections');
+    expect((out as { note: string }).note).toMatch(/safe-update-page/);
+  });
+});
+
+describe('edit_section', () => {
+  it('writes one section as the user, built from the current version, and returns no body', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const out = await actions.edit_section(
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p>Call the lead.</p>' },
+      caller,
+    );
+    expect(out).toEqual({ status: 'written', version: 2, sectionIndex: 2, message: expect.stringMatching(/version 2/) });
+    const start = runbook.indexOf('<h2>Triage</h2>') + '<h2>Triage</h2>'.length;
+    expect(writtenBody()).toBe(runbook.slice(0, start) + '<p>Call the lead.</p>' + runbook.slice(runbook.indexOf('<h2>Mitigation</h2>')));
+    const [, , base, message, as, title] = fake.client.updatePage.mock.calls[0];
+    expect([base, message, as, title]).toEqual([1, AGENT_EDIT_MESSAGE, 'user', `Page ${PAGE}`]);
+    expect(JSON.stringify(out)).not.toContain('Mitigation');
+    expect(await incidents()).toEqual([]);
+  });
+
+  it('edits by sectionIndex and renames, on a page built from layouts', async () => {
+    fake.addPage(PAGE, [layoutPage]);
+    const out = await actions.edit_section(
+      { pageId: PAGE, baseVersion: '1', sectionIndex: 1, newHeading: 'In scope', storage: '<p>Cards and wallets.</p>' },
+      caller,
+    );
+    expect(out).toMatchObject({ status: 'written', version: 2, sectionIndex: 1 });
+    expect(writtenBody()).toContain('<h3>In scope</h3><p>Cards and wallets.</p></ac:layout-cell><ac:layout-cell><h2>Owners</h2>');
+  });
+
+  it('answers no-match or ambiguous and writes nothing', async () => {
+    fake.addPage(PAGE, ['<h2>Notes</h2><p>a</p><h2>Notes</h2><p>b</p>']);
+    expect(await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Plan', storage: '<p/>' }, caller)).toMatchObject({
+      status: 'no-match',
+    });
+    expect(await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Notes', storage: '<p/>' }, caller)).toEqual({
+      status: 'ambiguous',
+      sectionIndexes: [0, 1],
+      message: expect.stringMatching(/sectionIndex/),
+    });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+
+  it('refuses a section edit that removes most of the page, and writes it once confirmed with a reason', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const edit = { pageId: PAGE, baseVersion: 1, heading: 'Payments incident runbook', storage: '<p>Moved to the new runbook.</p>' };
+    const refused = await actions.edit_section(edit, caller);
+    expect(refused).toMatchObject({ status: 'refused', level: expect.stringMatching(/flag|wipe/) });
+    expect((refused as { hint: string }).hint).toMatch(/edit-section again with confirm_destructive: true/);
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+
+    const out = await actions.edit_section({ ...edit, confirm_destructive: true, reason: 'Replaced by the new runbook' }, caller);
+    expect(out).toMatchObject({ status: 'written', version: 2 });
+    expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
+    expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
+      [`${PAGE}:2`, 'open', 'Replaced by the new runbook'],
+    ]);
+    expect(JSON.stringify([refused, out])).not.toContain(runbookText);
+  });
+
+  it('answers conflict on a stale baseVersion before looking for the section', async () => {
+    fake.addPage(PAGE, [runbook, runbook]);
+    const out = await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Nope', storage: '<p/>' }, caller);
+    expect(out).toEqual({ status: 'conflict', currentVersion: 2, message: expect.any(String) });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+
+  it('refuses malformed content or a missing target without calling Confluence', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const bad = [
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p>open' },
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p>a<br></p>' },
+      { pageId: PAGE, baseVersion: 1, storage: '<p/>' },
+      { pageId: PAGE, baseVersion: 1, sectionIndex: -1, storage: '<p/>' },
+      { pageId: PAGE, baseVersion: 1, sectionIndex: 'two', storage: '<p/>' },
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: 5 },
+      { pageId: PAGE, baseVersion: 0, heading: 'Triage', storage: '<p/>' },
+      { pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p/>', newHeading: ' ' },
+    ];
+    for (const input of bad) {
+      const out = await actions.edit_section(input as never, caller);
+      expect(out, JSON.stringify(input)).toMatchObject({ status: 'invalid', message: expect.any(String) });
+    }
+    expect((await actions.edit_section(bad[1] as never, caller) as { message: string }).message).toMatch(/<br\/>/);
+    expect(fake.client.getCurrent).not.toHaveBeenCalled();
+  });
+
+  it('answers unsupported for a page whose storage it cannot read, and writes nothing', async () => {
+    fake.addPage(PAGE, ['<h2>A</h2><p>open']);
+    expect(await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'A', storage: '<p/>' }, caller)).toMatchObject({
+      status: 'unsupported',
+    });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+
+  it('answers not-found with nothing about a page the user cannot view', async () => {
+    fake.addPage(HIDDEN, ['<h2>Secret plans</h2><p>secret</p>'], { canView: false, title: 'Secret plans' });
+    const out = await actions.edit_section({ pageId: HIDDEN, baseVersion: 1, heading: 'Secret plans', storage: '<p/>' }, caller);
+    expect(out).toEqual({ status: 'not-found', message: expect.any(String) });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+
+  it('answers not-permitted when the user can view but not edit the page', async () => {
+    fake.addPage(PAGE, [runbook], { canEdit: false });
+    const out = await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Triage', storage: '<p>x</p>' }, caller);
+    expect(out).toMatchObject({ status: 'not-permitted' });
+  });
+});
+
+describe('append_to_page', () => {
+  it('adds to the end of the page, or of a section, and is never refused as destructive', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const end = await actions.append_to_page({ pageId: PAGE, baseVersion: 1, storage: '<p>Reviewed in December.</p>' }, caller);
+    expect(end).toEqual({ status: 'written', version: 2, message: expect.stringMatching(/end of the page.+version 2/) });
+    expect(writtenBody()).toBe(runbook + '<p>Reviewed in December.</p>');
+
+    const section = await actions.append_to_page(
+      { pageId: PAGE, baseVersion: 2, storage: '<p>Also check refunds.</p>', afterHeading: 'Triage' },
+      caller,
+    );
+    expect(section).toMatchObject({ status: 'written', version: 3, sectionIndex: 2 });
+    expect(fake.client.updatePage.mock.calls[1][1]).toContain('<p>Also check refunds.</p><h2>Mitigation</h2>');
+    expect(await incidents()).toEqual([]);
+  });
+
+  it('adds inside the last layout cell of a page built from layouts', async () => {
+    fake.addPage(PAGE, [layoutPage]);
+    await actions.append_to_page({ pageId: PAGE, baseVersion: 1, storage: '<p>Added.</p>' }, caller);
+    expect(writtenBody().endsWith('<p>Added.</p></ac:layout-cell></ac:layout-section></ac:layout>')).toBe(true);
+  });
+
+  it('answers no-match, conflict and invalid like the other edit tools', async () => {
+    fake.addPage(PAGE, [runbook, runbook]);
+    expect(await actions.append_to_page({ pageId: PAGE, baseVersion: 2, storage: '<p/>', afterHeading: 'Nope' }, caller)).toMatchObject({
+      status: 'no-match',
+    });
+    expect(await actions.append_to_page({ pageId: PAGE, baseVersion: 1, storage: '<p>x</p>' }, caller)).toMatchObject({
+      status: 'conflict',
+      currentVersion: 2,
+    });
+    expect(await actions.append_to_page({ pageId: PAGE, baseVersion: 2, storage: '' }, caller)).toMatchObject({ status: 'invalid' });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+});
+
+describe('replace_text', () => {
+  it('replaces text that occurs once and says how many it replaced', async () => {
+    fake.addPage(PAGE, [runbook]);
+    const out = await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'two percent', replace: '2%' }, caller);
+    expect(out).toEqual({ status: 'written', version: 2, replaced: 1, message: expect.stringMatching(/1 occurrence.+version 2/) });
+    expect(writtenBody()).toBe(runbook.replace('two percent', '2%'));
+  });
+
+  it('asks for all: true when the text occurs more than once, then replaces every one', async () => {
+    fake.addPage(PAGE, [layoutPage]);
+    expect(await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'ledger', replace: 'books' }, caller)).toEqual({
+      status: 'ambiguous',
+      count: 7,
+      message: expect.stringMatching(/all: true/),
+    });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+    const out = await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'ledger', replace: 'books', all: true }, caller);
+    expect(out).toMatchObject({ status: 'written', replaced: 7 });
+    expect(writtenBody()).toContain('<ac:parameter ac:name="title">Runbook details for the ledger</ac:parameter>');
+  });
+
+  it('still refuses a replace that empties the page', async () => {
+    const page = '<p>This page holds the only copy of the on-call rota for the payments team.</p>';
+    fake.addPage(PAGE, [page]);
+    const out = await actions.replace_text(
+      { pageId: PAGE, baseVersion: 1, find: 'This page holds the only copy of the on-call rota for the payments team.', replace: '' },
+      caller,
+    );
+    expect(out).toMatchObject({ status: 'refused', level: 'wipe' });
+    expect((out as { hint: string }).hint).toMatch(/replace-text again/);
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+  });
+
+  it('refuses a short find or a missing replace without calling Confluence', async () => {
+    fake.addPage(PAGE, [runbook]);
+    for (const input of [
+      { pageId: PAGE, baseVersion: 1, find: 'ab', replace: 'x' },
+      { pageId: PAGE, baseVersion: 1, find: 'two percent' },
+      { pageId: PAGE, baseVersion: 1, find: 3, replace: 'x' },
+    ]) {
+      expect(await actions.replace_text(input as never, caller)).toMatchObject({ status: 'invalid' });
+    }
+    expect(fake.client.getCurrent).not.toHaveBeenCalled();
+  });
+
+  it('logs ids and outcomes only: no find text, heading or content', async () => {
+    fake.addPage(PAGE, [runbook]);
+    await actions.replace_text({ pageId: PAGE, baseVersion: 1, find: 'two percent', replace: 'Zanzibar rule' }, caller);
+    await actions.edit_section({ pageId: PAGE, baseVersion: 2, heading: 'Triage', storage: '<p>Quokka step</p>' }, caller);
+    await actions.append_to_page({ pageId: PAGE, baseVersion: 3, storage: '<p>Wombat note</p>' }, caller);
+    const text = allLogs();
+    expect(text).toContain('"mcp-replace-text"');
+    expect(text).toContain('"mcp-edit-section"');
+    expect(text).toContain('"mcp-append-to-page"');
+    expect(text).not.toMatch(/two percent|Zanzibar|Triage|Quokka|Wombat/);
   });
 });

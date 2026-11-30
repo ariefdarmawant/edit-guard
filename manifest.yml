@@ -20,23 +20,171 @@ modules:
       function: mcp-get-page
       actionVerb: GET
       description: >-
-        Read a Confluence page before changing it: title, space id, current version and storage-format body.
-        Pass that version as baseVersion to safe-update-page. If truncated is true, do not write the body
-        back.
+        Read a page before changing it: title, version, an outline of its sections (index, level, title) and
+        the storage body. outlineOnly true leaves the body out. Pass the version as baseVersion to the edit
+        tools. If truncated is true, do not write it back.
       inputs:
         pageId:
           title: Page id
           type: string
           description: The numeric id of the Confluence page.
           required: true
+        outlineOnly:
+          title: Outline only
+          type: boolean
+          description: Optional. True returns title, version and sections without the body.
+          required: false
+    - key: edit-section
+      name: Edit section
+      function: mcp-edit-section
+      actionVerb: UPDATE
+      description: >-
+        Change one section of a page; prefer this to safe-update-page. Read the outline with get-page, pass
+        baseVersion. A section ends at the next heading of its level or higher; headings in tables or macros
+        do not count. Big removals need confirm_destructive.
+      inputs:
+        pageId:
+          title: Page id
+          type: string
+          description: The numeric id of the Confluence page.
+          required: true
+        baseVersion:
+          title: Base version
+          type: integer
+          description: The version number get-page returned, which this change is based on.
+          required: true
+        heading:
+          title: Heading
+          type: string
+          description: The exact heading text of the section, as in the get-page outline. Or pass sectionIndex.
+          required: false
+        sectionIndex:
+          title: Section index
+          type: integer
+          description: The section's index in the get-page outline, from 0. Needed when a heading is repeated.
+          required: false
+        storage:
+          title: New section body
+          type: string
+          description: >-
+            The new section body in storage format (XHTML), without the heading. It replaces everything up
+            to where the section ends, subsections included. Must be well-formed: close every tag, write
+            empty ones as <br/>, and & as &amp;.
+          required: true
+        newHeading:
+          title: New heading
+          type: string
+          description: Optional. Plain text to rename the section heading.
+          required: false
+        confirm_destructive:
+          title: Confirm destructive change
+          type: boolean
+          description: Set to true only after a refusal, when removing that content is intended.
+          required: false
+        reason:
+          title: Reason
+          type: string
+          description: Why the destructive change is intended. Required with confirm_destructive; people
+            reviewing the edit read it.
+          required: false
+    - key: append-to-page
+      name: Append to page
+      function: mcp-append-to-page
+      actionVerb: UPDATE
+      description: >-
+        Add content at the end of a page, or of one section with afterHeading; prefer this to safe-update-
+        page. Read the outline with get-page first and pass baseVersion. The write is checked like any
+        other.
+      inputs:
+        pageId:
+          title: Page id
+          type: string
+          description: The numeric id of the Confluence page.
+          required: true
+        baseVersion:
+          title: Base version
+          type: integer
+          description: The version number get-page returned, which this change is based on.
+          required: true
+        storage:
+          title: Content to add
+          type: string
+          description: >-
+            The content to add in Confluence storage format (XHTML). Must be well-formed: close every tag,
+            write empty ones as <br/>, and write & as &amp;.
+          required: true
+        afterHeading:
+          title: After heading
+          type: string
+          description: Optional. The exact heading of the section to add to the end of. Leave out to add at the end of the page.
+          required: false
+        sectionIndex:
+          title: Section index
+          type: integer
+          description: Optional. The index of that section in the get-page outline, from 0, when its heading is repeated.
+          required: false
+        confirm_destructive:
+          title: Confirm destructive change
+          type: boolean
+          description: Set to true only after a refusal, when removing that content is intended.
+          required: false
+        reason:
+          title: Reason
+          type: string
+          description: Why the destructive change is intended. Required with confirm_destructive.
+          required: false
+    - key: replace-text
+      name: Replace text
+      function: mcp-replace-text
+      actionVerb: UPDATE
+      description: >-
+        Replace plain text on a page; prefer this to safe-update-page for wording. Looks in page text only,
+        not in tags, attributes, macro parameters or code blocks. Must occur once unless all is true. Pass
+        baseVersion. Big removals need confirm_destructive.
+      inputs:
+        pageId:
+          title: Page id
+          type: string
+          description: The numeric id of the Confluence page.
+          required: true
+        baseVersion:
+          title: Base version
+          type: integer
+          description: The version number get-page returned, which this change is based on.
+          required: true
+        find:
+          title: Find
+          type: string
+          description: The plain text to find, at least 3 characters. Exact and case-sensitive.
+          required: true
+        replace:
+          title: Replace with
+          type: string
+          description: The plain text to put in its place. May be empty to delete the text.
+          required: true
+        all:
+          title: Replace all
+          type: boolean
+          description: Optional. True replaces every occurrence; otherwise the text must occur once.
+          required: false
+        confirm_destructive:
+          title: Confirm destructive change
+          type: boolean
+          description: Set to true only after a refusal, when removing that content is intended.
+          required: false
+        reason:
+          title: Reason
+          type: string
+          description: Why the destructive change is intended. Required with confirm_destructive.
+          required: false
     - key: safe-update-page
       name: Safe update page
       function: mcp-safe-update-page
       actionVerb: UPDATE
       description: >-
-        Replace a page body. Read it with get-page first and pass baseVersion. A change that removes a lot
-        is refused; to make it anyway, call again with confirm_destructive true and a reason, which is
-        recorded for people to review.
+        Replace a whole page body. Prefer edit-section, append-to-page or replace-text. Read the page with
+        get-page first and pass baseVersion. A change that removes a lot is refused; to make it anyway, call
+        again with confirm_destructive true and a reason.
       inputs:
         pageId:
           title: Page id
@@ -132,6 +280,9 @@ modules:
       name: Edit Guard
       tools:
         - get-page
+        - edit-section
+        - append-to-page
+        - replace-text
         - safe-update-page
         - list-flagged-edits
         - restore-page
@@ -142,6 +293,12 @@ modules:
       handler: index.mcpGetPage
     - key: mcp-safe-update-page
       handler: index.mcpSafeUpdatePage
+    - key: mcp-edit-section
+      handler: index.mcpEditSection
+    - key: mcp-append-to-page
+      handler: index.mcpAppendToPage
+    - key: mcp-replace-text
+      handler: index.mcpReplaceText
     - key: mcp-list-flagged-edits
       handler: index.mcpListFlaggedEdits
     - key: mcp-restore-page

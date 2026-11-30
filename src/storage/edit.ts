@@ -83,7 +83,9 @@ type Doc = {
 };
 
 /** HTML elements with no content: storage is XHTML, so each must be written self-closed, as <br/>. */
-const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+const VOID = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
 const LONE_AMP = /&(?!(?:#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);)/i;
 const ATTRIBUTES = /^(?:\s+[a-z_][\w:.-]*\s*=\s*(?:"[^"<]*"|'[^'<]*'))*\s*$/i;
 
@@ -166,7 +168,8 @@ function parse(storage: string): Doc | string {
         lastCellClose = t.start;
       }
       if (open && top.start === open.start) {
-        headings.push({ ...open, closeStart: t.start, end: t.end, title: collapse(decodeEntities(title)), sectionEnd: n });
+        const full = collapse(decodeEntities(title));
+        headings.push({ ...open, closeStart: t.start, end: t.end, title: full, sectionEnd: n });
         open = undefined;
       }
       continue;
@@ -177,7 +180,8 @@ function parse(storage: string): Doc | string {
     if (isHeading(name) && place !== undefined && !open) {
       const level = Number(name[1]);
       if (t.selfClosing) {
-        headings.push({ level, start: t.start, openEnd: t.end, closeStart: -1, end: t.end, title: '', container: place, sectionEnd: n });
+        const empty = { closeStart: -1, end: t.end, title: '', sectionEnd: n };
+        headings.push({ level, start: t.start, openEnd: t.end, container: place, ...empty });
       } else {
         open = { level, start: t.start, openEnd: t.end, container: place };
         title = '';
@@ -222,7 +226,9 @@ function resolve(doc: Doc, target: Target): Heading | EditProblem {
   if (target.sectionIndex !== undefined) {
     const h = doc.headings[target.sectionIndex];
     if (!h) return { status: 'no-match', message: EDIT_MESSAGES.noIndex(target.sectionIndex, doc.headings.length) };
-    if (wanted !== undefined && !matches(h)) return { status: 'no-match', message: EDIT_MESSAGES.mismatch(target.sectionIndex) };
+    if (wanted !== undefined && !matches(h)) {
+      return { status: 'no-match', message: EDIT_MESSAGES.mismatch(target.sectionIndex) };
+    }
     return h;
   }
   if (wanted === undefined) return { status: 'invalid', message: EDIT_MESSAGES.needTarget };
@@ -251,7 +257,9 @@ const isProblem = (v: object): v is EditProblem => 'status' in v;
  * subsections too) with `body`. `newHeading` renames it, as plain text, keeping the heading's attributes.
  */
 export function editSection(page: string, target: Target, body: string, newHeading?: string): Edited | EditProblem {
-  if (newHeading !== undefined && newHeading.trim() === '') return { status: 'invalid', message: EDIT_MESSAGES.badNewHeading };
+  if (newHeading !== undefined && newHeading.trim() === '') {
+    return { status: 'invalid', message: EDIT_MESSAGES.badNewHeading };
+  }
   const doc = prepare(page, body);
   if (isProblem(doc)) return doc;
   const h = resolve(doc, target);
@@ -259,7 +267,9 @@ export function editSection(page: string, target: Target, body: string, newHeadi
   const index = doc.headings.indexOf(h);
   let heading = page.slice(h.start, h.end);
   if (newHeading !== undefined) {
-    const openTag = h.closeStart === -1 ? page.slice(h.start, h.end).replace(/\s*\/>$/, '>') : page.slice(h.start, h.openEnd);
+    // A self-closing <h2/> gets a body: its open tag without the slash.
+    const openTag =
+      h.closeStart === -1 ? page.slice(h.start, h.end).replace(/\s*\/>$/, '>') : page.slice(h.start, h.openEnd);
     heading = `${openTag}${escapeText(collapse(newHeading))}</h${h.level}>`;
   }
   return { storage: page.slice(0, h.start) + heading + body + page.slice(h.sectionEnd), sectionIndex: index };
@@ -351,7 +361,9 @@ export function replaceText(page: string, find: string, replace: string, all: bo
     const split = collapse(joined).includes(collapse(wanted));
     return { status: 'no-match', message: split ? EDIT_MESSAGES.textSplit : EDIT_MESSAGES.textNotFound };
   }
-  if (hits.length > 1 && !all) return { status: 'ambiguous', count: hits.length, message: EDIT_MESSAGES.ambiguousText(hits.length) };
+  if (hits.length > 1 && !all) {
+    return { status: 'ambiguous', count: hits.length, message: EDIT_MESSAGES.ambiguousText(hits.length) };
+  }
   const escaped = escapeText(replace);
   const parts: string[] = [];
   let from = 0;

@@ -1,7 +1,15 @@
 import { onPageUpdate, type TriggerResult } from './guard/on-update';
 
 export { bylineProperties, uiResolver } from './ui/resolvers';
-export { mcpGetPage, mcpListFlaggedEdits, mcpRestorePage, mcpSafeUpdatePage } from './mcp/actions';
+export {
+  mcpAppendToPage,
+  mcpEditSection,
+  mcpGetPage,
+  mcpListFlaggedEdits,
+  mcpReplaceText,
+  mcpRestorePage,
+  mcpSafeUpdatePage,
+} from './mcp/actions';
 
 /**
  * Page trigger (`page-edits`): score, record, auto-restore. Takes the event only: Forge passes the
