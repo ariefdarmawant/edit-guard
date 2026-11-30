@@ -1,14 +1,10 @@
 /* Space page: every damaging edit Edit Guard found in this space, and the space's settings. */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box,
-  Button,
-  ButtonGroup,
-  DynamicTable,
   Heading,
   Inline,
   Label,
-  Link,
   LoadingButton,
   RadioGroup,
   SectionMessage,
@@ -16,23 +12,15 @@ import ForgeReconciler, {
   Stack,
   Text,
   Toggle,
-  User,
   xcss,
 } from '@forge/react';
 import type { CommentsSetting, SpaceSettings } from '../store/incidents';
 import type { ActionResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
-import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
-import {
-  agentReasonText,
-  COMMENT_OPTIONS,
-  decidedBy,
-  removedSectionsText,
-  restoredAsText,
-  SENSITIVITY_OPTIONS,
-} from './copy';
+import { call, failed, ResultMessage } from './common';
+import { COMMENT_OPTIONS, SENSITIVITY_OPTIONS } from './copy';
+import { ReviewTable, type ReviewList } from './review-table';
 
 const LIMIT = 100;
-const ROWS_PER_PAGE = 20;
 
 const panel = xcss({
   borderColor: 'color.border',
@@ -42,187 +30,7 @@ const panel = xcss({
   padding: 'space.300',
 });
 
-type Action = 'restore' | 'keepEdit' | 'dismiss';
-type Busy = { id: string; action: Action } | undefined;
-
-const HEAD = {
-  cells: [
-    { key: 'page', content: 'Page', width: 22 },
-    { key: 'editor', content: 'Editor', width: 16 },
-    { key: 'time', content: 'When', width: 11 },
-    { key: 'lost', content: 'What was lost', width: 25 },
-    { key: 'status', content: 'Status', width: 12 },
-    { key: 'actions', content: 'Actions', width: 14 },
-  ],
-};
-
-function PageCell({ r }: { r: SpaceRow }) {
-  return (
-    <Stack space="space.025">
-      {r.url ? <Link href={r.url}>{r.title || 'Untitled page'}</Link> : <Text>{r.title || 'Untitled page'}</Text>}
-      <Text size="small" color="color.text.subtle">
-        Edit {r.version}
-      </Text>
-    </Stack>
-  );
-}
-
-function LostCell({ r }: { r: SpaceRow }) {
-  const sections = removedSectionsText(r.removedHeadings);
-  return (
-    <Stack space="space.025">
-      <Text>{r.level === 'wipe' ? `Emptied: ${r.lost}` : r.lost}</Text>
-      {sections ? <Text size="small">{sections}</Text> : null}
-      {r.excerpt ? (
-        <Text size="small" color="color.text.subtle" maxLines={2}>
-          {r.excerpt}
-        </Text>
-      ) : null}
-      {r.agentReason ? <Text size="small">{agentReasonText(r.agentReason)}</Text> : null}
-      {r.note ? (
-        <Text size="small" color="color.text.warning">
-          {r.note}
-        </Text>
-      ) : null}
-    </Stack>
-  );
-}
-
-function EditorCell({ r }: { r: SpaceRow }) {
-  return (
-    <Stack space="space.025">
-      {r.editorId ? <User accountId={r.editorId} /> : <Text>Unknown</Text>}
-      {r.agentReason ? (
-        <Text size="small" color="color.text.subtle">
-          Through an AI agent, as this person
-        </Text>
-      ) : null}
-    </Stack>
-  );
-}
-
-/** The status, who decided and when (A5), and the versions a restore used (B4). */
-function StatusCell({ r }: { r: SpaceRow }) {
-  const by = decidedBy(r.status);
-  const versions = r.status === 'restored' || r.status === 'auto-restored' ? restoredAsText(r) : '';
-  return (
-    <Stack space="space.050">
-      <StatusLozenge status={r.status} />
-      {by ? (
-        <Text size="small">
-          {by} {r.resolvedBy ? <User accountId={r.resolvedBy} /> : 'someone'}
-          {r.resolvedAt ? `, ${when(r.resolvedAt)}` : ''}
-        </Text>
-      ) : null}
-      {versions ? (
-        <Text size="small" color="color.text.subtle">
-          {versions}
-        </Text>
-      ) : null}
-    </Stack>
-  );
-}
-
-function Actions({ r, busy, act }: { r: SpaceRow; busy: Busy; act: (id: string, a: Action) => void }) {
-  const button = (action: Action, label: string, appearance?: 'primary' | 'subtle') => (
-    <LoadingButton
-      spacing="compact"
-      appearance={appearance}
-      isLoading={busy?.id === r.id && busy.action === action}
-      isDisabled={busy !== undefined}
-      onClick={() => act(r.id, action)}
-    >
-      {label}
-    </LoadingButton>
-  );
-  switch (r.status) {
-    case 'open':
-      return (
-        <ButtonGroup label="Decide on this edit">
-          {button('restore', 'Restore', 'primary')}
-          <Link href={compareUrl(r.pageId, r.prevVersion, r.version)} openNewTab>
-            Compare
-          </Link>
-          {button('dismiss', 'Dismiss', 'subtle')}
-        </ButtonGroup>
-      );
-    case 'changed-since':
-      return (
-        <ButtonGroup label="Decide on this edit">
-          <Link href={compareUrl(r.pageId, r.prevVersion, r.version)} openNewTab>
-            Compare
-          </Link>
-          {button('dismiss', 'Dismiss', 'subtle')}
-        </ButtonGroup>
-      );
-    case 'restored':
-    case 'auto-restored':
-      return button('keepEdit', 'Keep the edit instead');
-    default:
-      return null;
-  }
-}
-
-function Incidents({ onResult }: { onResult: (r: ActionResult) => void }) {
-  const [rows, setRows] = useState<SpaceRow[] | undefined>();
-  const [loadError, setLoadError] = useState(false);
-  const [busy, setBusy] = useState<Busy>();
-
-  const load = useCallback(async () => {
-    try {
-      setRows(await call<SpaceRow[]>('spaceList', { limit: LIMIT }));
-      setLoadError(false);
-    } catch {
-      setLoadError(true);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const act = async (id: string, action: Action) => {
-    setBusy({ id, action });
-    try {
-      onResult(await call<ActionResult>(action, { incidentId: id }));
-    } catch {
-      onResult(failed());
-    } finally {
-      setBusy(undefined);
-      await load();
-    }
-  };
-
-  if (loadError && !rows) {
-    return (
-      <Stack space="space.100">
-        <SectionMessage appearance="error">Edit Guard could not load the list of edits.</SectionMessage>
-        <Button onClick={() => void load()}>Try again</Button>
-      </Stack>
-    );
-  }
-
-  return (
-    <DynamicTable
-      caption="Damaging edits, newest first"
-      head={HEAD}
-      isLoading={rows === undefined}
-      rowsPerPage={ROWS_PER_PAGE}
-      emptyView={<Text>No damaging edits recorded in this space yet.</Text>}
-      rows={(rows ?? []).map((r) => ({
-        key: r.id,
-        cells: [
-          { key: 'page', content: <PageCell r={r} /> },
-          { key: 'editor', content: <EditorCell r={r} /> },
-          { key: 'time', content: <Text>{when(r.at)}</Text> },
-          { key: 'lost', content: <LostCell r={r} /> },
-          { key: 'status', content: <StatusCell r={r} /> },
-          { key: 'actions', content: <Actions r={r} busy={busy} act={act} /> },
-        ],
-      }))}
-    />
-  );
-}
+const loadSpaceList = async (): Promise<ReviewList> => ({ rows: await call<SpaceRow[]>('spaceList', { limit: LIMIT }) });
 
 const commentsOf = (value: string): CommentsSetting =>
   COMMENT_OPTIONS.find((o) => o.value === value)?.value ?? 'auto-restores';
@@ -318,7 +126,8 @@ function Settings() {
             />
             <Text size="small" color="color.text.subtle">
               At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2
-              or more. A table counts as removed only when most of its text is gone, so turning a table into a list is not flagged.
+              or more. A table counts as removed only when most of its text is gone, so turning a table into a list is
+              not flagged.
             </Text>
           </Stack>
           {message ? (
@@ -390,7 +199,12 @@ function App() {
         </Text>
       </Stack>
       {result ? <ResultMessage result={result} /> : null}
-      <Incidents onResult={setResult} />
+      <ReviewTable
+        load={loadSpaceList}
+        caption="Damaging edits, newest first"
+        emptyText="No damaging edits recorded in this space yet."
+        onResult={setResult}
+      />
       <Settings />
     </Stack>
   );

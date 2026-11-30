@@ -116,6 +116,17 @@ modules:
       render: native
       resolver:
         function: ui-resolver
+  confluence:globalPage:
+    # Damaging edits of every space, on pages the viewer can view (checked as the user per row and per
+    # action), with the same actions as the space page and no settings. The key is ALL_SPACES_PAGE_KEY in
+    # src/ui/resolvers.ts: the resolver scopes calls from this module to every space by it.
+    - key: edit-guard-all-spaces
+      title: Edit Guard
+      route: edit-guard
+      resource: global-page
+      render: native
+      resolver:
+        function: ui-resolver
   rovo:mcp:
     - key: edit-guard-mcp
       name: Edit Guard
@@ -144,6 +155,8 @@ resources:
     path: src/ui/byline.tsx
   - key: space-page
     path: src/ui/space-page.tsx
+  - key: global-page
+    path: src/ui/global-page.tsx
 permissions:
   scopes:
     - read:confluence-content.summary

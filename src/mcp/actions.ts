@@ -5,6 +5,7 @@ import { scoreEdit, type DamageReport } from '../score/damage';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
 import { createUiHandlers, type UiClient } from '../ui/resolvers';
+import { listViewable } from '../ui/viewable';
 
 /*
  * The MCP tools (`rovo:mcp` module `edit-guard-mcp`): get-page, safe-update-page, list-flagged-edits,
@@ -207,12 +208,6 @@ function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
     ...(i.restoredVersion !== undefined ? { restoredVersion: i.restoredVersion } : {}),
     ...(i.note !== undefined ? { note: i.note } : {}),
   };
-}
-
-async function mapInBatches<T, R>(items: T[], size: number, fn: (t: T) => Promise<R>): Promise<R[]> {
-  const out: R[] = [];
-  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
-  return out;
 }
 
 export type GetPageInput = { pageId?: unknown };
@@ -447,8 +442,8 @@ export function createMcpActions(deps: McpDeps) {
   }
 
   /**
-   * Newest first, only pages the user can view. Reads `limit` incidents at a time and checks each page
-   * once, until `limit` visible rows are found, the incidents run out, or MAX_LIST_READS reads are done.
+   * Newest first, only pages the user can view (listViewable, shared with the all-spaces page): at most
+   * MAX_LIST_READS reads of `limit` incidents.
    */
   async function list_flagged_edits(input: ListInput): Promise<ListResult> {
     const limit = clampLimit(input?.limit);
@@ -466,40 +461,22 @@ export function createMcpActions(deps: McpDeps) {
       return failureOf(e, MESSAGES.error);
     }
 
-    const views = new Map<string, { title: string } | undefined>();
-    const seen = new Set<string>();
-    const edits: FlaggedEdit[] = [];
-    let cursor: string | undefined;
-    let reads = 0;
+    let edits: FlaggedEdit[];
+    let more: boolean;
+    let reads: number;
     try {
-      do {
-        const page = await store.listPage(scope, limit, cursor);
-        cursor = page.cursor;
-        reads++;
-        const fresh = page.incidents.filter((i) => !seen.has(i.id));
-        fresh.forEach((i) => seen.add(i.id));
-        const unchecked = [...new Set(fresh.map((i) => i.pageId))].filter((id) => !views.has(id));
-        for (const [id, view] of await mapInBatches(unchecked, VIEW_CHECKS_IN_PARALLEL, async (id) => {
-          try {
-            return [id, await client.viewPage(id)] as const;
-          } catch (e) {
-            // Fail closed: leave the page out rather than show what the user may not see.
-            logError('mcp-list-view-check', id, e);
-            return [id, undefined] as const;
-          }
-        })) {
-          views.set(id, view);
-        }
-        for (const i of fresh) {
-          const view = views.get(i.pageId);
-          if (view && edits.length < limit) edits.push(toFlaggedEdit(i, view.title));
-        }
-      } while (edits.length < limit && cursor !== undefined && reads < MAX_LIST_READS);
+      const found = await listViewable(store, client, scope, limit, {
+        maxReads: MAX_LIST_READS,
+        inParallel: VIEW_CHECKS_IN_PARALLEL,
+        // Fail closed: leave the page out rather than show what the user may not see.
+        onViewError: (id, e) => logError('mcp-list-view-check', id, e),
+      });
+      edits = found.items.map(({ incident, view }) => toFlaggedEdit(incident, view.title));
+      ({ more, reads } = found);
     } catch (e) {
       logError('mcp-list-flagged', undefined, e);
       return failureOf(e, MESSAGES.error);
     }
-    const more = edits.length < limit && cursor !== undefined;
     logLine({ action: 'mcp-list-flagged', space: raw ? 'given' : 'all', listed: edits.length, reads, more });
     return more ? { edits, more: true } : { edits };
   }

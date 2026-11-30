@@ -1,4 +1,4 @@
-import api, { route, type Route } from '@forge/api';
+import api, { assumeTrustedRoute, route, type Route } from '@forge/api';
 
 /*
  * Thin Confluence Cloud REST client. Endpoint shapes come from the official OpenAPI specs:
@@ -15,6 +15,8 @@ import api, { route, type Route } from '@forge/api';
  *  - v2 POST /wiki/api/v2/pages: body `{ spaceId, status, title, body { representation, value } }`, scope
  *    `write:page:confluence`; v2 GET /wiki/api/v2/spaces/{id}/pages?title=, scope `read:page:confluence`.
  *    Used by the demo pages button, as the user (scripts/seed-demo.ts makes the same two calls).
+ *  - v2 GET /wiki/api/v2/spaces?ids=: comma-separated space ids, `limit`; results are SpaceBulk (`id`, `key`,
+ *    `name`), only spaces the user can view. Scope `read:space:confluence`.
  */
 
 export type PageVersion = {
@@ -300,4 +302,34 @@ export async function spaceIdByKey(key: string): Promise<string | undefined> {
   check(res, `space ${key}`);
   const id = ((await res.json()) as { results?: Array<{ id?: unknown }> })?.results?.[0]?.id;
   return id === undefined || id === null ? undefined : String(id);
+}
+
+/** Space ids per spaces call: well under the endpoint's page size, so one call answers a batch. */
+const SPACES_PER_CALL = 100;
+
+/**
+ * Key and name of each space, by id, as the invoking user sees them. Spaces they cannot view, and ids that
+ * are not numeric (never sent), are left out. One call per SPACES_PER_CALL ids; a failed call throws.
+ */
+export async function spacesById(ids: string[]): Promise<Map<string, { key: string; name: string }>> {
+  const wanted = [...new Set(ids)].filter((id) => /^\d{1,20}$/.test(id));
+  const out = new Map<string, { key: string; name: string }>();
+  for (let i = 0; i < wanted.length; i += SPACES_PER_CALL) {
+    const batch = wanted.slice(i, i + SPACES_PER_CALL);
+    // The ids are digits only (checked above), so the path needs no encoding; `route` would encode the commas.
+    const res = await api
+      .asUser()
+      .requestConfluence(assumeTrustedRoute(`/wiki/api/v2/spaces?ids=${batch.join(',')}&limit=${batch.length}`), {
+        headers: { Accept: 'application/json' },
+      });
+    check(res, 'spaces by id');
+    const results = ((await res.json()) as { results?: unknown })?.results;
+    if (!Array.isArray(results)) continue;
+    for (const r of results as Array<{ id?: unknown; key?: unknown; name?: unknown } | null>) {
+      const id = r?.id;
+      if ((typeof id !== 'string' && typeof id !== 'number') || typeof r?.key !== 'string' || r.key === '') continue;
+      out.set(String(id), { key: r.key, name: typeof r.name === 'string' ? r.name : r.key });
+    }
+  }
+  return out;
 }

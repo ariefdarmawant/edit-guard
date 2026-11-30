@@ -6,6 +6,7 @@ import liveRestore from './fixtures/live/restore-v1.json';
 
 const requestConfluence = vi.fn();
 vi.mock('@forge/api', () => ({
+  assumeTrustedRoute: (path: string) => path,
   route: (strings: TemplateStringsArray, ...params: unknown[]) =>
     strings.reduce((acc, s, i) => acc + s + (i < params.length ? String(params[i]) : ''), ''),
   default: {
@@ -29,6 +30,7 @@ import {
   restoreVersion,
   spaceIdByKey,
   spaceOperations,
+  spacesById,
   updatePage,
   viewPage,
 } from '../src/confluence/client';
@@ -361,6 +363,41 @@ describe('spaceIdByKey', () => {
   it('is undefined when no space matches', async () => {
     requestConfluence.mockResolvedValue(res(200, { results: [] }));
     expect(await spaceIdByKey('NOPE')).toBeUndefined();
+  });
+});
+
+describe('spacesById (N3)', () => {
+  it('reads the key and name of several spaces in one call, as the user', async () => {
+    requestConfluence.mockResolvedValue(
+      res(200, { results: [{ id: 4292621, key: 'EG', name: 'Edit Guard demo' }, { id: '5550001', key: 'OPS', name: 'Operations' }] }),
+    );
+    const spaces = await spacesById(['4292621', '5550001', '4292621']);
+    expect(spaces).toEqual(new Map([['4292621', { key: 'EG', name: 'Edit Guard demo' }], ['5550001', { key: 'OPS', name: 'Operations' }]]));
+    expect(requestConfluence).toHaveBeenCalledTimes(1);
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/spaces?ids=4292621,5550001&limit=2');
+  });
+
+  it('asks in batches of 100 ids', async () => {
+    requestConfluence.mockResolvedValue(res(200, { results: [] }));
+    await spacesById(Array.from({ length: 150 }, (_, i) => String(1000 + i)));
+    expect(requestConfluence).toHaveBeenCalledTimes(2);
+    expect(String(requestConfluence.mock.calls[1][1])).toMatch(/limit=50$/);
+  });
+
+  it('never puts a non-numeric id in the URL, and makes no call without ids', async () => {
+    expect(await spacesById(['abc&keys=X', ''])).toEqual(new Map());
+    expect(requestConfluence).not.toHaveBeenCalled();
+  });
+
+  it('leaves out spaces the answer does not name, and entries without a key', async () => {
+    requestConfluence.mockResolvedValue(res(200, { results: [{ id: '1', name: 'No key' }, null] }));
+    expect(await spacesById(['1', '2'])).toEqual(new Map());
+  });
+
+  it('throws on a failed call', async () => {
+    requestConfluence.mockResolvedValue(res(503));
+    await expect(spacesById(['1'])).rejects.toBeInstanceOf(ConfluenceError);
   });
 });
 

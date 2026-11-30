@@ -10,10 +10,12 @@ vi.mock('@forge/kvs', async (importOriginal) => ({
 import { ConfluenceError, NotPermitted, type PageVersion } from '../src/confluence/client';
 import { RESTORE_PREFIX } from '../src/guard/restore';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
-import { bylineTitle, createUiHandlers, keepMessage, type UiClient } from '../src/ui/resolvers';
+import { ALL_SPACES_PAGE_KEY, bylineTitle, createUiHandlers, keepMessage, scopeOf, type UiClient } from '../src/ui/resolvers';
 import demoData from '../scripts/demo-pages.json';
 
 const SPACE = '4292621';
+const OTHER_SPACE = '5550001';
+const THIRD_PAGE = '4499001';
 const PAGE = '4423681';
 const OTHER_PAGE = '4456449';
 const NOW = Date.parse('2026-11-30T12:00:00.000Z');
@@ -70,6 +72,14 @@ function fakeConfluence() {
       if (state.titles.has(title)) throw new ConfluenceError('create page failed with HTTP 400', 400);
       state.titles.add(title);
       return { id: String(7000 + state.titles.size) };
+    }),
+    /** Spaces the user can see, by id: key and name. */
+    spacesById: vi.fn(async (ids: string[]) => {
+      const known: Record<string, { key: string; name: string }> = {
+        [SPACE]: { key: 'EG', name: 'Edit Guard demo' },
+        [OTHER_SPACE]: { key: 'OPS', name: 'Operations' },
+      };
+      return new Map(ids.filter((id) => known[id]).map((id) => [id, known[id]] as const));
     }),
     spaceOperations: vi.fn(async (_id: string) =>
       state.spaceAdmin
@@ -808,5 +818,132 @@ describe('no content reaches people who cannot view the page (Critical, fix roun
     const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('restored');
     expect(Object.keys(r).sort()).toEqual(['message', 'status']);
+  });
+});
+
+describe('allSpacesList (N3)', () => {
+  const everywhere = { allSpaces: true } as const;
+  const at = (hoursAgo: number) => new Date(NOW - hoursAgo * HOUR).toISOString();
+
+  beforeEach(() => {
+    fake.addPage(PAGE, 9);
+    fake.addPage(THIRD_PAGE, 9, { title: 'Ops handbook' });
+    fake.addPage(OTHER_PAGE, 9, { canView: false, title: 'Salaries 2027' });
+  });
+
+  it('lists edits of every space, newest first, with the space key and name', async () => {
+    await store.put(incident({ version: 3, at: at(3) }));
+    await store.put(incident({ version: 4, pageId: THIRD_PAGE, spaceId: OTHER_SPACE, at: at(1) }));
+    await store.put(incident({ version: 5, at: at(2) }));
+    const { rows, more } = await ui.allSpacesList({ limit: 50 });
+    expect(rows.map((r) => r.id)).toEqual([`${THIRD_PAGE}:4`, `${PAGE}:5`, `${PAGE}:3`]);
+    expect(rows[0]).toMatchObject({ spaceId: OTHER_SPACE, spaceKey: 'OPS', spaceName: 'Operations', title: 'Ops handbook' });
+    expect(rows[1]).toMatchObject({
+      spaceId: SPACE,
+      spaceKey: 'EG',
+      spaceName: 'Edit Guard demo',
+      title: `Page ${PAGE}`,
+      url: `/wiki/spaces/EG/pages/${PAGE}`,
+      excerpt: report.excerpt,
+      lost: '55% of text, 1 table, 1 heading',
+      status: 'open',
+    });
+    expect(more).toBeUndefined();
+  });
+
+  it('leaves out every row of a page the user cannot view, in any space', async () => {
+    await store.put(incident({ version: 3 }));
+    await store.put(incident({ version: 4, pageId: OTHER_PAGE, spaceId: OTHER_SPACE, agentReason: 'payroll cleanup' }));
+    const out = await ui.allSpacesList({ limit: 50 });
+    expect(out.rows.map((r) => r.id)).toEqual([`${PAGE}:3`]);
+    expect(JSON.stringify(out)).not.toMatch(/Salaries|payroll|4456449|Operations/);
+  });
+
+  it('treats a failed view check as no access', async () => {
+    await store.put(incident({ version: 3 }));
+    fake.client.viewPage.mockRejectedValueOnce(new ConfluenceError('HTTP 502', 502));
+    expect((await ui.allSpacesList({ limit: 50 })).rows).toEqual([]);
+  });
+
+  it('asks for the space names once, as the user, only for spaces with visible rows', async () => {
+    await store.put(incident({ version: 3 }));
+    await store.put(incident({ version: 4, pageId: OTHER_PAGE, spaceId: OTHER_SPACE }));
+    await ui.allSpacesList({ limit: 50 });
+    expect(fake.client.spacesById.mock.calls).toEqual([[[SPACE]]]);
+  });
+
+  it('still lists the rows, without names, when the space lookup fails', async () => {
+    await store.put(incident({ version: 3 }));
+    fake.client.spacesById.mockRejectedValueOnce(new ConfluenceError('HTTP 503', 503));
+    const { rows } = await ui.allSpacesList({ limit: 50 });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].spaceId).toBe(SPACE);
+    expect(rows[0].spaceName).toBeUndefined();
+    expect(logged()).toContain('all-spaces-list-space-names');
+  });
+
+  it('caps the limit like the space list, and reads further past pages the user cannot view', async () => {
+    for (let v = 10; v < 20; v++) await store.put(incident({ version: v, pageId: OTHER_PAGE, at: at(1) }));
+    for (let v = 2; v < 5; v++) await store.put(incident({ version: v, at: at(10 - v) }));
+    const out = await ui.allSpacesList({ limit: 5 });
+    expect(out.rows.map((r) => r.id)).toEqual([`${PAGE}:4`, `${PAGE}:3`, `${PAGE}:2`]);
+    expect(fake.client.viewPage).toHaveBeenCalledTimes(2); // each page checked once
+    for (let v = 100; v < 230; v++) await store.put(incident({ version: v, at: at(10) }));
+    expect((await ui.allSpacesList({ limit: 10_000 })).rows).toHaveLength(100);
+  });
+
+  it('says there may be more when it stopped reading before finding enough rows', async () => {
+    for (let v = 10; v < 40; v++) await store.put(incident({ version: v, pageId: OTHER_PAGE, at: at(1) }));
+    await store.put(incident({ version: 2, at: at(5) }));
+    expect(await ui.allSpacesList({ limit: 5 })).toEqual({ rows: [], more: true });
+  });
+
+  describe('actions from the all-spaces page', () => {
+    it('restore, keepEdit and dismiss refuse an incident on a page the user cannot view, and change nothing', async () => {
+      await store.put(incident({ version: 3, pageId: OTHER_PAGE, spaceId: OTHER_SPACE }));
+      await store.put(incident({ version: 4, pageId: OTHER_PAGE, spaceId: OTHER_SPACE, status: 'auto-restored', restoredVersion: 5 }));
+      for (const [action, id] of [['restore', 3], ['dismiss', 3], ['keepEdit', 4]] as const) {
+        const r = await ui[action]({ incidentId: `${OTHER_PAGE}:${id}` }, everywhere, ME);
+        expect(r).toEqual({ status: 'not-found', message: 'Edit Guard has no record of this edit here. Refresh to see the current list.' });
+      }
+      expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+      expect(fake.client.pageOperations).not.toHaveBeenCalled();
+      expect((await store.get(`${OTHER_PAGE}:3`))?.status).toBe('open');
+      expect((await store.get(`${OTHER_PAGE}:4`))?.status).toBe('auto-restored');
+    });
+
+    it('refuses an id that does not exist', async () => {
+      expect((await ui.restore({ incidentId: 'nope:1' }, everywhere, ME)).status).toBe('not-found');
+      expect((await ui.dismiss({ incidentId: '' }, everywhere, ME)).status).toBe('not-found');
+    });
+
+    it('restores, dismisses and keeps on viewable pages of any space, as the user', async () => {
+      await store.put(incident({ version: 9, pageId: THIRD_PAGE, spaceId: OTHER_SPACE }));
+      expect((await ui.restore({ incidentId: `${THIRD_PAGE}:9` }, everywhere, ME)).status).toBe('restored');
+      await store.put(incident({ version: 9 }));
+      expect((await ui.dismiss({ incidentId: `${PAGE}:9` }, everywhere, ME)).status).toBe('dismissed');
+      expect((await store.get(`${THIRD_PAGE}:9`))?.status).toBe('restored');
+      expect((await ui.keepEdit({ incidentId: `${THIRD_PAGE}:9` }, everywhere, ME)).status).toBe('kept');
+    });
+
+    it('a space page still refuses an incident of another space', async () => {
+      await store.put(incident({ version: 9, pageId: THIRD_PAGE, spaceId: OTHER_SPACE }));
+      expect((await ui.restore({ incidentId: `${THIRD_PAGE}:9` }, onSpace, ME)).status).toBe('not-found');
+    });
+  });
+});
+
+describe('scopeOf (N3)', () => {
+  it('scopes the all-spaces page to every space, by its module key', async () => {
+    expect(await scopeOf({ moduleKey: ALL_SPACES_PAGE_KEY, extension: { type: 'confluence:globalPage' } })).toEqual({ allSpaces: true });
+  });
+
+  it('keeps the byline on its page and the space page on its space', async () => {
+    expect(await scopeOf({ moduleKey: 'edit-guard-byline', extension: { content: { id: PAGE } } })).toEqual({ pageId: PAGE });
+    expect(await scopeOf({ moduleKey: 'edit-guard-space', extension: { space: { id: SPACE } } })).toEqual({ spaceId: SPACE });
+  });
+
+  it('gives no scope to an unknown module without a page or space', async () => {
+    expect(await scopeOf({ moduleKey: 'something-else', extension: {} })).toEqual({});
   });
 });

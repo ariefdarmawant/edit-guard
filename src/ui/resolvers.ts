@@ -13,14 +13,19 @@ import {
 } from '../store/incidents';
 // Bundled into the function: the same four pages scripts/seed-demo.ts creates.
 import demoData from '../../scripts/demo-pages.json';
+import { listViewable, type PageView } from './viewable';
 
 export { keepMessage };
 
 /*
- * Resolvers for the page byline item and the space page. Every Confluence call is made as the person
- * using the UI (docs/spikes.md, Task 5 carry-over: no app-side read before an as-user restore). Which
- * page or space a call may touch comes from the Forge context, never from the payload: `Scope`.
+ * Resolvers for the page byline item, the space page and the all-spaces page. Every Confluence call is
+ * made as the person using the UI (docs/spikes.md, Task 5 carry-over: no app-side read before an as-user
+ * restore). Which page or space a call may touch comes from the Forge context, never from the payload:
+ * `Scope`.
  */
+
+/** Module key of the all-spaces page (`confluence:globalPage` in manifest.yml). */
+export const ALL_SPACES_PAGE_KEY = 'edit-guard-all-spaces';
 
 export type UiClient = Pick<
   typeof confluence,
@@ -31,6 +36,7 @@ export type UiClient = Pick<
   | 'spaceOperations'
   | 'pageTitleTaken'
   | 'createPage'
+  | 'spacesById'
 >;
 
 export type DemoPage = { title: string; body: string };
@@ -44,8 +50,11 @@ export type UiDeps = {
   demoPages?: readonly DemoPage[];
 };
 
-/** Where the call comes from: the byline of one page, or the space page of one space. */
-export type Scope = { pageId?: string; spaceId?: string };
+/**
+ * Where the call comes from: the byline of one page, the space page of one space, or the all-spaces page,
+ * which may act on any incident whose page the user can view (checked as the user on every action).
+ */
+export type Scope = { pageId?: string; spaceId?: string; allSpaces?: true };
 
 /** Who makes the call: the signed-in user (or the user behind an agent). Recorded for the audit trail. */
 export type Actor = { accountId?: string };
@@ -105,6 +114,17 @@ export type SpaceRow = {
   resolvedAt?: string;
 };
 
+/** One row of the all-spaces list: a space list row, and the space it belongs to. */
+export type AllSpacesRow = SpaceRow & {
+  spaceId: string;
+  /** Key and name of the space as the user sees it; absent when the lookup failed. */
+  spaceKey?: string;
+  spaceName?: string;
+};
+
+/** `more` is true when the read cap stopped the list before `limit` rows the user can view were found. */
+export type AllSpacesList = { rows: AllSpacesRow[]; more?: true };
+
 export type SettingsView = { settings: SpaceSettings; canEdit: boolean };
 export type SaveResult = { ok: true; settings: SpaceSettings; message: string } | { ok: false; message: string };
 
@@ -122,6 +142,8 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 /** Parallel view checks per space list, so one list does not burst the user's rate limit. */
 const VIEW_CHECKS_IN_PARALLEL = 10;
+/** The all-spaces list reads at most this many pages of `limit` incidents looking for visible ones. */
+const MAX_LIST_READS = 5;
 const RECENT_DECISIONS = 3;
 const NEEDS_DECISION: ReadonlySet<IncidentStatus> = new Set(['open', 'changed-since']);
 const DECIDED: ReadonlySet<IncidentStatus> = new Set(['restored', 'kept', 'dismissed']);
@@ -174,6 +196,30 @@ export function bylineTitle(s: PageStatus): string {
 const inScope = (i: Incident, s: Scope) =>
   (s.pageId !== undefined && i.pageId === s.pageId) || (s.spaceId !== undefined && i.spaceId === s.spaceId);
 
+/** A row of the review lists, for a page the user can view. */
+function toRow(i: Incident, view: PageView): SpaceRow {
+  return {
+    id: i.id,
+    pageId: i.pageId,
+    title: view.title,
+    url: view.webui ? `/wiki${view.webui}` : undefined,
+    excerpt: i.report.excerpt,
+    removedHeadings: i.report.removedHeadings ?? [],
+    editorId: i.editorId,
+    at: i.at,
+    version: i.version,
+    prevVersion: i.prevVersion,
+    restoredVersion: i.restoredVersion,
+    level: i.report.level,
+    lost: lossSummary(i.report),
+    status: i.status,
+    note: i.note,
+    agentReason: i.agentReason,
+    resolvedBy: i.resolvedBy,
+    resolvedAt: i.resolvedAt,
+  };
+}
+
 const can = (ops: Operation[], operation: string, targetType: string) =>
   ops.some((o) => o.operation === operation && o.targetType === targetType);
 
@@ -208,11 +254,25 @@ export function createUiHandlers(deps: UiDeps) {
   const { client, store } = deps;
   const now = deps.now ?? Date.now;
 
-  /** The incident when it exists and the caller's page or space covers it. */
+  /**
+   * The incident when it exists and the caller's page or space covers it. From the all-spaces page that
+   * means its page passes the as-user view check, like the rows of that page's list: an incident on a page
+   * the user cannot view is answered as not found. A failed check throws (the UI says it could not
+   * complete), so a Confluence outage never reads as "no record".
+   */
   async function load(id: unknown, scope: Scope): Promise<Incident | undefined> {
     if (typeof id !== 'string' || id === '') return undefined;
     const i = await store.get(id);
-    return i && inScope(i, scope) ? i : undefined;
+    if (!i) return undefined;
+    if (scope.allSpaces) {
+      try {
+        return (await client.viewPage(i.pageId)) ? i : undefined;
+      } catch (e) {
+        logError('all-spaces-view-check', i, e);
+        throw e;
+      }
+    }
+    return inScope(i, scope) ? i : undefined;
   }
 
   /**
@@ -471,30 +531,41 @@ export function createUiHandlers(deps: UiDeps) {
       );
       return incidents.flatMap((i): SpaceRow[] => {
         const view = views.get(i.pageId);
-        if (!view) return [];
-        return [
-          {
-            id: i.id,
-            pageId: i.pageId,
-            title: view.title,
-            url: view.webui ? `/wiki${view.webui}` : undefined,
-            excerpt: i.report.excerpt,
-            removedHeadings: i.report.removedHeadings ?? [],
-            editorId: i.editorId,
-            at: i.at,
-            version: i.version,
-            prevVersion: i.prevVersion,
-            restoredVersion: i.restoredVersion,
-            level: i.report.level,
-            lost: lossSummary(i.report),
-            status: i.status,
-            note: i.note,
-            agentReason: i.agentReason,
-            resolvedBy: i.resolvedBy,
-            resolvedAt: i.resolvedAt,
-          },
-        ];
+        return view ? [toRow(i, view)] : [];
       });
+    },
+
+    /**
+     * The all-spaces review list: edits of every space, newest first, with the same as-user view check as
+     * spaceList (and the same read as list-flagged-edits, listViewable). Rows of pages the user cannot view
+     * are left out entirely. Space keys and names come from one as-user lookup; if it fails the rows are
+     * still listed, without them.
+     */
+    async allSpacesList({ limit }: { limit?: number }): Promise<AllSpacesList> {
+      const { items, more, reads } = await listViewable(store, client, {}, clampLimit(limit), {
+        maxReads: MAX_LIST_READS,
+        inParallel: VIEW_CHECKS_IN_PARALLEL,
+        // Fail closed: a missing row beats a list that does not load.
+        onViewError: (pageId, e) => logError('all-spaces-list-view-check', { pageId }, e),
+      });
+      let spaces = new Map<string, { key: string; name: string }>();
+      if (items.length) {
+        try {
+          spaces = await client.spacesById([...new Set(items.map(({ incident }) => incident.spaceId))]);
+        } catch (e) {
+          logError('all-spaces-list-space-names', undefined, e);
+        }
+      }
+      const rows = items.map(({ incident, view }): AllSpacesRow => {
+        const space = spaces.get(incident.spaceId);
+        return {
+          ...toRow(incident, view),
+          spaceId: incident.spaceId,
+          ...(space ? { spaceKey: space.key, spaceName: space.name } : {}),
+        };
+      });
+      logAction({ action: 'all-spaces-list', result: 'ok', listed: rows.length, reads, more });
+      return more ? { rows, more: true } : { rows };
     },
 
     async getSettings({ spaceId }: { spaceId: string }): Promise<SettingsView> {
@@ -569,6 +640,7 @@ export function createUiHandlers(deps: UiDeps) {
 
 type ForgeContext = {
   accountId?: unknown;
+  moduleKey?: unknown;
   extension?: { content?: { id?: unknown }; space?: { id?: unknown; key?: unknown } };
 };
 
@@ -578,8 +650,12 @@ const str = (v: unknown): string | undefined =>
 let handlers: ReturnType<typeof createUiHandlers> | undefined;
 const live = () => (handlers ??= createUiHandlers({ client: confluence, store: createKvsStore() }));
 
-/** The byline is scoped to its page; the space page to its space (looked up by key if no id is given). */
-async function scopeOf(context: unknown): Promise<Scope> {
+/**
+ * The byline is scoped to its page; the space page to its space (looked up by key if no id is given); the
+ * all-spaces page, known by its module key, to every space (each action then checks the page as the user).
+ */
+export async function scopeOf(context: unknown): Promise<Scope> {
+  if ((context as ForgeContext | undefined)?.moduleKey === ALL_SPACES_PAGE_KEY) return { allSpaces: true };
   const ext = (context as ForgeContext | undefined)?.extension;
   const pageId = str(ext?.content?.id);
   if (pageId) return { pageId };
@@ -610,6 +686,10 @@ define('dismiss', async (p, s, a) => live().dismiss({ incidentId: String(p.incid
 define('spaceList', async (p, s) =>
   live().spaceList({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
 );
+define('allSpacesList', async (p, s) => {
+  if (!s.allSpaces) throw new Error('Edit Guard needs the all-spaces page here.');
+  return live().allSpacesList({ limit: Number(p.limit ?? DEFAULT_LIMIT) });
+});
 define('getSettings', async (_p, s) => live().getSettings({ spaceId: need(s.spaceId, 'a space') }));
 define('setSettings', async (p, s, a) =>
   live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }, a),

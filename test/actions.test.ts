@@ -79,6 +79,7 @@ function fakeConfluence() {
     pageOperations: vi.fn(async (_id: string) => []),
     spaceOperations: vi.fn(async (_id: string) => []),
     spaceIdByKey: vi.fn(async (key: string) => (key === 'EGSPIKE' ? SPACE : undefined)),
+    spacesById: vi.fn(async (_ids: string[]) => new Map<string, { key: string; name: string }>()),
     // The demo pages button is not an MCP tool; these are never called here.
     pageTitleTaken: vi.fn(async (_spaceId: string, _title: string): Promise<boolean> => {
       throw new Error('not used by MCP');
