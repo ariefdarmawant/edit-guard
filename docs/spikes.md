@@ -362,6 +362,12 @@ Unit-tested; checked live by the controller on 5.9.0 (below). Part D rewrites th
 - Text inside `ac:adf-attribute` is left out of the removed share and every text floor.
 - The comment update reads Edit Guard's stored comment reference right before the PUT and, on a 409, once more before a single retry; a late update never moves the stored version back. The app has no comment read scope, so Confluence's own version is not read.
 
+**Fix round 3 (review), development.** The diagram-only page held live on 5.11.0 (saved unchanged and diagram edited both logged `ignore`).
+- Table matching is linear: no work when the after-version has no tables, one index of the cells that sit in exactly one before-table (a cell shared by several, such as "N/A", identifies none), one pass per after-table. 4.5 MB of tables sharing a cell, wiped to a paragraph, one table or 200 KB of tables, each scores in under 2 s (it was 4.3 s to 13.1 s).
+- A table is kept only when at least half of its identifying cells survive and at least one of them is not a header cell (first row or th): a reused header row alone keeps nothing.
+- For the emptied check, a body-less macro counts only when the page had one of that name: a diagram edited in place is still there, a new macro of another name is not.
+- For Part D's docs: wiping the text of a page while keeping its only pre-existing diagram or widget is a flag, not a wipe.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).

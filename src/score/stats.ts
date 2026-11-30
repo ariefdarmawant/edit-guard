@@ -45,10 +45,15 @@ export type StorageAnalysis = {
  */
 export type ContentStructure = {
   images: string[];
-  /** Each table's blocks (cell text, nested tables included) and images. */
-  tables: Array<{ blocks: string[]; images: string[] }>;
+  /**
+   * Each table's blocks (cell text, nested tables included), whether each is a header cell (in its first
+   * row, or a th), and its images.
+   */
+  tables: Array<{ blocks: string[]; header: boolean[]; images: string[] }>;
   /** Signature of every content-bearing macro, nested ones included. */
   macros: string[];
+  /** Names of the content-bearing macros among them that have no body (a diagram, a Jira list). */
+  bodyless: string[];
   /** The FROM_ELSEWHERE_MACROS among them: they show content kept somewhere else (a page, a Jira project). */
   fromElsewhere: string[];
   /** Code and noformat macros whose body has text. */
@@ -94,6 +99,10 @@ type OpenStructure = {
   blockStart: number;
   /** Index in `content.images` of the first image inside it. */
   imageStart: number;
+  /** Tables: rows opened directly in it so far. */
+  rows: number;
+  /** Tables: indices in `blocks` of its header cells (first row, or th). */
+  headerBlocks: Set<number>;
 };
 
 // Targets of an ac:link that lead to other content. ri:user (a mention) and ri:attachment do not.
@@ -148,7 +157,13 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
   let outboundLinks = 0;
-  const content: ContentStructure = { images: [], tables: [], macros: [], fromElsewhere: [], codeBlocks: 0 };
+  const content: ContentStructure = { images: [], tables: [], macros: [], bodyless: [], fromElsewhere: [], codeBlocks: 0 };
+  // The table each open th belongs to, innermost last.
+  const thOwners: Array<OpenStructure | undefined> = [];
+  const innermostTable = (): OpenStructure | undefined => {
+    for (let k = open.length - 1; k >= 0; k--) if (open[k].kind === 'table') return open[k];
+    return undefined;
+  };
   let attributeChars = 0;
   // Depth of open ac:adf-attribute elements, and the index in content.images of the open ac:image, or -1.
   let attributeDepth = 0;
@@ -161,7 +176,12 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   const finish = (o: OpenStructure): void => {
     if (o.kind === 'table') {
       if (o.filled) {
-        content.tables.push({ blocks: blocks.slice(o.blockStart), images: content.images.slice(o.imageStart) });
+        const inside = blocks.slice(o.blockStart);
+        content.tables.push({
+          blocks: inside,
+          header: inside.map((_, k) => o.headerBlocks.has(o.blockStart + k)),
+          images: content.images.slice(o.imageStart),
+        });
         fill();
       }
       return;
@@ -175,6 +195,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     const body = bodyMacro ? blocks.slice(o.blockStart).join(' ') : '';
     const signature = `${o.name}|${o.params.replace(/\s+/g, ' ').trim()}|${body}`;
     content.macros.push(signature);
+    if (!bodyMacro) content.bodyless.push(o.name);
     if (elsewhere) content.fromElsewhere.push(signature);
     if (CODE_MACROS.has(o.name)) content.codeBlocks++;
     fill();
@@ -196,6 +217,8 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     paramStart: -1,
     blockStart: blocks.length,
     imageStart: content.images.length,
+    rows: 0,
+    headerBlocks: new Set<number>(),
   });
   // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
   let headingStart = -1;
@@ -211,6 +234,10 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     current = '';
     if (block === '') return;
     for (const t of openTables) tableBlocks[t].push(blocks.length);
+    const th = thOwners[thOwners.length - 1];
+    for (const o of open) {
+      if (o.kind === 'table' && (o.rows <= 1 || th === o)) o.headerBlocks.add(blocks.length);
+    }
     fill();
     blocks.push(block);
     const chars = block.replace(/ /g, '').length;
@@ -247,6 +274,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
       if (name === 'ac:structured-macro') close('macro');
       if (name === 'ac:adf-attribute' && attributeDepth > 0) attributeDepth--;
       if (name === 'ac:image') openImage = -1;
+      if (name === 'th') thOwners.pop();
       if (NON_CONTENT.has(name)) skipping.pop();
       if (name === 'ac:link') linkTargetPending = false;
       if (name === 'table') openTables.pop();
@@ -283,6 +311,16 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
       case 'ac:adf-attribute':
         if (!selfClosing) attributeDepth++;
         break;
+      case 'tr': {
+        const t = innermostTable();
+        if (t) t.rows++;
+        break;
+      }
+      case 'th': {
+        const t = innermostTable();
+        if (!selfClosing) thOwners.push(t);
+        break;
+      }
       case 'table':
         stats.tables++;
         tableBlocks.push([]);

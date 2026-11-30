@@ -849,3 +849,44 @@ describe('round 2 fix round 2: macros outside the named list, edited tables, att
     });
   });
 });
+
+describe('round 2 fix round 3: linear table matching, header rows, emptied check by macro name', () => {
+  const prose = '<p>' + 'Runbook step text that matters a lot here. '.repeat(100) + '</p>';
+  const kv = (k: string, v: string) =>
+    `<table><tbody><tr><th>Owner</th><th>Status</th></tr><tr><td>${k}</td><td>${v}</td></tr></tbody></table>`;
+  const junk = 'lorem ipsum filler '.repeat(20);
+  const drawio = '<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">arch</ac:parameter></ac:structured-macro>';
+  const zz = '<ac:structured-macro ac:name="zz"><ac:parameter ac:name="a">b</ac:parameter></ac:structured-macro>';
+
+  it.each(['normal', 'strict'] as const)('a header row alone does not keep a table (H4, H5), %s', (s) => {
+    const ten = Array.from({ length: 10 }, (_, i) => kv(`team${i}`, `state${i}`)).join('');
+    expect(scoreEdit(prose + ten, kv(junk, 'y') + kv('p', 'q'), s).level).toBe('wipe');
+    expect(scoreEdit(prose + kv('team', 'ok'), kv(junk, 'y'), s).level).toBe('wipe');
+    // The same table kept, one data cell edited, is kept.
+    expect(scoreEdit(prose + kv('team', 'ok') + kv('crew', 'fine'), kv('team', 'ok'), s).level).toBe('flag');
+  });
+
+  it.each(['normal', 'strict'] as const)('a diagram-only page replaced by a new macro of another name is a wipe (G4), %s', (s) => {
+    expect(scoreEdit(drawio, zz, s).level).toBe('wipe');
+    // Edited in place (same name, other parameters) it is still the diagram.
+    expect(scoreEdit(drawio, drawio.replace('arch', 'arch-v2'), s).level).toBe('ignore');
+  });
+
+  describe('performance with many tables that share a cell', () => {
+    let adv = '';
+    for (let i = 0; adv.length < 4_500_000; i++) adv += `<table><tbody><tr><td>N/A</td><td>row ${i} value text here</td></tr></tbody></table>`;
+    let after = '';
+    for (let j = 0; after.length < 200_000; j++) after += `<table><tbody><tr><td>N/A</td><td>j${j}</td><td>k${j}</td></tr></tbody></table>`;
+
+    it.each([
+      ['a short paragraph', '<p>x</p>'],
+      ['one table that shares the cell', '<table><tbody><tr><td>N/A</td><td>junk</td></tr></tbody></table>'],
+      ['200 KB of tables that share the cell', after],
+    ])('scores 4.5 MB of them wiped to %s in under 2 seconds', (_name, wiped) => {
+      const t0 = performance.now();
+      const report = scoreEdit(adv, wiped, 'normal');
+      expect(performance.now() - t0).toBeLessThan(2000);
+      expect(report.level).not.toBe('ignore');
+    });
+  });
+});

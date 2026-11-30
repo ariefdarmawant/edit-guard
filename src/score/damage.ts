@@ -167,28 +167,63 @@ function kept(before: string[], after: string[]): number {
 }
 
 /**
- * How many tables of `after` are a table of `before` that survived: at least half of that table's blocks
- * (cells, multiset) are in it, or, for a table with no text, the same images. Each before-table is matched
- * once. Only called on the wipe path, where `after` holds little, so the search stays small.
+ * How many tables of `after` are a table of `before` that survived. Tables are told apart by their
+ * identifying cells: text that sits in exactly one before-table (a cell shared by several, such as "N/A",
+ * identifies none). A before-table survives in an after-table when at least half of its identifying
+ * cells are there and at least one of them is not a header cell (first row or th), so a reused header row
+ * alone keeps nothing. A table with no text survives as a table with no text and the same images. Each
+ * before-table is matched once. Linear in the size of both: one index, one pass per after-table.
  */
 function keptTables(before: ContentStructure['tables'], after: ContentStructure['tables']): number {
-  const byBlock = new Map<string, number[]>();
+  if (after.length === 0) return 0;
+  // How many before-tables hold each cell text, and which one holds an identifying cell.
+  const holders = new Map<string, number>();
+  for (const t of before) for (const blk of new Set(t.blocks)) holders.set(blk, (holders.get(blk) ?? 0) + 1);
+  const owner = new Map<string, number>();
+  // Identifying cells of a table that are header cells only (a text also in a data cell is data).
+  const headerOnly = new Map<string, boolean>();
+  const identifying: number[] = before.map(() => 0);
+  // Tables with no text, by their images, so each finds its match in one lookup.
+  const textless = new Map<string, number[]>();
   before.forEach((t, i) => {
-    for (const blk of new Set(t.blocks)) byBlock.set(blk, [...(byBlock.get(blk) ?? []), i]);
+    if (t.blocks.length === 0) {
+      const key = t.images.join('\n');
+      const list = textless.get(key);
+      if (list) list.push(i);
+      else textless.set(key, [i]);
+      return;
+    }
+    t.blocks.forEach((blk, k) => {
+      if (holders.get(blk) !== 1) return;
+      if (!owner.has(blk)) {
+        owner.set(blk, i);
+        identifying[i]++;
+      }
+      headerOnly.set(blk, (headerOnly.get(blk) ?? true) && t.header[k]);
+    });
   });
+
   const used = new Set<number>();
   let count = 0;
   for (const t of after) {
-    const candidates =
-      t.blocks.length > 0
-        ? [...new Set(t.blocks.flatMap((blk) => byBlock.get(blk) ?? []))].sort((x, y) => x - y)
-        : before.flatMap((b, i) => (b.blocks.length === 0 && b.images.join() === t.images.join() ? [i] : []));
-    const match = candidates.find((i) => {
-      if (used.has(i)) return false;
-      const b = before[i];
-      if (b.blocks.length === 0) return t.blocks.length === 0;
-      return 2 * kept(t.blocks, b.blocks) >= b.blocks.length;
-    });
+    if (t.blocks.length === 0) {
+      const next = textless.get(t.images.join('\n'))?.shift();
+      if (next !== undefined) count++;
+      continue;
+    }
+    const hits = new Map<number, { all: number; data: number }>();
+    for (const blk of new Set(t.blocks)) {
+      const i = owner.get(blk);
+      if (i === undefined || used.has(i)) continue;
+      const h = hits.get(i) ?? { all: 0, data: 0 };
+      h.all++;
+      if (!headerOnly.get(blk)) h.data++;
+      hits.set(i, h);
+    }
+    let match: number | undefined;
+    for (const [i, h] of hits) {
+      if (h.data > 0 && 2 * h.all >= identifying[i] && (match === undefined || i < match)) match = i;
+    }
     if (match !== undefined) {
       used.add(match);
       count++;
@@ -238,8 +273,12 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // A named macro that shows content kept elsewhere and was not on the page before (an include, a Jira
   // list): the page may have moved there, so it lowers a wipe to a flag, marked. A new panel's text is page text.
   const addedFromElsewhere = removed(cb.fromElsewhere, ca.fromElsewhere).length > 0;
-  // Nothing left that carries content, after a page that had text or structure.
-  const emptiedAfter = visibleAfter === 0 && structureAfter === 0;
+  // Nothing left that carries content, after a page that had text or structure. Here a body-less macro
+  // counts only when the page had one of that name: a diagram edited in place is still the diagram, but a
+  // new macro of another name proves nothing about what is left.
+  const keptBodyless = kept(ca.bodyless, cb.bodyless);
+  const emptiedAfter =
+    visibleAfter === 0 && structureAfter - cb.bodyless.length + keptBodyless === 0;
   // Headings and links alone do not count: emptying a "<h2>TBD</h2>" stub is not a wipe.
   const hadContent = visibleBefore >= WIPE_MIN_BEFORE_CHARS || structureBefore > 0;
   // Below the same 40-char floor a text ratio is noise: a stub that shrinks is not a risky edit.
