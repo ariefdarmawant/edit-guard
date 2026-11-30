@@ -832,6 +832,21 @@ describe('addDemoPages (B5)', () => {
     expect((await store.getSettings(SPACE)).updatedBy).toBe('acct-earlier');
   });
 
+  it('saves auto-restore on as the space\'s own settings when it is only inherited from the site default (D3, fix round 1)', async () => {
+    fake.state.spaceAdmin = true;
+    await store.setSiteSettings({ autoRestore: true, sensitivity: 'strict', comments: 'all' }, 'acct-site-admin');
+    const r = await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(r.autoRestore).toBe('turned-on');
+    expect(r.message.endsWith(TURNED_ON)).toBe(true);
+    expect(await store.resolveSettings(SPACE)).toMatchObject({
+      source: 'space',
+      settings: { autoRestore: true, sensitivity: 'strict', comments: 'all', updatedBy: ME.accountId },
+    });
+    // A later site default change no longer switches the demo space to flag only.
+    await store.setSiteSettings({ autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' }, 'acct-site-admin');
+    expect((await store.getSettings(SPACE)).autoRestore).toBe(true);
+  });
+
   it('adds the pages and says so when automatic restore could not be turned on (D3)', async () => {
     fake.state.spaceAdmin = true;
     vi.spyOn(store, 'setSettings').mockRejectedValueOnce(new Error('kvs down'));

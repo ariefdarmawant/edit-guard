@@ -431,14 +431,16 @@ export function createUiHandlers(deps: UiDeps) {
   }
 
   /**
-   * The demo button's second half: auto-restore on for the space, its other settings as they are in force
-   * (its own, or the site default it used), saved as the space's own by the user. Already on: nothing is
-   * written, so who last changed the settings stays true.
+   * The demo button's second half: auto-restore on as the space's own setting, with the sensitivity and
+   * comments in force (its own, or the site default it used), saved by the user. Only a space whose own
+   * saved settings already restore counts as already on, and is not written, so who last changed them
+   * stays true. Auto-restore inherited from the site default is saved as the space's own, so turning the
+   * site default off later does not switch the demo space to flag only.
    */
   async function turnOnAutoRestore(spaceId: string, actor: Actor): Promise<'turned-on' | 'already-on' | 'failed'> {
     try {
-      const current = await store.getSettings(spaceId);
-      if (current.autoRestore) return 'already-on';
+      const { settings: current, source } = await store.resolveSettings(spaceId);
+      if (source === 'space' && current.autoRestore) return 'already-on';
       const { sensitivity, comments } = current;
       await store.setSettings(spaceId, { autoRestore: true, sensitivity, comments }, actor.accountId);
       return 'turned-on';
