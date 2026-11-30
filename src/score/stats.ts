@@ -15,7 +15,8 @@ export type StorageAnalysis = {
   headings: string[];
   /**
    * Links that lead somewhere else: an `a` to a web URL or path, or an `ac:link` to a page, blog post,
-   * URL, space or other content. Anchors, mailto:/tel: and other schemes, people and attachments do not count.
+   * URL, space or other content. Anchors, mailto:/tel: and other schemes (in an href or a ri:url), people and
+   * attachments do not count.
    */
   outboundLinks: number;
 };
@@ -55,6 +56,9 @@ const decodeEntities = (text: string): string =>
     return NAMED_ENTITIES[body.toLowerCase()] ?? '•';
   });
 
+// Zero-width space, non-joiner and joiner, word joiner, and the byte-order mark: no visible text.
+const INVISIBLE = /[\u200b-\u200d\u2060\ufeff]/g;
+
 const isNameStart = (c: string): boolean => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 
 const isHeading = (name: string): boolean =>
@@ -65,7 +69,7 @@ const isHeading = (name: string): boolean =>
  * mailto:, tel: or any other scheme, which point at a person or a program rather than where content moved.
  */
 function leadsElsewhere(href: string | undefined): boolean {
-  const h = href?.trim().toLowerCase() ?? '';
+  const h = decodeEntities(href ?? '').trim().toLowerCase();
   if (h === '' || h.startsWith('#')) return false;
   const scheme = /^([a-z][a-z0-9+.-]*):/.exec(h)?.[1];
   return scheme === undefined || scheme === 'http' || scheme === 'https';
@@ -99,7 +103,7 @@ const findTagEnd = (s: string, from: number): number => {
  * No DOM library: unknown or malformed markup is skipped, never thrown on.
  *
  * Text counted: everything between tags, CDATA sections included (so code macro
- * bodies count), entities decoded, whitespace ignored. Text inside ac:parameter and
+ * bodies count), entities decoded, whitespace and zero-width characters ignored. Text inside ac:parameter and
  * task bookkeeping elements is not content and is skipped. Comments are skipped.
  */
 export function analyzeStorage(storage: string): StorageAnalysis {
@@ -119,7 +123,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
 
   const flush = (): void => {
     if (current === '') return;
-    const block = current.replace(/\s+/g, ' ').trim();
+    const block = current.replace(INVISIBLE, '').replace(/\s+/g, ' ').trim();
     current = '';
     if (block === '') return;
     blocks.push(block);
@@ -222,7 +226,8 @@ export function analyzeStorage(storage: string): StorageAnalysis {
           stats.headings++;
           if (!selfClosing) headingStart = blocks.length;
         } else if (linkTargetPending && OUTBOUND_TARGETS.has(name)) {
-          outboundLinks++;
+          // A ri:url is an href by another name: mailto:, tel: and anchors lead nowhere else.
+          if (name !== 'ri:url' || leadsElsewhere(attribute(tag, 'ri:value'))) outboundLinks++;
           linkTargetPending = false;
         }
     }

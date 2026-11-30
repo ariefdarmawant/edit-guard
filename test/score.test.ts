@@ -252,8 +252,24 @@ describe('scoreEdit: move and retirement stubs (A3)', () => {
     ['a mailto link', '<p>x<a href="mailto:a@b.c">m</a></p>'],
     ['a mailto link with more text', '<p>Ask the payments team: <a href="mailto:pay@example.com">mail us</a></p>'],
     ['a tel link', '<p>Call <a href="tel:+15550100">on-call</a></p>'],
+    ['zero-width spaces as entities and an empty link', '<p>&#8203;&#8203;&#8203;&#8203;&#8203;<a href="https://x.example"></a></p>'],
+    ['zero-width characters and an empty link', '<p>\u200b\u200c\u200d\ufeff\u200b\u2060<a href="https://x.example"></a></p>'],
+    ['hex zero-width entities and an empty link', '<p>&#x200B;&#x200b;&#xFEFF;&#x200D;&#x200C;<a href="https://x.example"></a></p>'],
+    ['a mailto ri:url link', '<p>Mail us <ac:link><ri:url ri:value="mailto:a@b.c" /><ac:plain-text-link-body><![CDATA[here]]></ac:plain-text-link-body></ac:link></p>'],
+    ['a tel ri:url link', '<p>Call us <ac:link><ri:url ri:value="tel:+15550100" /></ac:link></p>'],
+    ['an anchor ri:url link', '<p>Read on <ac:link><ri:url ri:value="#steps" /></ac:link></p>'],
+    ['an encoded mailto href', '<p>Mail us <a href="&#109;ailto:a@b.c">here</a></p>'],
   ])('still wipes a page emptied to %s (fix round 1, finding 3)', (_name, after) => {
     expect(scoreEdit(runbook, after, 'normal').level).toBe('wipe');
+  });
+
+  it('flags a stub that links to a web page through ri:url', () => {
+    const stub = '<p>Moved to <ac:link><ri:url ri:value="https://wiki.example.com/pay" /></ac:link></p>';
+    expect(scoreEdit(runbook, stub, 'normal').level).toBe('flag');
+  });
+
+  it('does not count zero-width characters as text', () => {
+    expect(scoreEdit('<p>abc&#8203;\u200b</p>', '<p>abc</p>', 'normal').textRemovedRatio).toBe(0);
   });
 
   it('flags a stub with a few visible words and a page link', () => {
