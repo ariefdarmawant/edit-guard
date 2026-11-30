@@ -279,6 +279,8 @@ Not checked live: the new sensitivity and comments copy on the space page, and t
 
 ### Fix round 1 (review)
 
+Deployed to development as **5.5.0** (minor, no scope change). Unit-tested; not yet checked live.
+
 - A kept table whose cells were rewritten counted as lost on 5.4.0 (the reviewer's case: one table kept, a row "Open / Alice" changed to "Closed / Bob", flagged at both levels with 0% of text removed). Now only a drop in the number of tables can lose one (rule above).
 - A deleted table with no words (only "-" or a check mark, or only images or macros) scored ignore on 5.4.0, counted as text-less. Now it counts as lost when the number of tables drops.
 - Tests: the reviewer's case at both levels, a kept table with every cell rewritten, one table deleted while another is kept with new cells (1 lost), deleted tables of symbols, an image or a macro (lost, flag at both levels), a kept word-less table (not lost). The brief's cases still pass (table to a bullet list: ignore; table deleted with its text: flag).
