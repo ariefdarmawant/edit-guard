@@ -356,6 +356,12 @@ Unit-tested; checked live by the controller on 5.9.0 (below). Part D rewrites th
 - Controller ruling: an agent's confirmed change is never lowered by the short-note rule, the exemption or the restore cap; if it is wipe-shaped it is held (auto-restored where the space restores automatically) and the tool says `held-for-review`. The write tools answer `review-pending` to a new confirmed destructive write while an agent change on the page waits for a person: an open incident with a reason, or an auto-restored one less than 24 hours old (there is no button to decline an auto-restored change, so without a limit the page would stay blocked for the 90 days the record lives).
 - A must-tell comment no longer shares the per-page cap comment; a failed comment reference is logged (`comment-ref`, ids and status); the C8 tool comment needs a recorded incident; the follow-up line runs after the claim is given back and waits at most 3 s; C8 treats a filled body macro replaced by an empty one as dropped; text inside `ac:adf-attribute` does not count towards the short-note minimum.
 
+**Fix round 2 (review), development.**
+- Regression from fix round 1, fixed: a page whose only content was a macro outside the named list (draw.io, view-file, an app's macro) scored wipe on every save, because that macro counted before the edit and not after. Every content-bearing macro now counts on both sides, matched by signature (name and parameters, and text for body macros), so a diagram edit or an unchanged save is not a wipe and a new macro still does not stand in for an old one.
+- A table counts as kept when at least half of its cells survive (a kept table with an edited cell is kept; new "x" tables are not).
+- Text inside `ac:adf-attribute` is left out of the removed share and every text floor.
+- The comment update reads Edit Guard's stored comment reference right before the PUT and, on a 409, once more before a single retry; a late update never moves the stored version back. The app has no comment read scope, so Confluence's own version is not read.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).

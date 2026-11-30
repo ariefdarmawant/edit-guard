@@ -7,7 +7,7 @@ vi.mock('@forge/kvs', async (importOriginal) => ({
   WhereConditions: {},
 }));
 
-import { ConfluenceError, NotPermitted, type PageVersion } from '../src/confluence/client';
+import { Conflict, ConfluenceError, NotPermitted, type PageVersion } from '../src/confluence/client';
 import { RESTORE_PREFIX } from '../src/guard/restore';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
 import { ALL_SPACES_PAGE_KEY, bylineTitle, createUiHandlers, keepMessage, scopeOf, type UiClient } from '../src/ui/resolvers';
@@ -1073,5 +1073,49 @@ describe('rows say when a page was replaced by content from elsewhere (fix round
     const byVersion = new Map((await ui.spaceList({ spaceId: SPACE })).map((r) => [r.version, r]));
     expect(byVersion.get(5)?.elsewhere).toBe(true);
     expect(byVersion.get(6)).not.toHaveProperty('elsewhere');
+  });
+});
+
+describe('the comment update and a stale version (C7, fix round 2)', () => {
+  const mention = (id: string) => `<ac:link><ri:user ri:account-id="${id}" /></ac:link>`;
+  beforeEach(async () => {
+    fake.addPage(PAGE, 5);
+    await store.putComment(`${PAGE}:5`, { id: 'c77', version: 1, body: '<p>x</p>' });
+    await store.put(incident({ version: 5 }));
+  });
+
+  it('on a 409, reads the stored reference again and retries once on top of it', async () => {
+    const other = '<p>x</p><p>Update: edit 5 was put back by someone.</p>';
+    fake.client.updateFooterComment
+      .mockImplementationOnce(async () => {
+        // A late update of an earlier decision landed meanwhile.
+        await store.putComment(`${PAGE}:5`, { id: 'c77', version: 2, body: other });
+        throw new Conflict('update comment c77');
+      })
+      .mockImplementationOnce(async (_id, _b, version) => ({ version }));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect(fake.client.updateFooterComment).toHaveBeenCalledTimes(2);
+    expect(fake.client.updateFooterComment.mock.calls[1]).toEqual([
+      'c77',
+      `${other}<p>Update: edit 5 was dismissed by ${mention('acct-me')}.</p>`,
+      3,
+      'app',
+    ]);
+    expect(await store.getComment(`${PAGE}:5`)).toMatchObject({ version: 3 });
+  });
+
+  it('retries a 409 only once', async () => {
+    fake.client.updateFooterComment.mockRejectedValue(new Conflict('update comment c77'));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect(fake.client.updateFooterComment).toHaveBeenCalledTimes(2);
+  });
+
+  it('a late update never moves the stored version back', async () => {
+    fake.client.updateFooterComment.mockImplementationOnce(async () => {
+      await store.putComment(`${PAGE}:5`, { id: 'c77', version: 5, body: '<p>newer</p>' });
+      return { version: 2 };
+    });
+    await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME);
+    expect(await store.getComment(`${PAGE}:5`)).toMatchObject({ version: 5, body: '<p>newer</p>' });
   });
 });

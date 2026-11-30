@@ -1,6 +1,6 @@
 import Resolver from '@forge/resolver';
 import * as confluence from '../confluence/client';
-import { ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
+import { Conflict, ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
 import { followUpLine, type FollowUp } from '../guard/notify';
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
 import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
@@ -294,13 +294,28 @@ export function createUiHandlers(deps: UiDeps) {
    */
   async function followUp(i: Incident, f: FollowUp | undefined): Promise<void> {
     if (!f) return;
-    const update = async () => {
+    // The reference is read right before each PUT: an earlier update that outlived its timeout may have
+    // moved the comment on. A 409 means it did (the app cannot read comments, it has no read scope), so
+    // the reference is read once more and the update tried once more on top of it.
+    const attempt = async (): Promise<boolean> => {
       const ref = await store.getComment(i.id);
-      if (!ref) return;
+      if (!ref) return false;
       const body = ref.body + followUpLine(f);
       const out = await client.updateFooterComment(ref.id, body, ref.version + 1, 'app');
-      await store.putComment(i.id, { id: ref.id, version: out.version, body });
-      logAction({ action: 'comment-update', pageId: i.pageId, version: i.version, result: 'ok' });
+      // A late update of an older decision must not move the stored version back.
+      const stored = await store.getComment(i.id);
+      if (!stored || stored.version < out.version) await store.putComment(i.id, { id: ref.id, version: out.version, body });
+      return true;
+    };
+    const update = async () => {
+      let done: boolean;
+      try {
+        done = await attempt();
+      } catch (e) {
+        if (!(e instanceof Conflict)) throw e;
+        done = await attempt();
+      }
+      if (done) logAction({ action: 'comment-update', pageId: i.pageId, version: i.version, result: 'ok' });
     };
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
