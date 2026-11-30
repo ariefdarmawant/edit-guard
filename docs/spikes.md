@@ -211,8 +211,21 @@ Verified live on 5.0.0 by the controller in the owner's browser: a wipe was auto
 - Records written before 5.0.0 have no TTL and do not expire (no backfill: only development demo data predates it).
 - Incidents and index keys expire 90 days after the incident time (KVS TTL; KVS may return a key up to 48 h past its TTL, so reads also check the time). Restored, kept and dismissed incidents drop the excerpt and section titles.
 
+## Part B changes (judge tweaks, 2026-11-30)
+
+Unit-tested only; nothing below was checked on the site when this was written.
+
+- Fixes from the Part A re-review: a restore found behind a lost response at a raced version re-binds its marker to that version; a user write marker without an account id matches no author; move stubs ignore zero-width characters (U+200B to U+200D, U+2060, U+FEFF) and a `ri:url` to `mailto:`, `tel:` or `#...` is not a link elsewhere.
+- Byline and space list show removed section titles and who restored, kept or dismissed an edit and when; the byline lists the page's decisions of the last 24 hours (at most 3). An agent's reason reads "The agent gave this reason (not checked): ...". Restore, Keep, the auto-restore box and the page comment name both versions ("put back version 11 as version 13").
+- Space settings gain the `notify` toggle ("Comment on the page and mention the editor").
+- "Add demo pages to this space" (space admins only, the same `administer` space operation check as the settings): creates the four pages of `scripts/demo-pages.json`, bundled into the function, as the user with v2 `POST /wiki/api/v2/pages`, after a title lookup with v2 `GET /wiki/api/v2/spaces/{id}/pages?title=` [scopes `write:page:confluence` and `read:page:confluence`, already granted; no scope change]. That a duplicate title in a space is refused by Confluence is an assumption [unverified live]; the button relies on it only for two clicks at the same moment.
+
 ## Product limits (for the install guide)
 
+- **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
+- **Padding passes the scorer.** A wipe that leaves empty headings, an empty table or filler text can stay under the thresholds (headings and tables are counted, not their content; text is a share of characters).
+- **Auto-restore puts back content someone removed on purpose.** To remove sensitive text for good: choose Keep the edit instead, then delete the older versions that hold the text from page history (the current version cannot be deleted). Keep clears Edit Guard's excerpt and section titles (src/store/incidents.ts, `RESOLVED`).
+- **A confirmed agent write is the agent vouching for itself.** The reason is recorded and shown as not checked; nothing verifies it.
 - **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them (Confluence lists "Edit Guard - Can edit" in the Share dialog for pages the app created; for other restricted pages it is presumably absent unless added [assumption, not tested]), observed: the app gets **no event** for edits, and an **app-side read of the page fails**. A manual one-click restore as the user (who can see the page) is **unverified**: the spike's app-side guard threw before it ran. Fix for the user: add Edit Guard to the page's restrictions. Owner step 4; S1 and S2.
 - **An edit can still go unrecorded if Confluence or KVS stays down for minutes.** The trigger retries within 10 s, then asks Forge to redeliver the event up to four times over about 7.5 minutes (30, 60, 120, 240 s). If every attempt fails, the edit is not recorded and one `error` line is logged with `retryCount: 4`. An error after the incident is recorded is not redelivered; the incident stays open for a person.
 - **Live docs edited in the editor are checked about 10 minutes late**, and only at autosave snapshots (S1 live docs).
