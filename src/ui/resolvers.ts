@@ -146,7 +146,7 @@ export type ClearResult = { ok: boolean; message: string };
 /** The site default for the Confluence admin page: `saved` false means the built-in default is in force. */
 export type SiteSettingsView = { settings: SpaceSettings; saved: boolean; canEdit: boolean };
 
-/** What "Add demo pages to this space" did. Titles are the demo pages' own, never page content. */
+/** What "Add demo pages and turn on automatic restore" did. Titles are the demo pages' own, never page content. */
 export type DemoResult = {
   status: 'done' | 'partial' | 'not-permitted' | 'error';
   message: string;
@@ -762,9 +762,10 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     /**
-     * "Add demo pages to this space": space admins only (the settings check). Creates the bundled demo
-     * pages in this space as the user, one after another in the file's order, and skips any title that
-     * is already there. Safe to click twice. One log line with counts.
+     * "Add demo pages and turn on automatic restore": space admins only (the settings check). Creates the
+     * bundled demo pages in this space as the user, one after another in the file's order, and skips any
+     * title that is already there, then turns auto-restore on for the space (turnOnAutoRestore). Safe to
+     * click twice. One log line with counts.
      */
     async addDemoPages({ spaceId }: { spaceId: string }, actor: Actor = {}): Promise<DemoResult> {
       const none = { created: [], skipped: [], failed: [] };
