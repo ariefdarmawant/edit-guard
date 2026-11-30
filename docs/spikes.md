@@ -286,6 +286,31 @@ Deployed to development as **5.5.0** (minor, no scope change). Unit-tested; not 
 - Tests: the reviewer's case at both levels, a kept table with every cell rewritten, one table deleted while another is kept with new cells (1 lost), deleted tables of symbols, an image or a macro (lost, flag at both levels), a kept word-less table (not lost). The brief's cases still pass (table to a bullet list: ignore; table deleted with its text: flag).
 - Known edge: a drop in the count is matched to tables by their words, so if a table with words is turned into a list on a page that also has a word-less table that stays, the word-less table is counted as lost.
 
+## Edit tools (2026-11-30)
+
+Deployed to development as **5.6.0** (minor: new actions and functions, no scope change; `npx forge install list` shows the site install Up-to-date on 5, so no approval). Unit-tested (`test/storage-edit.test.ts`, `test/actions.test.ts`); **not yet checked live**. The controller runs the live checks from Claude Code and fills the table below.
+
+- New actions in `rovo:mcp` module `edit-guard-mcp`: `edit-section`, `append-to-page`, `replace-text` (all `UPDATE`). `get-page` gains `sections` (index, level, title cut to 120 characters) and the input `outlineOnly`. Expected names in Claude Code on development, by the S4 pattern: `mcp__edit-guard__edit-section_development`, `mcp__edit-guard__append-to-page_development`, `mcp__edit-guard__replace-text_development` [unverified].
+- The three edit tools build the new body on the server from the version read, then write through the write path `safe-update-page` now shares (`guardedWrite` in `src/mcp/actions.ts`): version check, whole-page score, refusal unless confirmed with a reason, intent record, agent edit message. Log action names: `mcp-edit-section`, `mcp-append-to-page`, `mcp-replace-text` (`mcp-safe-update` unchanged).
+- Storage is read with the scorer's lexer, moved to `src/storage/tokens.ts`; the scorer's analysis was compared with the previous code on every fixture, the demo pages and 40,000 random and cut inputs, and matched.
+- The edit tools refuse a page that is not well-formed XHTML (`unsupported`) and agent storage that is not (`invalid`, with the first problem, for example "<br> is never closed: write it as <br/>"). Every fixture, the demo pages and the two live page bodies in `test/fixtures` pass the check. That every page the Confluence editor saves passes it is an assumption [unverified live]: storage is XHTML by Confluence's own definition.
+- `append-to-page` without a heading adds inside the last layout cell when the page ends with an `ac:layout`, because content after a layout at the top level is not how the editor stores pages [assumption; how Confluence renders it was not tried].
+- Whether an MCP client sees the new tools without signing in again, and whether the admin switch "Expose tools to MCP-compatible apps" covers tools added after it was turned on, is [unverified]; it was one app-wide switch in S4.
+
+Live checks for the controller (page "Payments incident runbook" or any page with h2 sections; record the result and the `npx forge logs -e development` line):
+
+| Check | Expected | Result |
+|---|---|---|
+| Tool list | seven tools, the three new ones with the `_development` suffix | not run |
+| get-page `outlineOnly: true` | title, version, `sections`, no `storage` | not run |
+| edit-section by heading, ordinary rewrite | `written`, `sectionIndex`; Compare versions shows only that section changed | not run |
+| edit-section on a heading that is not there, and on a repeated heading | `no-match`; `ambiguous` with `sectionIndexes`; no new version | not run |
+| edit-section on the h1 that holds the whole page, one-line body | `refused`, level wipe; then written with `confirm_destructive` and a reason, listed with the reason, not auto-restored | not run |
+| append-to-page, end of page and `afterHeading` | `written`; content where expected | not run |
+| replace-text on a phrase that occurs 3 times | `ambiguous`, count 3; then `all: true` writes once with `replaced: 3` | not run |
+| stale baseVersion | `conflict`, current version | not run |
+| a page with a layout and an expand or panel macro made in the editor | outline lists the layout-cell headings only; an edit-section there stays in its cell | not run |
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).

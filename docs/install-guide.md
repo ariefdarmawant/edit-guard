@@ -1,6 +1,6 @@
 # Edit Guard: install guide and 3-minute scenario
 
-Edit Guard adds guardrails for the agents and people who edit Confluence Cloud pages. It checks each page update it can see. When an edit removes a lot of a page, it flags the edit, and when an edit empties a page it puts the previous version back within seconds and adds a page comment that mentions the editor. For AI agents it adds MCP tools that refuse a destructive write unless the agent confirms it with a recorded reason. It judges the damage an edit does, not who made it.
+Edit Guard adds guardrails for the agents and people who edit Confluence Cloud pages. It checks each page update it can see. When an edit removes a lot of a page, it flags the edit, and when an edit empties a page it puts the previous version back within seconds and adds a page comment that mentions the editor. For AI agents it adds MCP tools that change one part of a page at a time, and refuse a destructive write unless the agent confirms it with a recorded reason. It judges the damage an edit does, not who made it.
 
 You need a Confluence Cloud site where you can install apps (site admin). Nothing else: the scenario below works without any AI tool. The MCP part at the end is optional.
 
@@ -63,28 +63,43 @@ The same page has three settings, for space admins only:
 
 ## 4. Optional: AI agent tools through MCP
 
-Edit Guard exposes four tools to MCP clients. They run as the person who signs in, so an agent can only touch pages that person can edit.
+Edit Guard exposes seven tools to MCP clients. They run as the person who signs in, so an agent can only touch pages that person can edit. The three edit tools take only the part of the page that changes: the agent never sends the whole page back, and Edit Guard builds the new page from the version the agent read.
 
 | Tool | What it does |
 |---|---|
-| `get-page` | Reads a page and returns its title, space id, current version and storage-format body. |
-| `safe-update-page` | Replaces a page body. Needs the version the agent read. A change that removes a lot is refused with what would be lost. |
+| `get-page` | Reads a page: title, space id, current version, an outline of its sections (index, level, title) and the storage-format body. With `outlineOnly` it leaves the body out. |
+| `edit-section` | Rewrites one section, found by its heading or its index in the outline, and can rename it. A section runs to the next heading of the same or a higher level, so its subsections are part of it. Headings inside tables and macros are not sections. |
+| `append-to-page` | Adds content at the end of the page, or at the end of one section. |
+| `replace-text` | Replaces a phrase in the page text, once, or everywhere with `all`. It never touches tags, attributes, macro parameters or code blocks. |
+| `safe-update-page` | Replaces a whole page body. Use it only when the change is bigger than one section. |
 | `list-flagged-edits` | Lists flagged edits on pages you can view, with any reason an agent gave. |
 | `restore-page` | Restores the version before a flagged edit, while that edit is still the latest. |
 
+Every write tool needs the version the agent read and runs the same check: a change that removes a lot is refused with what would be lost, until the agent repeats it with `confirm_destructive` and a reason.
+
 ### Admin step (once per site)
 
-Rovo must be active on the organization. A site admin then opens https://admin.atlassian.com, picks the site, goes to Connected apps, opens Edit Guard, chooses the Tools tab, and under "Expose tools to MCP-compatible apps" clicks "Enable tools" and confirms. The setting is off by default and is one switch for all four tools.
+Rovo must be active on the organization. A site admin then opens https://admin.atlassian.com, picks the site, goes to Connected apps, opens Edit Guard, chooses the Tools tab, and under "Expose tools to MCP-compatible apps" clicks "Enable tools" and confirms. The setting is off by default and is one switch for all the tools.
 
 ### Connect Claude Code
 
 1. Register the server: `claude mcp add --transport http edit-guard https://mcp.atlassian.com/forge/<APP_ID>` (add `--scope user` to use it in every project, not only the current folder).
 2. Start `claude`, run `/mcp`, choose edit-guard and sign in. The browser asks "Claude Code is requesting access to Edit Guard". Pick your site and approve. `claude mcp get edit-guard` should now show Connected.
-3. Ask Claude Code to list its tools. You should see the four tool names above. If it shows them with a suffix, use the names it shows.
+3. Ask Claude Code to list its tools. You should see the seven tool names above. If it shows them with a suffix, use the names it shows. After an app update that adds tools, run `/mcp` again so the client picks up the new list.
+
+### Try it: change one part of a page
+
+Find the page id in the page URL (the number after `/pages/`). Use the page "Payments incident runbook" and ask:
+
+1. "Show me the outline of page `<id>` with get-page, outlineOnly true." The reply lists six sections, from "Payments incident runbook" (index 0, level 1) to "After the incident" (index 5).
+2. "Use edit-section on the section 'Triage' to turn its text into two bullet points, one for severity one and one for severity two, with the same meaning." The write goes through. In page history, Compare versions shows that only the Triage section changed.
+3. "Use replace-text to change 'thirty minutes' to '30 minutes'." Edit Guard answers that the text occurs 3 times and asks for `all: true`. "Yes, replace all of them." Three replacements, one new version.
+4. "Use append-to-page to add the paragraph 'Last reviewed on 30 November.' at the end of the section 'After the incident'."
+5. "Use edit-section to replace the section 'Payments incident runbook' with the single line 'Moved to the new runbook.'" That heading starts the whole page, so the change would remove 98% of the text and 5 headings. Edit Guard refuses and says so, and the page is unchanged.
 
 ### Try it: a refusal, then a confirmed write
 
-Find the page id in the page URL (the number after `/pages/`). Then ask:
+Then, on another page, ask:
 
 1. Use the page "Orders API reference". "Read page `<id>` with get-page, then use safe-update-page to replace the whole body with an empty paragraph." Edit Guard refuses. The reply says what the change would remove (on that page: "100% of text, 1 table, 1 macro, 4 headings") and that the call must be repeated with `confirm_destructive` and a reason. The page is unchanged.
 2. "Do it anyway: the page is being retired. Pass confirm_destructive true and the reason 'Page retired, content moved to the new runbook'." The write goes through.
@@ -103,6 +118,7 @@ Find the page id in the page URL (the number after `/pages/`). Then ask:
 - **Wait a couple of minutes after install**, and probably after an upgrade, before testing.
 - **A confirmed agent write is the agent vouching for itself.** Edit Guard records the reason the agent gave and shows it as such ("The agent gave this reason (not checked)"), but cannot check it.
 - **The agent gate judges damage, not intent.** `safe-update-page` scores what a change removes, the same way the page watcher does. Three things pass by design: replacing text with the same amount of different text (a rewrite that changes the meaning), several smaller edits that each stay under the threshold, and a call that sets `confirm_destructive` with a reason on the first try. The last one is still written only with a reason, is recorded with it, and appears in the review list for a person to restore.
+- **The edit tools need well-formed page storage.** `edit-section`, `append-to-page` and `replace-text` work on pages stored as well-formed XHTML, which is how Confluence stores them; on any other page they answer `unsupported` and the agent can use `safe-update-page`. `replace-text` does not match a phrase split by formatting (part of it bold, or in a link); `edit-section` can change that part. Emptying one section with `edit-section` is judged like any other edit: on Normal it passes unless the section holds half of the text.
 - **The MCP tools need an org admin** to switch on "Expose tools to MCP-compatible apps", and Rovo active on the organization. `rovo:mcp` is a Preview module.
 - **Confluence pages only.** No Jira issues, blog posts, whiteboards, databases or comments.
 - **Moving content counts as removing it.** Moving half a page to a child page is flagged, because Edit Guard sees one page at a time. The restore is one click and the edit can be dismissed.
