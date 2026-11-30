@@ -20,6 +20,7 @@ import {
   NotFound,
   NotPermitted,
   canView,
+  createFooterComment,
   getCurrent,
   getPageVersion,
   pageOperations,
@@ -150,6 +151,35 @@ describe('restoreVersion', () => {
   it('rejects a response without a version number', async () => {
     requestConfluence.mockResolvedValue(res(200, {}));
     await expect(restoreVersion('1', 1, 'm', 'app')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+});
+
+describe('createFooterComment', () => {
+  it('posts a v2 footer comment in storage format and returns its id', async () => {
+    requestConfluence.mockResolvedValue(res(201, { id: '5701633', status: 'current', pageId: '98765' }));
+    const out = await createFooterComment('98765', '<p>Edit Guard put this page back.</p>', 'app');
+    expect(out).toEqual({ id: '5701633' });
+    const [as, path, init] = requestConfluence.mock.calls[0];
+    expect(as).toBe('app');
+    expect(String(path)).toBe('/wiki/api/v2/footer-comments');
+    expect(init.method).toBe('POST');
+    expect(init.headers['Content-Type']).toBe('application/json');
+    expect(JSON.parse(init.body)).toEqual({
+      pageId: '98765',
+      body: { representation: 'storage', value: '<p>Edit Guard put this page back.</p>' },
+    });
+  });
+
+  it('maps 403 and 404, and surfaces other failures with their status', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    await expect(createFooterComment('1', '<p/>', 'app')).rejects.toBeInstanceOf(NotPermitted);
+    requestConfluence.mockResolvedValueOnce(res(503));
+    await expect(createFooterComment('1', '<p/>', 'app')).rejects.toMatchObject({ status: 503 });
+  });
+
+  it('rejects a response without a comment id', async () => {
+    requestConfluence.mockResolvedValue(res(201, {}));
+    await expect(createFooterComment('1', '<p/>', 'app')).rejects.toBeInstanceOf(ConfluenceError);
   });
 });
 

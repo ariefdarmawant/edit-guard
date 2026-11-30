@@ -56,6 +56,7 @@ function fakeClient(history: Array<{ storage: string; message?: string }>) {
       versions.push({ version: newVersion, storage: find(n).storage, message, authorId: 'app' });
       return { newVersion };
     }),
+    createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
   };
   return { client, versions, addVersion: (storage: string, message = '') => {
     versions.push({ version: versions.length + 1, storage, message, authorId: 'someone-else' });
@@ -135,7 +136,7 @@ describe('onPageUpdate', () => {
     });
     expect(i.report.level).toBe('flag');
     expect(client.restoreVersion).not.toHaveBeenCalled();
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'posted' }]);
   });
 
   it('auto-restores a wipe as the app with the Edit Guard message and records auto-restored', async () => {
@@ -148,7 +149,7 @@ describe('onPageUpdate', () => {
     expect(versions[2].storage).toBe(emptied.before);
     const [i] = await incidents();
     expect(i).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored', notify: 'posted' }]);
   });
 
   it('frees its restore claim once the auto-restore is recorded, so a person can act at once', async () => {
@@ -241,6 +242,7 @@ describe('onPageUpdate', () => {
           restoredVersion: 4,
           newerVersion: 3,
           undoVersion: 5,
+          notify: 'posted',
         },
       ]);
     });
@@ -262,7 +264,7 @@ describe('onPageUpdate', () => {
       expect(i).toMatchObject({ status: 'changed-since' });
       expect(i.note).toMatch(/not undone/);
       expect(lines()).toEqual([
-        { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3 },
+        { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3, notify: 'posted' },
       ]);
     });
   });
@@ -298,7 +300,7 @@ describe('onPageUpdate', () => {
     const [i] = await incidents();
     expect(i).toMatchObject({ status: 'changed-since', version: 2 });
     expect(i.restoredVersion).toBeUndefined();
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since', notify: 'posted' }]);
   });
 
   it.each([
@@ -312,6 +314,108 @@ describe('onPageUpdate', () => {
     expect(await incidents()).toEqual([]);
     expect(client.restoreVersion).not.toHaveBeenCalled();
     expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'ignore', action: 'own-restore' }]);
+  });
+
+  describe('page comment that tells the editor (A2)', () => {
+    const comments = (client: { createFooterComment: ReturnType<typeof vi.fn> }) =>
+      client.createFooterComment.mock.calls.map(([pageId, storage, as]) => ({ pageId, storage: String(storage), as }));
+
+    it('after an auto-restore, comments once as the app, mentioning the editor', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      const [c, ...rest] = comments(client);
+      expect(rest).toEqual([]);
+      expect(c).toMatchObject({ pageId: PAGE, as: 'app' });
+      expect(c.storage).toMatch(/^<p>Edit Guard put this page back\. Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> removed /);
+      const [i] = await incidents();
+      expect(i.status).toBe('auto-restored');
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored', notify: 'posted' }]);
+    });
+
+    it('comments on a flagged edit, without its removed text', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      await onPageUpdate(event(2), deps(client));
+      const [c] = comments(client);
+      expect(c.storage).toMatch(/^<p>Edit Guard flagged edit 2 by .+: it removed .+\. Review it from Edit Guard on this page\.<\/p>$/);
+      const [i] = await incidents();
+      expect(c.storage).not.toContain(i.report.excerpt.slice(0, 20));
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'posted' }]);
+    });
+
+    it('comments on a wipe left open because auto-restore is off', async () => {
+      await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', notify: true });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(comments(client)[0].storage).toMatch(/^<p>Edit Guard flagged edit 2/);
+    });
+
+    it('comments the flag text when the page changed before the auto-restore', async () => {
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      addVersion('<p>Someone started writing again.</p>');
+      await onPageUpdate(event(2), deps(client));
+      expect(comments(client)).toHaveLength(1);
+      expect(comments(client)[0].storage).toMatch(/^<p>Edit Guard flagged edit 2/);
+    });
+
+    it('does not comment when a person decided during the restore', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        await store.update(`${PAGE}:2`, { status: 'dismissed' });
+        return real(...a);
+      });
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('does not comment when the space turned comments off', async () => {
+      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', notify: false });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }]);
+    });
+
+    it('posts one comment when the same event arrives again, even if the incident is handled again', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      // A copy that gets past put() still finds the notification taken.
+      const i = (await store.get(`${PAGE}:2`))!;
+      expect(await store.claimNotification(i.id)).toBe(false);
+    });
+
+    it('a failed comment neither fails nor undoes the restore, and asks for no redelivery', async () => {
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.createFooterComment.mockRejectedValue(new NotPermitted('comment on page'));
+      expect(await onPageUpdate(event(2), deps(client))).toBeUndefined();
+      expect(versions).toHaveLength(3);
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      const [i] = await incidents();
+      expect(i).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored', notify: 'failed', notifyStatus: 403 },
+      ]);
+    });
+
+    it('a comment that keeps failing with 5xx is retried within the budget, then left', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      client.createFooterComment.mockRejectedValue(new ConfluenceError('HTTP 503', 503));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(3);
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'failed', notifyStatus: 503 },
+      ]);
+    });
+
+    it('a failed notification claim (KVS down) is logged and does not fail the event', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      vi.spyOn(store, 'claimNotification').mockRejectedValue(new Error('kvs down'));
+      expect(await onPageUpdate(event(2), deps(client))).toBeUndefined();
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'failed' }]);
+    });
   });
 
   describe('loop guard markers (A1)', () => {
@@ -565,6 +669,8 @@ describe('onPageUpdate', () => {
         editorId: EDITOR,
       });
       expect(i.restoredVersion).toBeUndefined();
+      // The agent's confirmed write has its own record with the reason; no page comment.
+      expect(client.createFooterComment).not.toHaveBeenCalled();
       expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'agent-confirmed' }]);
     });
 

@@ -2,14 +2,15 @@ modules:
   trigger:
     # Edit Guard: score every page edit. Live-doc editor edits arrive as snapshotted:page, about 10 minutes
     # late (docs/spikes.md S1). ignoreSelf is false on purpose: the app's own restores come back as
-    # events and are skipped by version message.
+    # events and are skipped by version message plus the write marker stored before each write.
     - key: page-edits
       function: on-page-update
       events:
         - avi:confluence:updated:page
         - avi:confluence:snapshotted:page
       filter:
-        # Loop guard is by version message, not ignoreSelf (selfGenerated is false for the app's own writes).
+        # Loop guard is by version message and write marker, not ignoreSelf (selfGenerated is false for the
+        # app's own writes).
         ignoreSelf: false
   action:
     # The MCP tools (src/mcp/actions.ts). Each runs as the calling user. Names in Claude Code carry the
@@ -149,6 +150,8 @@ permissions:
     - write:confluence-content
     - read:page:confluence
     - write:page:confluence
+    # v2 POST /footer-comments: the page comment that mentions the editor after a restore or flag.
+    - write:comment:confluence
     - read:space:confluence
     - storage:app
 app:

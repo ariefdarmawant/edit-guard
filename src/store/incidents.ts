@@ -29,8 +29,6 @@ export type Incident = {
   resolvedBy?: string;
   /** When that person or agent resolved it (ISO time). */
   resolvedAt?: string;
-  /** When Edit Guard posted its page comment about this edit (ISO time). */
-  notifiedAt?: string;
 };
 
 export type SpaceSettings = {
@@ -342,7 +340,10 @@ export function createMemoryStore(): IncidentStore {
  *   agent-intent:<pageId>:<version>                AgentIntent with a TTL (see AgentIntent)
  *   write-marker:<pageId>:<sha256(message)>        a write Edit Guard is about to make, 10 min TTL
  *   own-write:<pageId>:<version>                   { hash } of the marker that version consumed, 1 h TTL
- *   notified:<pageId>:<version>                    notification claim, FAIL_IF_EXISTS, 1 day TTL
+ *   notified:<pageId>:<version>                    notification claim, FAIL_IF_EXISTS, 1 day TTL. Taken
+ *                                                  before the comment is posted (at most one comment); the
+ *                                                  incident itself is not rewritten, so a person's
+ *                                                  decision right after a restore cannot be overwritten
  *
  * Incident records and their space and recent keys expire INCIDENT_TTL_SECONDS (90 days) after the
  * incident time. Every write of a record (put, update) passes the time left, so an update never extends it.

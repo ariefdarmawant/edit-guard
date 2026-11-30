@@ -9,11 +9,12 @@ import {
   type IncidentStore,
   type SpaceSettings,
 } from '../store/incidents';
+import { commentBody, type CommentKind } from './notify';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
-import { isTransient, realSleep, retrier, type Sleep } from './retry';
+import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
 
 export type GuardDeps = {
-  client: Pick<typeof confluence, 'getPageVersion' | 'getCurrent' | 'restoreVersion'>;
+  client: Pick<typeof confluence, 'getPageVersion' | 'getCurrent' | 'restoreVersion' | 'createFooterComment'>;
   store: IncidentStore;
   sleep?: Sleep;
 };
@@ -107,6 +108,10 @@ type Line = {
   restoredVersion?: number;
   newerVersion?: number;
   undoVersion?: number;
+  /** The page comment that tells the editor: posted, failed, or already posted by another copy. */
+  notify?: 'posted' | 'failed' | 'duplicate';
+  /** HTTP or KVS status of a failed comment, when there was one. */
+  notifyStatus?: number;
 };
 
 /** What the trigger returns: nothing, or Forge's request to deliver the event again. */
@@ -152,6 +157,41 @@ const unfinishedAutoRestore = (i: Incident, s: SpaceSettings) =>
   i.restoredVersion === undefined &&
   i.agentReason === undefined &&
   s.autoRestore;
+
+const statusOf = (err: unknown): number | undefined =>
+  err instanceof ConfluenceError
+    ? err.status
+    : err instanceof ForgeKvsAPIError
+      ? err.responseDetails.status
+      : undefined;
+
+/** Which comment an outcome calls for: the page is back, a person must look, or none. */
+function commentFor(o: RestoreOutcome): CommentKind | undefined {
+  if (!o.recorded) return undefined; // a person decided meanwhile; they need no comment
+  return o.kind === 'restored' ? 'restored' : 'flagged';
+}
+
+/**
+ * Posts the page comment that mentions the editor, at most once per incident (a KVS claim taken before
+ * posting, so a redelivered or duplicate event never posts twice). As the app. Never throws: a failed
+ * comment must not fail or undo the restore, so it only shows in the log line.
+ */
+async function notifyEditor(
+  kind: CommentKind,
+  incident: Incident,
+  settings: SpaceSettings,
+  { client, store }: GuardDeps,
+  retry: Retry,
+): Promise<Pick<Line, 'notify' | 'notifyStatus'>> {
+  if (!settings.notify) return {};
+  try {
+    if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };
+    await retry(() => client.createFooterComment(incident.pageId, commentBody(kind, incident), 'app'));
+    return { notify: 'posted' };
+  } catch (err) {
+    return { notify: 'failed', notifyStatus: statusOf(err) };
+  }
+}
 
 let defaultStore: IncidentStore | undefined;
 const defaults = (): GuardDeps => ({ client: confluence, store: (defaultStore ??= createKvsStore()) });
@@ -243,7 +283,8 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       return;
     }
     if (incident.report.level !== 'wipe' || !settings.autoRestore) {
-      info({ pageId, version, level, action: 'flagged' });
+      const notified = await notifyEditor('flagged', incident, settings, deps, retry);
+      info({ pageId, version, level, action: 'flagged', ...notified });
       return;
     }
     // Two copies of one event can both get here (put() lost by one, incident still open). Only the
@@ -267,7 +308,9 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       throw err;
     }
     await release();
-    info({ pageId, version, level, ...outcomeLine(outcome) });
+    const kind = commentFor(outcome);
+    const notified = kind ? await notifyEditor(kind, incident, settings, deps, retry) : {};
+    info({ pageId, version, level, ...outcomeLine(outcome), ...notified });
   } catch (err) {
     // Not rethrown: transient errors were already retried, and a rethrow would only add a second,
     // unstructured log line (Forge documents no retry for a thrown error). A recorded incident stays
@@ -283,12 +326,7 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
         level,
         action: 'error' satisfies Action,
         errorKind: err instanceof Error ? err.name : typeof err,
-        status:
-          err instanceof ConfluenceError
-            ? err.status
-            : err instanceof ForgeKvsAPIError
-              ? err.responseDetails.status
-              : undefined,
+        status: statusOf(err),
         retryCount: e.retryCount || undefined,
         redeliverInSeconds,
       }),

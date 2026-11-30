@@ -9,6 +9,9 @@ import api, { route, type Route } from '@forge/api';
  *    Version whose `number` is the newly created version.
  *  - v2 PUT /wiki/api/v2/pages/{id}: body PageUpdate `{ id, status, title, body { representation, value },
  *    version { number, message } }` (all but the message required), responds with PageSingle.
+ *  - v2 POST /wiki/api/v2/footer-comments: body CreateFooterCommentModel `{ pageId, body { representation,
+ *    value } }`, responds 201 with FooterCommentModel (`id`, ...). Scope `write:comment:confluence`
+ *    (`x-atlassian-oauth2-scopes` in openapi-v2.v3.json). Needs permission to view the page and to comment.
  */
 
 export type PageVersion = {
@@ -199,6 +202,21 @@ export async function updatePage(
     throw new ConfluenceError(`update page ${pageId}: response has no version number`);
   }
   return { newVersion: v.number, authorId: v.authorId };
+}
+
+/** Adds a top-level footer comment to a page. `storage` is the comment body in storage format. */
+export async function createFooterComment(pageId: string, storage: string, as: 'app'): Promise<{ id: string }> {
+  const res = await request(as)(route`/wiki/api/v2/footer-comments`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ pageId, body: { representation: 'storage', value: storage } }),
+  });
+  check(res, `comment on page ${pageId}`);
+  const id = ((await res.json()) as { id?: unknown })?.id;
+  if (typeof id !== 'string' && typeof id !== 'number') {
+    throw new ConfluenceError(`comment on page ${pageId}: response has no comment id`);
+  }
+  return { id: String(id) };
 }
 
 /** Title and web link of a page as the invoking user sees it. Undefined when they cannot see it. */

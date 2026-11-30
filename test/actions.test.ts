@@ -79,7 +79,8 @@ function fakeConfluence() {
     pageOperations: vi.fn(async (_id: string) => []),
     spaceOperations: vi.fn(async (_id: string) => []),
     spaceIdByKey: vi.fn(async (key: string) => (key === 'EGSPIKE' ? SPACE : undefined)),
-  } satisfies McpClient & { getPageVersion: unknown };
+    createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
+  } satisfies McpClient & { getPageVersion: unknown; createFooterComment: unknown };
   const addPage = (id: string, storages: string[], over: Partial<FakePage> = {}) =>
     pages.set(id, {
       title: `Page ${id}`,
@@ -342,6 +343,7 @@ describe('safe_update_page', () => {
         [`${PAGE}:2`, 'open', 'Archiving'],
       ]);
       expect(fake.page(PAGE).versions).toHaveLength(2);
+      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
     });
 
     it('trigger runs after the tool recorded the incident', async () => {
