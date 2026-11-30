@@ -10,7 +10,7 @@ import {
   type SpaceSettings,
 } from '../store/incidents';
 import { isOwnWrite } from './markers';
-import { commentBody, type CommentKind } from './notify';
+import { commentBody, shouldComment, type CommentKind } from './notify';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
 import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
 
@@ -176,7 +176,8 @@ function commentFor(o: RestoreOutcome): CommentKind | undefined {
 }
 
 /**
- * Posts the page comment that mentions the editor, at most once per incident (a KVS claim taken before
+ * Posts the page comment that mentions the editor, if the space's comments setting allows this kind
+ * (shouldComment), at most once per incident (a KVS claim taken before
  * posting, so a redelivered or duplicate event never posts twice). As the app. Never throws: a failed
  * comment must not fail or undo the restore, so it only shows in the log line.
  */
@@ -187,7 +188,7 @@ async function notifyEditor(
   { client, store }: GuardDeps,
   retry: Retry,
 ): Promise<Pick<Line, 'notify' | 'notifyStatus'>> {
-  if (!settings.notify) return {};
+  if (!shouldComment(settings.comments, kind)) return {};
   try {
     if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };
     // Only a 429 is retried: after a 5xx or a timeout the comment may have been posted.

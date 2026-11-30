@@ -19,10 +19,17 @@ import ForgeReconciler, {
   User,
   xcss,
 } from '@forge/react';
-import type { SpaceSettings } from '../store/incidents';
+import type { CommentsSetting, SpaceSettings } from '../store/incidents';
 import type { ActionResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
 import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
-import { agentReasonText, decidedBy, removedSectionsText, restoredAsText } from './copy';
+import {
+  agentReasonText,
+  COMMENT_OPTIONS,
+  decidedBy,
+  removedSectionsText,
+  restoredAsText,
+  SENSITIVITY_OPTIONS,
+} from './copy';
 
 const LIMIT = 100;
 const ROWS_PER_PAGE = 20;
@@ -217,18 +224,8 @@ function Incidents({ onResult }: { onResult: (r: ActionResult) => void }) {
   );
 }
 
-const SENSITIVITY = [
-  {
-    name: 'sensitivity',
-    value: 'normal',
-    label: 'Normal: flag an edit that removes half of the text, or 3 headings, tables, images, macros or links',
-  },
-  {
-    name: 'sensitivity',
-    value: 'strict',
-    label: 'Strict: flag an edit that removes 30% of the text, or 2 headings, tables, images, macros or links',
-  },
-];
+const commentsOf = (value: string): CommentsSetting =>
+  COMMENT_OPTIONS.find((o) => o.value === value)?.value ?? 'auto-restores';
 
 function Settings() {
   const [view, setView] = useState<SettingsView | undefined>();
@@ -253,7 +250,7 @@ function Settings() {
   const dirty =
     draft.autoRestore !== view.settings.autoRestore ||
     draft.sensitivity !== view.settings.sensitivity ||
-    draft.notify !== view.settings.notify;
+    draft.comments !== view.settings.comments;
   const save = async () => {
     setSaving(true);
     setMessage(undefined);
@@ -295,25 +292,24 @@ function Settings() {
             </Text>
           </Stack>
           <Stack space="space.050">
-            <Inline space="space.100" alignBlock="center">
-              <Toggle
-                id="notify"
-                isChecked={draft.notify}
-                isDisabled={!view.canEdit || saving}
-                onChange={() => setDraft({ ...draft, notify: !draft.notify })}
-              />
-              <Label labelFor="notify">Comment on the page and mention the editor</Label>
-            </Inline>
+            <Label labelFor="comments">Page comments</Label>
+            <RadioGroup
+              name="comments"
+              options={COMMENT_OPTIONS}
+              value={draft.comments}
+              isDisabled={!view.canEdit || saving}
+              onChange={(e) => setDraft({ ...draft, comments: commentsOf(e.target.value) })}
+            />
             <Text size="small" color="color.text.subtle">
-              When Edit Guard restores or flags an edit, it adds a page comment that mentions the person who made the
-              edit, so Confluence tells them. The comment says what was removed in counts only, never the text.
+              The comment mentions the person who made the edit, so Confluence tells them, and says what was removed in
+              counts only, never the text.
             </Text>
           </Stack>
           <Stack space="space.050">
             <Label labelFor="sensitivity">Sensitivity</Label>
             <RadioGroup
               name="sensitivity"
-              options={SENSITIVITY}
+              options={SENSITIVITY_OPTIONS}
               value={draft.sensitivity}
               isDisabled={!view.canEdit || saving}
               onChange={(e) =>
@@ -321,7 +317,8 @@ function Settings() {
               }
             />
             <Text size="small" color="color.text.subtle">
-              At both levels, an edit that removes every image or every table on a page is flagged too.
+              At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2
+              or more. A table counts as removed only when most of its text is gone, so turning a table into a list is not flagged.
             </Text>
           </Stack>
           {message ? (

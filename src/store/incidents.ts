@@ -31,11 +31,17 @@ export type Incident = {
   resolvedAt?: string;
 };
 
+/**
+ * When Edit Guard posts a page comment that mentions the editor: only after it restored a page
+ * automatically (the default), also when it flags an edit, or never.
+ */
+export type CommentsSetting = 'auto-restores' | 'all' | 'off';
+export const COMMENTS_SETTINGS: readonly CommentsSetting[] = ['auto-restores', 'all', 'off'];
+
 export type SpaceSettings = {
   autoRestore: boolean;
   sensitivity: 'normal' | 'strict';
-  /** Post a page comment that mentions the editor when Edit Guard restores or flags an edit. */
-  notify: boolean;
+  comments: CommentsSetting;
   /** Account id of the space admin who last saved the settings. Set by the store, never by the caller. */
   updatedBy?: string;
   /** When the settings were last saved (ISO time). Set by the store. */
@@ -57,7 +63,7 @@ export type AgentIntent = {
   at: string;
 };
 
-export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: true, sensitivity: 'normal', notify: true };
+export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' };
 
 export type UpdateOptions = {
   /** Status the caller believes the incident currently has. A mismatch refuses the update. */
@@ -97,7 +103,10 @@ export interface IncidentStore {
   /** Every incident of one page, newest (by `at`) first. */
   forPage(pageId: string): Promise<Incident[]>;
   getSettings(spaceId: string): Promise<SpaceSettings>;
-  /** Validates and stores the three settings, with `by` (the saving user) and the time as updatedBy/updatedAt. */
+  /**
+   * Validates and stores the three settings, with `by` (the saving user) and the time as updatedBy/updatedAt.
+   * Writes `comments` only, never the old `notify` boolean that getSettings still reads.
+   */
   setSettings(spaceId: string, s: SpaceSettings, by?: string): Promise<void>;
   /**
    * Takes the right to write to this incident's page (restore, keep, dismiss) for CLAIM_TTL_SECONDS.
@@ -205,7 +214,7 @@ function storedSettings(s: SpaceSettings, by: string | undefined): SpaceSettings
   return {
     autoRestore: s.autoRestore,
     sensitivity: s.sensitivity,
-    notify: s.notify,
+    comments: s.comments,
     ...(by ? { updatedBy: by } : {}),
     updatedAt: new Date().toISOString(),
   };
@@ -220,10 +229,33 @@ function assertSettings(s: unknown): asserts s is SpaceSettings {
     !o ||
     typeof o.autoRestore !== 'boolean' ||
     (o.sensitivity !== 'normal' && o.sensitivity !== 'strict') ||
-    typeof o.notify !== 'boolean'
+    !COMMENTS_SETTINGS.includes(o.comments as CommentsSetting)
   ) {
-    throw new TypeError('invalid space settings: need autoRestore boolean, sensitivity normal|strict, notify boolean');
+    throw new TypeError(
+      'invalid space settings: need autoRestore boolean, sensitivity normal|strict, comments auto-restores|all|off',
+    );
   }
+}
+
+/**
+ * Settings as stored, in today's shape. Settings saved before 5.4 carry `notify` instead of `comments`:
+ * `notify: false` reads as 'off' and `notify: true` as 'auto-restores' (comments on flags became opt-in).
+ * The old field is dropped here and never written again. Missing values take the defaults.
+ */
+function readSettings(raw: unknown): SpaceSettings {
+  const o = (raw ?? {}) as Partial<SpaceSettings> & { notify?: unknown };
+  const comments = COMMENTS_SETTINGS.includes(o.comments as CommentsSetting)
+    ? (o.comments as CommentsSetting)
+    : o.notify === false
+      ? 'off'
+      : DEFAULT_SETTINGS.comments;
+  return {
+    autoRestore: typeof o.autoRestore === 'boolean' ? o.autoRestore : DEFAULT_SETTINGS.autoRestore,
+    sensitivity: o.sensitivity === 'normal' || o.sensitivity === 'strict' ? o.sensitivity : DEFAULT_SETTINGS.sensitivity,
+    comments,
+    ...(typeof o.updatedBy === 'string' ? { updatedBy: o.updatedBy } : {}),
+    ...(typeof o.updatedAt === 'string' ? { updatedAt: o.updatedAt } : {}),
+  };
 }
 
 function epochOf(i: Incident): number {
@@ -300,7 +332,7 @@ export function createMemoryStore(): IncidentStore {
         .map((i) => structuredClone(i));
     },
     async getSettings(spaceId) {
-      return { ...(settings.get(spaceId) ?? DEFAULT_SETTINGS) };
+      return readSettings(settings.get(spaceId));
     },
     async setSettings(spaceId, s, by) {
       assertSettings(s);
@@ -492,7 +524,7 @@ export function createKvsStore(): IncidentStore {
       return (await scanPage(pageId)).sort(newestFirst);
     },
     async getSettings(spaceId) {
-      return { ...DEFAULT_SETTINGS, ...(await kvs.get<SpaceSettings>(settingsKey(spaceId))) };
+      return readSettings(await kvs.get<unknown>(settingsKey(spaceId)));
     },
     async setSettings(spaceId, s, by) {
       assertSettings(s);

@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { agentReasonText, autoRestoredTail, decidedBy, removedSectionsText, restoredAsText, when } from '../src/ui/copy';
+import {
+  agentReasonText,
+  autoRestoredTail,
+  COMMENT_OPTIONS,
+  decidedBy,
+  removedSectionsText,
+  restoredAsText,
+  SENSITIVITY_OPTIONS,
+  when,
+} from '../src/ui/copy';
+import { COMMENTS_SETTINGS } from '../src/store/incidents';
 
 const NOW = Date.parse('2026-11-30T06:40:00.000Z');
 const report = {
@@ -59,5 +69,26 @@ describe('when', () => {
     expect(when(new Date(NOW - 30_000).toISOString(), NOW)).toBe('just now');
     expect(when(new Date(NOW - 3 * 3_600_000).toISOString(), NOW)).toBe('3 h ago');
     expect(when('not a date', NOW)).toBe('');
+  });
+});
+
+describe('settings copy (N2, N4)', () => {
+  const all = () => [...COMMENT_OPTIONS, ...SENSITIVITY_OPTIONS].map((o) => o.label);
+
+  it('offers exactly the three comments settings, the default first', () => {
+    expect(COMMENT_OPTIONS.map((o) => o.value)).toEqual([...COMMENTS_SETTINGS]);
+    expect(COMMENT_OPTIONS[0].value).toBe('auto-restores');
+  });
+
+  it('states the sensitivity thresholds the scorer uses', () => {
+    const [normal, strict] = SENSITIVITY_OPTIONS.map((o) => o.label);
+    expect(normal).toMatch(/half of the text/);
+    expect(normal).toMatch(/2 sections with a quarter of the text/);
+    expect(strict).toMatch(/30% of the text/);
+    expect(strict).toMatch(/1 section with 15% of the text/);
+  });
+
+  it('uses plain words: no em dashes or exclamation marks', () => {
+    for (const label of all()) expect(label).not.toMatch(/[\u2014!]/);
   });
 });

@@ -178,11 +178,14 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
 
   it('setSettings rejects malformed input', async () => {
     const bad = [
-      { autoRestore: 'yes', sensitivity: 'normal', notify: true },
-      { autoRestore: true, sensitivity: 'loud', notify: true },
-      { autoRestore: true, notify: true },
+      { autoRestore: 'yes', sensitivity: 'normal', comments: 'all' },
+      { autoRestore: true, sensitivity: 'loud', comments: 'all' },
+      { autoRestore: true, comments: 'all' },
       { autoRestore: true, sensitivity: 'normal' },
-      { autoRestore: true, sensitivity: 'normal', notify: 'yes' },
+      { autoRestore: true, sensitivity: 'normal', comments: 'yes' },
+      { autoRestore: true, sensitivity: 'normal', comments: true },
+      // The old boolean is read from storage, never accepted on save.
+      { autoRestore: true, sensitivity: 'normal', notify: true },
       null,
     ];
     for (const b of bad) await expect(store.setSettings('s1', b as never)).rejects.toThrow(TypeError);
@@ -274,11 +277,13 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect(await store.getIntent('p1:5')).toBeUndefined();
   });
 
-  it('settings default to autoRestore on, normal sensitivity, comments on, and round-trip', async () => {
-    expect(await store.getSettings('s1')).toEqual({ autoRestore: true, sensitivity: 'normal', notify: true });
-    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: true, sensitivity: 'normal', notify: true });
-    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', notify: false });
-    expect(await store.getSettings('s1')).toMatchObject({ autoRestore: false, sensitivity: 'strict', notify: false });
+  it('settings default to autoRestore on, normal sensitivity, comments after auto-restores only, and round-trip', async () => {
+    expect(await store.getSettings('s1')).toEqual({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
+    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
+    for (const comments of ['off', 'all', 'auto-restores'] as const) {
+      await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', comments });
+      expect(await store.getSettings('s1')).toMatchObject({ autoRestore: false, sensitivity: 'strict', comments });
+    }
     expect(await store.getSettings('s2')).toEqual(DEFAULT_SETTINGS);
   });
 
@@ -286,13 +291,13 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     const t0 = Date.now();
     await store.setSettings(
       's1',
-      { autoRestore: true, sensitivity: 'normal', notify: false, updatedBy: 'forged', updatedAt: '2000-01-01T00:00:00.000Z' },
+      { autoRestore: true, sensitivity: 'normal', comments: 'off', updatedBy: 'forged', updatedAt: '2000-01-01T00:00:00.000Z' },
       'acct-admin',
     );
     const s = await store.getSettings('s1');
     expect(s.updatedBy).toBe('acct-admin');
     expect(Date.parse(s.updatedAt ?? '')).toBeGreaterThanOrEqual(t0 - 1000);
-    await store.setSettings('s1', { autoRestore: true, sensitivity: 'normal', notify: true });
+    await store.setSettings('s1', { autoRestore: true, sensitivity: 'normal', comments: 'all' });
     expect((await store.getSettings('s1')).updatedBy).toBeUndefined();
   });
 
@@ -438,7 +443,7 @@ describe('KVS store specifics', () => {
   it('uses one record key, one space key and one recent key per incident, and a settings key', async () => {
     const store = createKvsStore();
     await store.put(inc({ version: 2 }));
-    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', notify: true });
+    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', comments: 'all' });
     const keys = [...data.keys()].sort();
     expect(keys).toHaveLength(4);
     expect(keys[0]).toBe('inc:p1:2');
@@ -488,9 +493,33 @@ describe('KVS store specifics', () => {
     expect(await store.getWriteMarker('p1', 3)).toBeUndefined();
   });
 
-  it('settings saved before notify existed read as notify on', async () => {
+  it('settings saved before page comments existed read as comments after auto-restores', async () => {
     data.set('settings:s1', { autoRestore: false, sensitivity: 'strict' });
-    expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', notify: true });
+    expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', comments: 'auto-restores' });
+  });
+
+  it.each([
+    [false, 'off'],
+    [true, 'auto-restores'],
+  ] as const)('reads the old notify %s as comments %s, and drops the old field', async (notify, comments) => {
+    data.set('settings:s1', { autoRestore: true, sensitivity: 'normal', notify, updatedBy: 'acct-admin', updatedAt: '2026-11-29T00:00:00.000Z' });
+    expect(await createKvsStore().getSettings('s1')).toEqual({
+      autoRestore: true,
+      sensitivity: 'normal',
+      comments,
+      updatedBy: 'acct-admin',
+      updatedAt: '2026-11-29T00:00:00.000Z',
+    });
+  });
+
+  it('a stored comments value wins over an old notify field next to it', async () => {
+    data.set('settings:s1', { autoRestore: true, sensitivity: 'normal', notify: false, comments: 'all' });
+    expect((await createKvsStore().getSettings('s1')).comments).toBe('all');
+  });
+
+  it('writes only the new comments field', async () => {
+    await createKvsStore().setSettings('s1', { autoRestore: true, sensitivity: 'normal', comments: 'off' });
+    expect(data.get('settings:s1')).toEqual({ autoRestore: true, sensitivity: 'normal', comments: 'off', updatedAt: expect.any(String) });
   });
 
   it('does not return an incident past its 90 days that KVS has not deleted yet', async () => {

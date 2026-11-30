@@ -153,7 +153,7 @@ export const MESSAGES = {
   dismissNotAllowed: 'This edit was already handled, so there is nothing to dismiss.',
   notAdmin: 'Only space admins can change Edit Guard settings.',
   permissionCheckFailed: 'Edit Guard could not check your permissions. Try again in a moment.',
-  badSettings: 'Choose auto-restore on or off, page comments on or off, and a sensitivity of normal or strict.',
+  badSettings: 'Choose auto-restore on or off, when Edit Guard comments on the page, and a sensitivity of normal or strict.',
   saved: 'Settings saved.',
   demoNotAdmin: 'Only space admins can add the demo pages.',
   demoAdded: (titles: string[]) => `Added ${plural(titles.length, 'demo page')} to this space: ${titles.join(', ')}.`,
@@ -526,8 +526,8 @@ export function createUiHandlers(deps: UiDeps) {
         throw e;
       }
       const saved = await store.getSettings(spaceId);
-      const { autoRestore, sensitivity, notify } = saved;
-      logAction({ action: 'settings', spaceId, result: 'saved', autoRestore, sensitivity, notify });
+      const { autoRestore, sensitivity, comments } = saved;
+      logAction({ action: 'settings', spaceId, result: 'saved', autoRestore, sensitivity, comments });
       return { ok: true, settings: saved, message: MESSAGES.saved };
     },
 

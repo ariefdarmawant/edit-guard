@@ -626,7 +626,7 @@ describe('spaceList', () => {
 });
 
 describe('settings', () => {
-  const DEFAULTS = { autoRestore: true, sensitivity: 'normal', notify: true };
+  const DEFAULTS = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' };
   const ADMIN = { accountId: 'acct-admin' };
 
   it('getSettings returns the settings and whether the user may change them', async () => {
@@ -636,25 +636,26 @@ describe('settings', () => {
   });
 
   it('setSettings by a user who is not a space admin is refused and stores nothing', async () => {
-    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', notify: false } }, ADMIN);
+    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', comments: 'off' } }, ADMIN);
     expect(r).toMatchObject({ ok: false, message: 'Only space admins can change Edit Guard settings.' });
     expect(await store.getSettings(SPACE)).toEqual(DEFAULTS);
   });
 
   it('setSettings by a space admin saves, with who saved them and when', async () => {
     fake.state.spaceAdmin = true;
-    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', notify: false } }, ADMIN);
+    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', comments: 'off' } }, ADMIN);
     expect(r).toMatchObject({
       ok: true,
-      settings: { autoRestore: false, sensitivity: 'strict', notify: false, updatedBy: 'acct-admin', updatedAt: expect.any(String) },
+      settings: { autoRestore: false, sensitivity: 'strict', comments: 'off', updatedBy: 'acct-admin', updatedAt: expect.any(String) },
     });
-    expect(await store.getSettings(SPACE)).toMatchObject({ autoRestore: false, sensitivity: 'strict', notify: false, updatedBy: 'acct-admin' });
+    expect(await store.getSettings(SPACE)).toMatchObject({ autoRestore: false, sensitivity: 'strict', comments: 'off', updatedBy: 'acct-admin' });
     expect(logged()).not.toContain('acct-admin');
+    expect(JSON.parse(logged())).toEqual({ action: 'settings', spaceId: SPACE, result: 'saved', autoRestore: false, sensitivity: 'strict', comments: 'off' });
   });
 
   it('setSettings ignores updatedBy and updatedAt sent by the browser', async () => {
     fake.state.spaceAdmin = true;
-    const forged = { autoRestore: true, sensitivity: 'normal' as const, notify: true, updatedBy: 'someone-else', updatedAt: '2000-01-01T00:00:00.000Z' };
+    const forged = { autoRestore: true, sensitivity: 'normal' as const, comments: 'all' as const, updatedBy: 'someone-else', updatedAt: '2000-01-01T00:00:00.000Z' };
     await ui.setSettings({ spaceId: SPACE, settings: forged }, ADMIN);
     const s = await store.getSettings(SPACE);
     expect(s.updatedBy).toBe('acct-admin');
@@ -663,17 +664,25 @@ describe('settings', () => {
 
   it('setSettings says so, and logs one structured line, when the permission check fails', async () => {
     fake.client.spaceOperations.mockRejectedValueOnce(new ConfluenceError('HTTP 503', 503));
-    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', notify: true } }, ADMIN);
+    const r = await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'strict', comments: 'all' } }, ADMIN);
     expect(r).toMatchObject({ ok: false, message: 'Edit Guard could not check your permissions. Try again in a moment.' });
     expect(JSON.parse(logged())).toMatchObject({ action: 'settings', spaceId: SPACE, result: 'error', status: 503 });
     expect(await store.getSettings(SPACE)).toEqual(DEFAULTS);
   });
 
-  it('setSettings rejects malformed settings with a plain message, a missing notify included', async () => {
+  it('setSettings rejects malformed settings with a plain message, a missing or old-style comments setting included', async () => {
     fake.state.spaceAdmin = true;
-    for (const bad of [{ autoRestore: 'yes', sensitivity: 'loud' }, { autoRestore: true, sensitivity: 'normal' }]) {
+    for (const bad of [
+      { autoRestore: 'yes', sensitivity: 'loud' },
+      { autoRestore: true, sensitivity: 'normal' },
+      { autoRestore: true, sensitivity: 'normal', notify: true },
+      { autoRestore: true, sensitivity: 'normal', comments: 'sometimes' },
+    ]) {
       const r = await ui.setSettings({ spaceId: SPACE, settings: bad as never }, ADMIN);
-      expect(r).toMatchObject({ ok: false });
+      expect(r).toMatchObject({
+        ok: false,
+        message: 'Choose auto-restore on or off, when Edit Guard comments on the page, and a sensitivity of normal or strict.',
+      });
     }
     expect(await store.getSettings(SPACE)).toEqual(DEFAULTS);
   });

@@ -485,7 +485,7 @@ describe('safe_update_page', () => {
 
   it('scores with the space sensitivity', async () => {
     fake.addPage(PAGE, [forty.before]);
-    await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'strict', notify: true });
+    await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'strict', comments: 'auto-restores' });
     const out = await actions.safe_update_page({ pageId: PAGE, storage: forty.after, baseVersion: 1 }, caller);
     expect(out).toMatchObject({ status: 'refused', level: 'flag' });
   });

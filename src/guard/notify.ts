@@ -1,9 +1,15 @@
 import { lossSummary } from '../score/summary';
-import type { Incident } from '../store/incidents';
+import type { CommentsSetting, Incident } from '../store/incidents';
 
 /* Pure: the page comment Edit Guard posts so the editor hears about it. No @forge/api import. */
 
 export type CommentKind = 'restored' | 'flagged';
+
+/** Whether a space's comments setting allows this comment: after an auto-restore, on a flag, or never. */
+export function shouldComment(setting: CommentsSetting, kind: CommentKind): boolean {
+  if (setting === 'off') return false;
+  return setting === 'all' || kind === 'restored';
+}
 
 const escapeXml = (s: string): string =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');

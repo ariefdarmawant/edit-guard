@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commentBody } from '../src/guard/notify';
+import { commentBody, shouldComment } from '../src/guard/notify';
 import type { Incident } from '../src/store/incidents';
 
 const incident = (over: Partial<Incident> = {}): Incident => ({
@@ -66,5 +66,22 @@ describe('commentBody', () => {
 
   it('uses plain words: no em dashes or exclamation marks', () => {
     for (const kind of ['restored', 'flagged'] as const) expect(commentBody(kind, incident())).not.toMatch(/[—!]/);
+  });
+});
+
+describe('shouldComment (N2)', () => {
+  it('auto-restores: only after an auto-restore', () => {
+    expect(shouldComment('auto-restores', 'restored')).toBe(true);
+    expect(shouldComment('auto-restores', 'flagged')).toBe(false);
+  });
+
+  it('all: after an auto-restore and on a flag', () => {
+    expect(shouldComment('all', 'restored')).toBe(true);
+    expect(shouldComment('all', 'flagged')).toBe(true);
+  });
+
+  it('off: never', () => {
+    expect(shouldComment('off', 'restored')).toBe(false);
+    expect(shouldComment('off', 'flagged')).toBe(false);
   });
 });

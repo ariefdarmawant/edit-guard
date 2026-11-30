@@ -1,5 +1,5 @@
 /* Pure UI copy helpers, kept free of UI Kit imports so they can be unit tested. */
-import type { Incident, IncidentStatus } from '../store/incidents';
+import type { CommentsSetting, Incident, IncidentStatus, SpaceSettings } from '../store/incidents';
 import { lossSummary } from '../score/summary';
 
 const MINUTE = 60_000;
@@ -46,3 +46,30 @@ export const removedSectionsText = (titles: readonly string[] | undefined): stri
 
 /** An agent's reason is its own claim about its write: shown as such, never as a verified fact. */
 export const agentReasonText = (reason: string): string => `The agent gave this reason (not checked): ${reason}`;
+
+type Option<T extends string> = { name: string; value: T; label: string };
+
+/** The space page's choices for page comments, the default first. Values match COMMENTS_SETTINGS. */
+export const COMMENT_OPTIONS: Option<CommentsSetting>[] = [
+  { name: 'comments', value: 'auto-restores', label: 'Only after Edit Guard restores a page automatically' },
+  { name: 'comments', value: 'all', label: 'Also when Edit Guard flags an edit for review' },
+  { name: 'comments', value: 'off', label: 'Never' },
+];
+
+/** The sensitivity levels in plain words, matching the thresholds in src/score/damage.ts. */
+export const SENSITIVITY_OPTIONS: Option<SpaceSettings['sensitivity']>[] = [
+  {
+    name: 'sensitivity',
+    value: 'normal',
+    label:
+      'Normal: flag an edit that removes half of the text, 2 sections with a quarter of the text, or 3 headings, ' +
+      'tables, images or macros (2 links count as one)',
+  },
+  {
+    name: 'sensitivity',
+    value: 'strict',
+    label:
+      'Strict: flag an edit that removes 30% of the text, 1 section with 15% of the text, or 2 headings, tables, ' +
+      'images or macros (2 links count as one)',
+  },
+];

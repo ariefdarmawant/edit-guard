@@ -141,7 +141,8 @@ describe('onPageUpdate', () => {
     });
     expect(i.report.level).toBe('flag');
     expect(client.restoreVersion).not.toHaveBeenCalled();
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'posted' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged' }]);
+    expect(client.createFooterComment).not.toHaveBeenCalled();
   });
 
   it('auto-restores a wipe as the app with the Edit Guard message and records auto-restored', async () => {
@@ -182,7 +183,7 @@ describe('onPageUpdate', () => {
   });
 
   it('leaves a wipe open when auto-restore is off for the space', async () => {
-    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', notify: true });
+    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
     const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
     await onPageUpdate(event(2), deps(client));
     expect(client.restoreVersion).not.toHaveBeenCalled();
@@ -195,7 +196,7 @@ describe('onPageUpdate', () => {
     const { client } = fakeClient([{ storage: forty.before }, { storage: forty.after }]);
     await onPageUpdate(event(2), deps(client));
     expect(await incidents()).toEqual([]);
-    await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'strict', notify: true });
+    await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'strict', comments: 'auto-restores' });
     await onPageUpdate(event(2), deps(client));
     expect((await incidents()).map((i) => i.report.level)).toEqual(['flag']);
   });
@@ -247,7 +248,6 @@ describe('onPageUpdate', () => {
           restoredVersion: 4,
           newerVersion: 3,
           undoVersion: 5,
-          notify: 'posted',
         },
       ]);
     });
@@ -269,7 +269,7 @@ describe('onPageUpdate', () => {
       expect(i).toMatchObject({ status: 'changed-since' });
       expect(i.note).toMatch(/not undone/);
       expect(lines()).toEqual([
-        { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3, notify: 'posted' },
+        { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3 },
       ]);
     });
   });
@@ -305,7 +305,7 @@ describe('onPageUpdate', () => {
     const [i] = await incidents();
     expect(i).toMatchObject({ status: 'changed-since', version: 2 });
     expect(i.restoredVersion).toBeUndefined();
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since', notify: 'posted' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since' }]);
   });
 
   it.each([
@@ -324,6 +324,9 @@ describe('onPageUpdate', () => {
   describe('page comment that tells the editor (A2)', () => {
     const comments = (client: { createFooterComment: ReturnType<typeof vi.fn> }) =>
       client.createFooterComment.mock.calls.map(([pageId, storage, as]) => ({ pageId, storage: String(storage), as }));
+
+    // These tests run with comments on every flag ('all'); the default and 'off' are covered below.
+    beforeEach(() => store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', comments: 'all' }));
 
     it('after an auto-restore, comments once as the app, mentioning the editor', async () => {
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
@@ -348,7 +351,7 @@ describe('onPageUpdate', () => {
     });
 
     it('comments on a wipe left open because auto-restore is off', async () => {
-      await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', notify: true });
+      await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', comments: 'all' });
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
       expect(comments(client)[0].storage).toMatch(/^<p>Edit Guard flagged edit 2/);
@@ -374,7 +377,7 @@ describe('onPageUpdate', () => {
     });
 
     it('does not comment when the space turned comments off', async () => {
-      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', notify: false });
+      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', comments: 'off' });
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
       expect(client.createFooterComment).not.toHaveBeenCalled();
@@ -431,6 +434,72 @@ describe('onPageUpdate', () => {
     });
   });
 
+  describe('comments setting (N2)', () => {
+    const halfDeletedClient = () => fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]).client;
+    const wipeClient = () => fakeClient([{ storage: emptied.before }, { storage: emptied.after }]).client;
+    const set = (comments: 'auto-restores' | 'all' | 'off', autoRestore = true) =>
+      store.setSettings(String(SPACE), { autoRestore, sensitivity: 'normal', comments });
+
+    it('by default comments after an auto-restore', async () => {
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(/^<p>Edit Guard put back version 1/);
+    });
+
+    it('by default does not comment on a flagged edit', async () => {
+      const client = halfDeletedClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+      expect(await store.claimNotification(`${PAGE}:2`)).toBe(true); // no claim taken either
+    });
+
+    it('with auto-restores does not comment on a wipe left open because auto-restore is off', async () => {
+      await set('auto-restores', false);
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('with auto-restores does not comment when the page changed before the auto-restore', async () => {
+      await set('auto-restores');
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      addVersion('<p>Someone started writing again.</p>');
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('with all comments on a flagged edit', async () => {
+      await set('all');
+      const flagged = halfDeletedClient();
+      await onPageUpdate(event(2), deps(flagged));
+      expect(flagged.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(flagged.createFooterComment.mock.calls[0][1])).toMatch(/^<p>Edit Guard flagged edit 2/);
+    });
+
+    it('with all comments after an auto-restore', async () => {
+      await set('all');
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(/^<p>Edit Guard put back version 1/);
+    });
+
+    it.each([true, false])('with off never comments (auto-restore %s)', async (autoRestore) => {
+      await set('off', autoRestore);
+      const flagged = halfDeletedClient();
+      await onPageUpdate(event(2), deps(flagged));
+      expect(flagged.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('with off does not comment after an auto-restore', async () => {
+      await set('off');
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }]);
+    });
+  });
+
   describe('loop guard markers (A1, fix round 1)', () => {
     const SPOOF = 'Restored by Edit Guard (edit 4 removed 100% of text)';
     const appEvent = (version: number) =>
@@ -448,6 +517,7 @@ describe('onPageUpdate', () => {
     });
 
     it('the reviewer case: a wipe, then the computed restore message on top, is never taken as restored', async () => {
+      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', comments: 'all' });
       // The attacker computes the message Edit Guard will use, from the two versions.
       const msg = `${RESTORE_PREFIX} (edit 2 removed ${lossSummary(scoreEdit(emptied.before, emptied.after, 'normal'))})`;
       const { client, versions } = fakeClient([
