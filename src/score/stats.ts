@@ -1,0 +1,176 @@
+export type StorageStats = {
+  textChars: number;
+  images: number;
+  tables: number;
+  macros: number;
+  headings: number;
+  links: number;
+};
+
+export type StorageAnalysis = {
+  stats: StorageStats;
+  /** Normalised text of each block (paragraph, list item, table cell, heading, code body), in document order. */
+  blocks: string[];
+};
+
+// Elements whose text flows into the surrounding block. Every other tag (p, li,
+// td, h1-h6, macro wrappers, bodies, ...) ends the current block.
+const INLINE = new Set([
+  'a', 'abbr', 'b', 'big', 'cite', 'code', 'del', 'em', 'i', 'ins', 'kbd', 'mark', 'q', 's',
+  'small', 'span', 'strike', 'strong', 'sub', 'sup', 'time', 'u', 'ac:link', 'ac:link-body',
+  'ac:plain-text-link-body', 'ac:inline-comment-marker', 'ac:emoticon',
+]);
+
+// Elements whose text is configuration or bookkeeping, not page content.
+const NON_CONTENT = new Set(['ac:parameter', 'ac:task-id', 'ac:task-uuid', 'ac:task-status']);
+
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+};
+
+const decodeEntities = (text: string): string =>
+  text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);/gi, (match, body: string) => {
+    if (body[0] === '#') {
+      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
+    }
+    // Unknown named entities (&mdash;, &rsquo;, ...) are rendered as one character. The
+    // bullet is only a stand-in for that one character: we do not ship an entity table,
+    // and the exact glyph never matters because only the length is counted.
+    return NAMED_ENTITIES[body.toLowerCase()] ?? '•';
+  });
+
+const isNameStart = (c: string): boolean => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+/** Index of the '>' that closes the tag starting at `from`, skipping quoted attribute values; -1 if none. */
+const findTagEnd = (s: string, from: number): number => {
+  let quote = '';
+  for (let i = from; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === quote) quote = '';
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '>') {
+      return i;
+    }
+  }
+  return -1;
+};
+
+/**
+ * Single linear scan over Confluence storage format (XHTML with ac:/ri: namespaces).
+ * No DOM library: unknown or malformed markup is skipped, never thrown on.
+ *
+ * Text counted: everything between tags, CDATA sections included (so code macro
+ * bodies count), entities decoded, whitespace ignored. Text inside ac:parameter and
+ * task bookkeeping elements is not content and is skipped. Comments are skipped.
+ */
+export function analyzeStorage(storage: string): StorageAnalysis {
+  const stats: StorageStats = { textChars: 0, images: 0, tables: 0, macros: 0, headings: 0, links: 0 };
+  const blocks: string[] = [];
+  let current = '';
+  let skipDepth = 0;
+  // Text seen while inside a skipped element. Normally discarded; if the element is
+  // never closed, it is restored at end of input so malformed markup cannot hide text.
+  let skipped = '';
+
+  const flush = (): void => {
+    if (current === '') return;
+    const block = current.replace(/\s+/g, ' ').trim();
+    current = '';
+    if (block === '') return;
+    blocks.push(block);
+    stats.textChars += block.replace(/ /g, '').length;
+  };
+
+  const addText = (raw: string): void => {
+    if (raw === '') return;
+    const text = raw.includes('&') ? decodeEntities(raw) : raw;
+    if (skipDepth > 0) skipped += text;
+    else current += text;
+  };
+
+  const n = storage.length;
+  let i = 0;
+  while (i < n) {
+    const lt = storage.indexOf('<', i);
+    if (lt === -1) {
+      addText(storage.slice(i));
+      break;
+    }
+    if (lt > i) addText(storage.slice(i, lt));
+
+    if (storage.startsWith('<!--', lt)) {
+      const end = storage.indexOf('-->', lt + 4);
+      // Unterminated comment: skip only the opener and keep parsing, so nothing after it is lost.
+      i = end === -1 ? lt + 4 : end + 3;
+      continue;
+    }
+    if (storage.startsWith('<![CDATA[', lt)) {
+      const end = storage.indexOf(']]>', lt + 9);
+      // CDATA is literal: no entity decoding.
+      // An unterminated section runs to the end of input and is kept as text.
+      const body = storage.slice(lt + 9, end === -1 ? n : end);
+      if (skipDepth > 0) skipped += body;
+      else current += body;
+      i = end === -1 ? n : end + 3;
+      continue;
+    }
+    if (storage[lt + 1] === '!' || storage[lt + 1] === '?') {
+      const end = storage.indexOf('>', lt + 2);
+      i = end === -1 ? lt + 2 : end + 1; // unterminated declaration: skip the opener only
+      continue;
+    }
+
+    const closing = storage[lt + 1] === '/';
+    const nameStart = lt + (closing ? 2 : 1);
+    if (!isNameStart(storage[nameStart] ?? '')) {
+      // A lone '<' such as "a < b": literal text.
+      addText('<');
+      i = lt + 1;
+      continue;
+    }
+
+    let end = findTagEnd(storage, nameStart);
+    if (end === -1) end = storage.indexOf('>', nameStart); // unbalanced quote in an attribute
+    if (end === -1) {
+      // Truncated tag at end of input: keep the tail as text rather than dropping it.
+      addText(storage.slice(lt));
+      break;
+    }
+    let nameEnd = nameStart;
+    while (nameEnd < end && !/[\s/>]/.test(storage[nameEnd])) nameEnd++;
+    const name = storage.slice(nameStart, nameEnd).toLowerCase();
+    const selfClosing = storage[end - 1] === '/';
+    i = end + 1;
+
+    if (!INLINE.has(name)) flush();
+
+    if (closing) {
+      if (NON_CONTENT.has(name) && skipDepth > 0) skipDepth--;
+      continue;
+    }
+    if (NON_CONTENT.has(name) && !selfClosing) skipDepth++;
+
+    switch (name) {
+      case 'ac:image': stats.images++; break;
+      case 'table': stats.tables++; break;
+      case 'ac:structured-macro': stats.macros++; break;
+      case 'a':
+      case 'ac:link': stats.links++; break;
+      default:
+        if (name.length === 2 && name[0] === 'h' && name[1] >= '1' && name[1] <= '6') stats.headings++;
+    }
+  }
+  flush();
+  if (skipDepth > 0) {
+    // An ac:parameter (or similar) was never closed: its suppressed text is page content after all.
+    skipDepth = 0;
+    current = skipped;
+    flush();
+  }
+  return { stats, blocks };
+}
+
+export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

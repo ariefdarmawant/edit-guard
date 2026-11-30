@@ -1,0 +1,159 @@
+modules:
+  trigger:
+    # Edit Guard: score every page edit. Live-doc editor edits arrive as snapshotted:page, about 10 minutes
+    # late (docs/spikes.md S1). ignoreSelf is false on purpose: the app's own restores come back as
+    # events and are skipped by version message.
+    - key: page-edits
+      function: on-page-update
+      events:
+        - avi:confluence:updated:page
+        - avi:confluence:snapshotted:page
+      filter:
+        # Loop guard is by version message, not ignoreSelf (selfGenerated is false for the app's own writes).
+        ignoreSelf: false
+  action:
+    # The MCP tools (src/mcp/actions.ts). Each runs as the calling user. Names in Claude Code carry the
+    # environment suffix in development, for example get-page_development (docs/spikes.md S4).
+    - key: get-page
+      name: Get page
+      function: mcp-get-page
+      actionVerb: GET
+      description: >-
+        Read a Confluence page before changing it: title, space id, current version and storage-format body.
+        Pass that version as baseVersion to safe-update-page. If truncated is true, do not write the body
+        back.
+      inputs:
+        pageId:
+          title: Page id
+          type: string
+          description: The numeric id of the Confluence page.
+          required: true
+    - key: safe-update-page
+      name: Safe update page
+      function: mcp-safe-update-page
+      actionVerb: UPDATE
+      description: >-
+        Replace a page body. Read it with get-page first and pass baseVersion. A change that removes a lot
+        is refused; to make it anyway, call again with confirm_destructive true and a reason, which is
+        recorded for people to review.
+      inputs:
+        pageId:
+          title: Page id
+          type: string
+          description: The numeric id of the Confluence page.
+          required: true
+        storage:
+          title: New body
+          type: string
+          description: The complete new page body in Confluence storage format (XHTML), not a diff.
+          required: true
+        baseVersion:
+          title: Base version
+          type: integer
+          description: The version number get-page returned, which this change is based on.
+          required: true
+        confirm_destructive:
+          title: Confirm destructive change
+          type: boolean
+          description: Set to true only after a refusal, when removing that content is intended.
+          required: false
+        reason:
+          title: Reason
+          type: string
+          description: Why the destructive change is intended. Required with confirm_destructive; people
+            reviewing the edit read it.
+          required: false
+    - key: list-flagged-edits
+      name: List flagged edits
+      function: mcp-list-flagged-edits
+      actionVerb: GET
+      description: >-
+        List damaging edits Edit Guard flagged on pages you can view, newest first: page, version, what was
+        removed, status and any agent reason. Pass an incidentId to restore-page.
+      inputs:
+        spaceId:
+          title: Space
+          type: string
+          description: Optional. A space id (from get-page) or space key, to list one space only.
+          required: false
+        limit:
+          title: Limit
+          type: integer
+          description: Optional. How many edits to return, 20 by default, at most 50.
+          required: false
+    - key: restore-page
+      name: Restore page
+      function: mcp-restore-page
+      actionVerb: UPDATE
+      description: >-
+        Undo a flagged edit by restoring the version before it, as a new version. Works only while the edit
+        is open and still the page's latest version; otherwise nothing is written and the result says why.
+      inputs:
+        incidentId:
+          title: Incident id
+          type: string
+          description: The incidentId from list-flagged-edits, for example 4423681:12.
+          required: true
+  confluence:contentBylineItem:
+    # Risky edits on this page, with Restore, Keep the edit instead and Dismiss. The title is set by
+    # byline-properties from Edit Guard's records: "Edit Guard: 1 risky edit", "Restored automatically".
+    - key: edit-guard-byline
+      title: Edit Guard
+      tooltip: Edit Guard checks every edit to this page.
+      resource: byline
+      render: native
+      resolver:
+        function: ui-resolver
+      dynamicProperties:
+        function: byline-properties
+  confluence:spacePage:
+    # The space's review list of damaging edits, and its settings.
+    - key: edit-guard-space
+      title: Edit Guard
+      route: edit-guard
+      resource: space-page
+      render: native
+      resolver:
+        function: ui-resolver
+  rovo:mcp:
+    - key: edit-guard-mcp
+      name: Edit Guard
+      tools:
+        - get-page
+        - safe-update-page
+        - list-flagged-edits
+        - restore-page
+  function:
+    - key: on-page-update
+      handler: index.onPageEvent
+    - key: mcp-get-page
+      handler: index.mcpGetPage
+    - key: mcp-safe-update-page
+      handler: index.mcpSafeUpdatePage
+    - key: mcp-list-flagged-edits
+      handler: index.mcpListFlaggedEdits
+    - key: mcp-restore-page
+      handler: index.mcpRestorePage
+    - key: ui-resolver
+      handler: index.uiResolver
+    - key: byline-properties
+      handler: index.bylineProperties
+resources:
+  - key: byline
+    path: src/ui/byline.tsx
+  - key: space-page
+    path: src/ui/space-page.tsx
+permissions:
+  scopes:
+    - read:confluence-content.summary
+    - write:confluence-content
+    - read:page:confluence
+    - write:page:confluence
+    - read:space:confluence
+    - storage:app
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/a95af27b-5167-48a3-ad26-367b4a3f5107

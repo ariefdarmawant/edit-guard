@@ -1,0 +1,472 @@
+import Resolver from '@forge/resolver';
+import * as confluence from '../confluence/client';
+import { ConfluenceError, isRefusal, type Operation } from '../confluence/client';
+import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
+import { realSleep, retrier, type Sleep } from '../guard/retry';
+import type { Level } from '../score/damage';
+import {
+  createKvsStore,
+  type Incident,
+  type IncidentStatus,
+  type IncidentStore,
+  type SpaceSettings,
+} from '../store/incidents';
+
+export { keepMessage };
+
+/*
+ * Resolvers for the page byline item and the space page. Every Confluence call is made as the person
+ * using the UI (docs/spikes.md, Task 5 carry-over: no app-side read before an as-user restore). Which
+ * page or space a call may touch comes from the Forge context, never from the payload: `Scope`.
+ */
+
+export type UiClient = Pick<
+  typeof confluence,
+  'getCurrent' | 'restoreVersion' | 'viewPage' | 'pageOperations' | 'spaceOperations'
+>;
+
+export type UiDeps = {
+  client: UiClient;
+  store: IncidentStore;
+  now?: () => number;
+  sleep?: Sleep;
+};
+
+/** Where the call comes from: the byline of one page, or the space page of one space. */
+export type Scope = { pageId?: string; spaceId?: string };
+
+export type PageStatus = {
+  /** Incidents that still need a decision, newest first. */
+  open: Incident[];
+  /** The page's latest incident, when Edit Guard restored it automatically less than a day ago. */
+  lastAuto?: Incident;
+};
+
+export type ActionStatus =
+  | 'restored'
+  | 'kept'
+  | 'dismissed'
+  | 'changed-since'
+  | 'busy'
+  | 'not-found'
+  | 'not-permitted'
+  | 'not-allowed'
+  | 'conflict'
+  | 'error';
+
+/**
+ * Outcome of a button, with the sentence the UI shows for it. Deliberately no incident: the caller may
+ * not be able to view the page, and the record holds its removed text. The UI reloads its own view.
+ */
+export type ActionResult = { status: ActionStatus; message: string };
+
+export type SpaceRow = {
+  id: string;
+  pageId: string;
+  /** False when the person cannot view the page; title, url, excerpt and note are then blank. */
+  canView: boolean;
+  title: string;
+  url?: string;
+  excerpt: string;
+  editorId: string;
+  at: string;
+  version: number;
+  prevVersion: number;
+  level: Level;
+  lost: string;
+  status: IncidentStatus;
+  note?: string;
+  /** Why an AI agent made this change on purpose (safe-update-page). Blank like the excerpt. */
+  agentReason?: string;
+};
+
+export type SettingsView = { settings: SpaceSettings; canEdit: boolean };
+export type SaveResult = { ok: true; settings: SpaceSettings; message: string } | { ok: false; message: string };
+
+const AUTO_WINDOW_MS = 24 * 3_600_000;
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 100;
+/** Parallel view checks per space list, so one list does not burst the user's rate limit. */
+const VIEW_CHECKS_IN_PARALLEL = 10;
+const NEEDS_DECISION: ReadonlySet<IncidentStatus> = new Set(['open', 'changed-since']);
+const RESTORED: ReadonlySet<IncidentStatus> = new Set(['restored', 'auto-restored']);
+
+export const MESSAGES = {
+  busy: 'Edit Guard is restoring this page right now. Try again in a moment.',
+  notFound: 'Edit Guard has no record of this edit here. Refresh to see the current list.',
+  noEditRight: 'You need permission to edit this page to do that.',
+  conflict: 'Someone else handled this edit a moment ago. Refresh to see what they chose.',
+  error: 'Edit Guard could not reach Confluence. Try again in a moment.',
+  restored: (i: Incident) =>
+    `Restored. The page is back to how it was before edit ${i.version}. Reload the page to see it.`,
+  restoreChanged:
+    'The page has changed since this edit, so Edit Guard did not restore it. Compare the versions in the page history and restore by hand if needed.',
+  restoreNotAllowed: 'This edit was already handled, so there is nothing to restore.',
+  /** Same words as restoreChanged: Restore is never offered for such an edit, but a stale view may send it. */
+  restoreChangedSince:
+    'The page has changed since this edit, so Edit Guard cannot restore it. Compare the versions in the page history and restore by hand if needed.',
+  kept: (i: Incident) => `Edit ${i.version} is back on the page. Reload the page to see it.`,
+  keepChanged:
+    'The page has changed since Edit Guard restored it, so the edit was not put back. Use the page history if you still want it.',
+  keepRaced:
+    'Someone edited the page while Edit Guard was putting the edit back, so Edit Guard left their newer edit in place.',
+  keepNotAllowed: 'Only an edit that Edit Guard restored can be kept.',
+  dismissed: 'Dismissed. The page stays as it is.',
+  dismissNotAllowed: 'This edit was already handled, so there is nothing to dismiss.',
+  notAdmin: 'Only space admins can change Edit Guard settings.',
+  permissionCheckFailed: 'Edit Guard could not check your permissions. Try again in a moment.',
+  badSettings: 'Choose auto-restore on or off, and a sensitivity of normal or strict.',
+  saved: 'Settings saved.',
+} as const;
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** The byline item's title. */
+export function bylineTitle(s: PageStatus): string {
+  if (s.open.length) return `Edit Guard: ${plural(s.open.length, 'risky edit')}`;
+  if (s.lastAuto) return 'Restored automatically';
+  return 'Edit Guard';
+}
+
+const inScope = (i: Incident, s: Scope) =>
+  (s.pageId !== undefined && i.pageId === s.pageId) || (s.spaceId !== undefined && i.spaceId === s.spaceId);
+
+const can = (ops: Operation[], operation: string, targetType: string) =>
+  ops.some((o) => o.operation === operation && o.targetType === targetType);
+
+/** One structured line per button press. Ids and outcomes only: no titles, excerpts or e-mails. */
+const logAction = (line: Record<string, unknown>) => console.log(JSON.stringify(line));
+
+function logError(action: string, i: { pageId: string; version?: number } | undefined, err: unknown) {
+  console.error(
+    JSON.stringify({
+      action,
+      pageId: i?.pageId,
+      version: i?.version,
+      result: 'error',
+      errorKind: err instanceof Error ? err.name : typeof err,
+      status: err instanceof ConfluenceError ? err.status : undefined,
+    }),
+  );
+}
+
+function clampLimit(limit: unknown): number {
+  const n = Math.floor(Number(limit));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_LIMIT) : DEFAULT_LIMIT;
+}
+
+async function mapInBatches<T, R>(items: T[], size: number, fn: (t: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < items.length; i += size) out.push(...(await Promise.all(items.slice(i, i + size).map(fn))));
+  return out;
+}
+
+export function createUiHandlers(deps: UiDeps) {
+  const { client, store } = deps;
+  const now = deps.now ?? Date.now;
+
+  /** The incident when it exists and the caller's page or space covers it. */
+  async function load(id: unknown, scope: Scope): Promise<Incident | undefined> {
+    if (typeof id !== 'string' || id === '') return undefined;
+    const i = await store.get(id);
+    return i && inScope(i, scope) ? i : undefined;
+  }
+
+  /**
+   * Runs an action under the incident's restore claim, shared with the trigger, so a person's click and
+   * an auto-restore never act on the page at the same time. The claim goes back once `fn` returned or
+   * Confluence refused (403/404). After any other failure a page write may still land, so the claim
+   * stays until its TTL ends and a second click meanwhile answers busy instead of writing again. An
+   * action that writes no page (`writesPage: false`) has nothing that can still land, so it always
+   * gives the claim back.
+   */
+  async function underClaim(
+    action: string,
+    i: Incident,
+    fn: () => Promise<ActionResult>,
+    { writesPage }: { writesPage: boolean } = { writesPage: true },
+  ): Promise<ActionResult> {
+    const line = (result: string) => logAction({ action, pageId: i.pageId, version: i.version, result });
+    if (!(await store.claimRestore(i.id))) {
+      line('busy');
+      return { status: 'busy', message: MESSAGES.busy };
+    }
+    const release = () => store.releaseRestore(i.id).catch(() => undefined);
+    let r: ActionResult;
+    try {
+      r = await fn();
+    } catch (e) {
+      if (isRefusal(e)) {
+        await release();
+        line('not-permitted');
+        return { status: 'not-permitted', message: MESSAGES.noEditRight };
+      }
+      if (!writesPage) await release();
+      logError(action, i, e);
+      return { status: 'error', message: MESSAGES.error };
+    }
+    await release();
+    line(r.status);
+    return r;
+  }
+
+  const noteOf = async (i: Incident) => (await store.get(i.id))?.note;
+
+  /** Incidents of a page for the panel, and the byline title, from Edit Guard's records only. */
+  async function statusOf(pageId: string): Promise<PageStatus> {
+    const all = await store.forPage(pageId);
+    const open = all.filter((i) => NEEDS_DECISION.has(i.status));
+    const latest = all[0];
+    const recentAuto =
+      latest?.status === 'auto-restored' && now() - Date.parse(latest.at) < AUTO_WINDOW_MS ? latest : undefined;
+    return recentAuto ? { open, lastAuto: recentAuto } : { open };
+  }
+
+  return {
+    /**
+     * The panel's content. The page comes from the byline's context; the as-user view check on top is
+     * defence in depth, once per panel open, so the removed text never reaches someone who cannot view
+     * the page. A failed check throws (the panel offers Try again) rather than showing "no edits".
+     */
+    async pageStatus({ pageId }: { pageId: string }): Promise<PageStatus> {
+      if (!(await client.viewPage(pageId))) return { open: [] };
+      return statusOf(pageId);
+    },
+
+    /** The byline's title and tooltip: counts only, no content, no Confluence call (runs per page view). */
+    async pageTitle({ pageId }: { pageId: string }): Promise<{ title: string; tooltip: string }> {
+      const status = await statusOf(pageId);
+      const tooltip = status.open.length
+        ? 'Edits that removed a lot of this page. Open to restore or dismiss.'
+        : status.lastAuto
+          ? 'Edit Guard put this page back after an edit emptied it. Open to keep the edit instead.'
+          : 'Edit Guard checks every edit to this page.';
+      return { title: bylineTitle(status), tooltip };
+    },
+
+    /** Restore from the panel or the list: the version before the edit, as the user. */
+    async restore({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+      const i = await load(incidentId, scope);
+      if (!i) return { status: 'not-found', message: MESSAGES.notFound };
+      if (i.status !== 'open') {
+        const message = i.status === 'changed-since' ? MESSAGES.restoreChangedSince : MESSAGES.restoreNotAllowed;
+        return { status: 'not-allowed', message };
+      }
+      return underClaim('manual-restore', i, async () => {
+        const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep });
+        // Here the user's restore went through Confluence as them, so they can view the page.
+        return out === 'restored'
+          ? { status: 'restored', message: MESSAGES.restored(i) }
+          : { status: 'changed-since', message: (await noteOf(i)) ?? MESSAGES.restoreChanged };
+      });
+    },
+
+    /** "Keep the edit instead": put the damaging edit back over Edit Guard's restore, as the user. */
+    async keepEdit({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+      const i = await load(incidentId, scope);
+      if (!i) return { status: 'not-found', message: MESSAGES.notFound };
+      if (!RESTORED.has(i.status) || i.restoredVersion === undefined) {
+        return { status: 'not-allowed', message: MESSAGES.keepNotAllowed };
+      }
+      return underClaim('keep-edit', i, async () => {
+        const retry = retrier(deps.sleep ?? realSleep);
+        const out = await keepIncident(i, 'user', { client, store, retry });
+        switch (out.kind) {
+          case 'kept':
+            if (!out.recorded) {
+              logAction({ action: 'keep-not-recorded', pageId: i.pageId, version: i.version, keptVersion: out.keptVersion });
+            }
+            return { status: 'kept', message: MESSAGES.kept(i) };
+          case 'changed-since':
+            return { status: 'changed-since', message: MESSAGES.keepChanged };
+          case 'raced':
+            logAction({
+              action: 'keep-raced',
+              pageId: i.pageId,
+              version: i.version,
+              keptVersion: out.keptVersion,
+              newerVersion: out.newerVersion,
+              undoVersion: out.undoVersion,
+            });
+            return { status: 'changed-since', message: MESSAGES.keepRaced };
+        }
+      });
+    },
+
+    /** Leaves the page as it is and closes the incident. Needs the right to edit the page. */
+    async dismiss({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+      const i = await load(incidentId, scope);
+      if (!i) return { status: 'not-found', message: MESSAGES.notFound };
+      if (!NEEDS_DECISION.has(i.status)) {
+        return { status: 'not-allowed', message: MESSAGES.dismissNotAllowed };
+      }
+      // Under the claim, so a dismiss never lands while an auto-restore of the same edit is in flight.
+      // It writes no page, so the claim goes back whatever happens, a failed status write included.
+      return underClaim(
+        'dismiss',
+        i,
+        async () => {
+          let mayEdit: boolean;
+          try {
+            mayEdit = can(await client.pageOperations(i.pageId), 'update', 'page');
+          } catch (e) {
+            logError('dismiss-permission-check', i, e);
+            return { status: 'error', message: MESSAGES.error };
+          }
+          if (!mayEdit) return { status: 'not-permitted', message: MESSAGES.noEditRight };
+          const updated = await store.update(i.id, { status: 'dismissed' }, { expect: i.status });
+          return updated
+            ? { status: 'dismissed', message: MESSAGES.dismissed }
+            : { status: 'conflict', message: MESSAGES.conflict };
+        },
+        { writesPage: false },
+      );
+    },
+
+    /** The space review list, newest first. Title, link, excerpt and note only for pages the user can view. */
+    async spaceList({ spaceId, limit }: { spaceId: string; limit?: number }): Promise<SpaceRow[]> {
+      const incidents = await store.listBySpace(spaceId, clampLimit(limit));
+      const pageIds = [...new Set(incidents.map((i) => i.pageId))];
+      const views = new Map(
+        await mapInBatches(pageIds, VIEW_CHECKS_IN_PARALLEL, async (id) => {
+          try {
+            return [id, await client.viewPage(id)] as const;
+          } catch (e) {
+            // Fail closed: a row without a title beats a list that does not load.
+            logError('space-list-view-check', { pageId: id }, e);
+            return [id, undefined] as const;
+          }
+        }),
+      );
+      return incidents.map((i) => {
+        const view = views.get(i.pageId);
+        return {
+          id: i.id,
+          pageId: i.pageId,
+          canView: view !== undefined,
+          title: view?.title ?? '',
+          url: view?.webui ? `/wiki${view.webui}` : undefined,
+          excerpt: view ? i.report.excerpt : '',
+          editorId: i.editorId,
+          at: i.at,
+          version: i.version,
+          prevVersion: i.prevVersion,
+          level: i.report.level,
+          lost: lossSummary(i.report),
+          status: i.status,
+          note: view ? i.note : undefined,
+          agentReason: view ? i.agentReason : undefined,
+        };
+      });
+    },
+
+    async getSettings({ spaceId }: { spaceId: string }): Promise<SettingsView> {
+      const [settings, canEdit] = await Promise.all([
+        store.getSettings(spaceId),
+        client.spaceOperations(spaceId).then(
+          (ops) => can(ops, 'administer', 'space'),
+          (e) => {
+            logError('settings-permission-check', undefined, e);
+            return false;
+          },
+        ),
+      ]);
+      return { settings, canEdit };
+    },
+
+    /** Space admins only, checked as the user with the space's permitted operations. */
+    async setSettings({ spaceId, settings }: { spaceId: string; settings: SpaceSettings }): Promise<SaveResult> {
+      let ops: Operation[];
+      try {
+        ops = await client.spaceOperations(spaceId);
+      } catch (e) {
+        console.error(
+          JSON.stringify({
+            action: 'settings',
+            spaceId,
+            result: 'error',
+            errorKind: e instanceof Error ? e.name : typeof e,
+            status: e instanceof ConfluenceError ? e.status : undefined,
+          }),
+        );
+        return { ok: false, message: MESSAGES.permissionCheckFailed };
+      }
+      if (!can(ops, 'administer', 'space')) {
+        // Operation names only, to check live which ones a non-admin gets.
+        logAction({ action: 'settings', spaceId, result: 'not-permitted', operations: ops.map((o) => `${o.operation}:${o.targetType}`) });
+        return { ok: false, message: MESSAGES.notAdmin };
+      }
+      try {
+        await store.setSettings(spaceId, settings);
+      } catch (e) {
+        if (e instanceof TypeError) return { ok: false, message: MESSAGES.badSettings };
+        throw e;
+      }
+      const saved = await store.getSettings(spaceId);
+      logAction({ action: 'settings', spaceId, result: 'saved', ...saved });
+      return { ok: true, settings: saved, message: MESSAGES.saved };
+    },
+  };
+}
+
+/* Forge wiring: the UI resolver (byline and space page share it) and the byline title function. */
+
+type ForgeContext = {
+  extension?: { content?: { id?: unknown }; space?: { id?: unknown; key?: unknown } };
+};
+
+const str = (v: unknown): string | undefined =>
+  typeof v === 'string' && v !== '' ? v : typeof v === 'number' ? String(v) : undefined;
+
+let handlers: ReturnType<typeof createUiHandlers> | undefined;
+const live = () => (handlers ??= createUiHandlers({ client: confluence, store: createKvsStore() }));
+
+/** The byline is scoped to its page; the space page to its space (looked up by key if no id is given). */
+async function scopeOf(context: unknown): Promise<Scope> {
+  const ext = (context as ForgeContext | undefined)?.extension;
+  const pageId = str(ext?.content?.id);
+  if (pageId) return { pageId };
+  const key = str(ext?.space?.key);
+  const spaceId = str(ext?.space?.id) ?? (key ? await confluence.spaceIdByKey(key) : undefined);
+  return spaceId ? { spaceId } : {};
+}
+
+function need<T>(v: T | undefined, what: string): T {
+  if (v === undefined) throw new Error(`Edit Guard needs ${what} here.`);
+  return v;
+}
+
+type Req = { payload?: Record<string, unknown>; context?: unknown };
+const resolver = new Resolver();
+const define = (name: string, fn: (payload: Record<string, unknown>, scope: Scope) => Promise<unknown>) =>
+  resolver.define(name, async ({ payload, context }: Req) => fn(payload ?? {}, await scopeOf(context)));
+
+define('pageStatus', async (_p, s) => live().pageStatus({ pageId: need(s.pageId, 'a page') }));
+define('restore', async (p, s) => live().restore({ incidentId: String(p.incidentId ?? '') }, s));
+define('keepEdit', async (p, s) => live().keepEdit({ incidentId: String(p.incidentId ?? '') }, s));
+define('dismiss', async (p, s) => live().dismiss({ incidentId: String(p.incidentId ?? '') }, s));
+define('spaceList', async (p, s) =>
+  live().spaceList({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
+);
+define('getSettings', async (_p, s) => live().getSettings({ spaceId: need(s.spaceId, 'a space') }));
+define('setSettings', async (p, s) =>
+  live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }),
+);
+
+export const uiResolver = resolver.getDefinitions();
+
+/**
+ * `dynamicProperties` of the byline item: its title, read from Edit Guard's own records only (no
+ * Confluence call, no content). Confluence runs it on render and after the panel closes. On failure it
+ * returns nothing, so the manifest title stays.
+ */
+export async function bylineProperties(payload: unknown): Promise<{ title?: string; tooltip?: string }> {
+  const pageId = str((payload as ForgeContext | undefined)?.extension?.content?.id);
+  if (!pageId) return {};
+  try {
+    return await live().pageTitle({ pageId });
+  } catch (e) {
+    logError('byline-properties', { pageId }, e);
+    return {};
+  }
+}

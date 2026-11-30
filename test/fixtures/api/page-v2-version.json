@@ -1,0 +1,22 @@
+{
+  "_comment": "Hand-written from the Confluence REST v2 docs (openapi-v2.v3.json, PageSingle/Version/BodyType schemas), NOT recorded from a live site. Shape checked live in Task 1 (matches; see test/fixtures/live and docs/spikes.md); values here stay hand-written.",
+  "id": "98765",
+  "status": "current",
+  "title": "Runbook",
+  "spaceId": "5551",
+  "authorId": "acct-creator",
+  "createdAt": "2026-11-01T09:00:00.000Z",
+  "version": {
+    "number": 4,
+    "message": "tidy up",
+    "minorEdit": false,
+    "authorId": "acct-editor",
+    "createdAt": "2026-11-29T10:15:00.000Z"
+  },
+  "body": {
+    "storage": {
+      "representation": "storage",
+      "value": "<p>Step one</p><p>Step two</p>"
+    }
+  }
+}

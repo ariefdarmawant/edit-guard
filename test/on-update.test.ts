@@ -1,0 +1,755 @@
+import { readFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('@forge/api', () => ({ default: {}, route: () => '' }));
+vi.mock('@forge/kvs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@forge/kvs')>()),
+  kvs: {},
+  WhereConditions: {},
+}));
+
+import { ForgeKvsAPIError } from '@forge/kvs';
+import { ConfluenceError, NotFound, NotPermitted, type PageVersion } from '../src/confluence/client';
+import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
+import { onPageUpdate, type GuardDeps } from '../src/guard/on-update';
+import {
+  RESTORE_PREFIX,
+  UNDO_MESSAGE,
+  lossSummary,
+  restoreIfLatest,
+  restoreMessage,
+} from '../src/guard/restore';
+import liveEvent from './fixtures/live/event-updated-page-edit.json';
+
+const fixture = (name: string, side: 'before' | 'after'): string =>
+  readFileSync(new URL(`./fixtures/${name}.${side}.xml`, import.meta.url), 'utf8');
+
+const PAGE = '4456449';
+const SPACE = 4292621; // a number in the event, a string in v2 (docs/spikes.md S1)
+const EDITOR = 'acct-editor';
+const WHEN = '2026-11-30T05:13:21.681Z';
+
+type Stored = Omit<PageVersion, 'pageId' | 'spaceId' | 'title'>;
+
+/** Fake Confluence: one page with a version history. Restore appends a copy of an old version. */
+function fakeClient(history: Array<{ storage: string; message?: string }>) {
+  const versions: Stored[] = history.map((h, i) => ({
+    version: i + 1,
+    storage: h.storage,
+    message: h.message ?? '',
+    authorId: EDITOR,
+  }));
+  const view = (v: Stored): PageVersion => ({ ...v, pageId: PAGE, spaceId: String(SPACE), title: 'Runbook' });
+  const find = (n: number) => {
+    const v = versions.find((x) => x.version === n);
+    if (!v) throw new NotFound(`page ${PAGE} v${n}`);
+    return v;
+  };
+  const client = {
+    getPageVersion: vi.fn(async (_id: string, n: number, _as: 'app' | 'user') => view(find(n))),
+    getCurrent: vi.fn(async (_id: string, _as: 'app' | 'user') => view(versions[versions.length - 1])),
+    restoreVersion: vi.fn(async (_id: string, n: number, message: string, _as: 'app' | 'user') => {
+      await new Promise<void>((r) => setImmediate(r)); // a real restore takes 0.5 to 2 s
+      const newVersion = versions.length + 1;
+      versions.push({ version: newVersion, storage: find(n).storage, message, authorId: 'app' });
+      return { newVersion };
+    }),
+  };
+  return { client, versions, addVersion: (storage: string, message = '') => {
+    versions.push({ version: versions.length + 1, storage, message, authorId: 'someone-else' });
+  } };
+}
+
+const event = (version: number, over: Record<string, unknown> = {}) => ({
+  eventType: 'avi:confluence:updated:page',
+  eventCreatedDate: WHEN,
+  updateTrigger: 'edit_page',
+  selfGenerated: false,
+  content: {
+    id: PAGE,
+    type: 'page',
+    space: { id: SPACE, key: 'EGSPIKE' },
+    version: { number: version, by: { accountId: EDITOR, accountType: 'atlassian' } },
+  },
+  ...over,
+});
+
+const before = fixture('typo-fix', 'before');
+const typoFixed = fixture('typo-fix', 'after');
+const halfDeleted = { before: fixture('half-deleted', 'before'), after: fixture('half-deleted', 'after') };
+const emptied = { before: fixture('body-emptied', 'before'), after: fixture('body-emptied', 'after') };
+const forty = {
+  before: fixture('forty-percent-removed', 'before'),
+  after: fixture('forty-percent-removed', 'after'),
+};
+
+let store: IncidentStore;
+let sleep: ReturnType<typeof vi.fn>;
+let log: ReturnType<typeof vi.spyOn>;
+let error: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  store = createMemoryStore();
+  sleep = vi.fn(async () => {});
+  log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  error = vi.spyOn(console, 'error').mockImplementation(() => {});
+});
+afterEach(() => vi.restoreAllMocks());
+
+const deps = (client: GuardDeps['client']): GuardDeps => ({ client, store, sleep });
+/** A KVS answer as @forge/kvs throws it: a 5xx or 429 is transient, any other 4xx is a validation error. */
+const kvsError = (status: number) =>
+  new ForgeKvsAPIError(
+    { status, statusText: '' },
+    { code: status >= 500 ? 'INTERNAL_SERVER_ERROR' : 'BAD_REQUEST', message: `kvs answered ${status}` },
+  );
+const incidents = () => store.listBySpace(String(SPACE), 50);
+const lines = () =>
+  [...log.mock.calls, ...error.mock.calls].map((c) => JSON.parse(String(c[0])) as Record<string, unknown>);
+
+describe('onPageUpdate', () => {
+  it('records nothing for an ordinary edit and logs one line', async () => {
+    const { client } = fakeClient([{ storage: before }, { storage: typoFixed }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(await incidents()).toEqual([]);
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'ignore', action: 'ignored' }]);
+  });
+
+  it('records one open incident for a flag edit, keyed by the edit, timed by the event', async () => {
+    const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    await onPageUpdate(event(2), deps(client));
+    const [i, ...rest] = await incidents();
+    expect(rest).toEqual([]);
+    expect(i).toMatchObject({
+      id: `${PAGE}:2`,
+      pageId: PAGE,
+      spaceId: String(SPACE),
+      version: 2,
+      prevVersion: 1,
+      editorId: EDITOR,
+      at: WHEN,
+      status: 'open',
+    });
+    expect(i.report.level).toBe('flag');
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged' }]);
+  });
+
+  it('auto-restores a wipe as the app with the Edit Guard message and records auto-restored', async () => {
+    const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+    const [pageId, n, message, as] = client.restoreVersion.mock.calls[0];
+    expect([pageId, n, as]).toEqual([PAGE, 1, 'app']);
+    expect(message).toMatch(/^Restored by Edit Guard \(edit 2 removed .+\)$/);
+    expect(versions[2].storage).toBe(emptied.before);
+    const [i] = await incidents();
+    expect(i).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }]);
+  });
+
+  it('frees its restore claim once the auto-restore is recorded, so a person can act at once', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(await store.claimRestore(`${PAGE}:2`)).toBe(true);
+  });
+
+  it('frees its restore claim when Confluence refused the restore (403), since nothing was written', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    client.restoreVersion.mockRejectedValue(new NotPermitted('restore'));
+    await onPageUpdate(event(2), deps(client));
+    expect(await store.claimRestore(`${PAGE}:2`)).toBe(true);
+  });
+
+  it('keeps its claim when the restore failed in a way that may still land, so a second copy writes nothing', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 504', 504));
+    await onPageUpdate(event(2), deps(client));
+    const calls = client.restoreVersion.mock.calls.length;
+    await onPageUpdate({ ...event(2), eventType: 'avi:confluence:snapshotted:page' }, deps(client));
+    expect(client.restoreVersion.mock.calls.length).toBe(calls);
+    expect(lines().map((l) => l.action).sort()).toEqual(['duplicate', 'error']);
+    expect(await store.claimRestore(`${PAGE}:2`)).toBe(false);
+  });
+
+  it('leaves a wipe open when auto-restore is off for the space', async () => {
+    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal' });
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    const [i] = await incidents();
+    expect(i).toMatchObject({ status: 'open' });
+    expect(i.report.level).toBe('wipe');
+  });
+
+  it('scores with the space sensitivity', async () => {
+    const { client } = fakeClient([{ storage: forty.before }, { storage: forty.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(await incidents()).toEqual([]);
+    await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'strict' });
+    await onPageUpdate(event(2), deps(client));
+    expect((await incidents()).map((i) => i.report.level)).toEqual(['flag']);
+  });
+
+  it('gives one incident and one restore when the same event arrives twice (Review Focus 1)', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    await onPageUpdate(event(2), deps(client));
+    expect(await incidents()).toHaveLength(1);
+    expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+    expect(lines()[1]).toMatchObject({ action: 'duplicate' });
+  });
+
+  it('restores once when two copies of the event run at the same time (Review Focus 1)', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await Promise.all([onPageUpdate(event(2), deps(client)), onPageUpdate(event(2), deps(client))]);
+    expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+    expect(await incidents()).toEqual([expect.objectContaining({ status: 'auto-restored', restoredVersion: 3 })]);
+    expect(lines().map((l) => l.action).sort()).toEqual(['auto-restored', 'duplicate']);
+  });
+
+  describe('an edit that lands during the restore (Review Focus 2)', () => {
+    const HUMAN = '<p>Fresh text written right after the wipe.</p>';
+
+    it('undoes the restore so the newer edit is the latest again, and marks changed-since', async () => {
+      const { client, versions, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        addVersion(HUMAN); // v3 lands between the latest-version check and the restore
+        return real(...a);
+      });
+      await onPageUpdate(event(2), deps(client));
+
+      expect(client.restoreVersion).toHaveBeenCalledTimes(2);
+      const [pageId, n, message, as] = client.restoreVersion.mock.calls[1];
+      expect([pageId, n, message, as]).toEqual([PAGE, 3, UNDO_MESSAGE, 'app']);
+      expect(UNDO_MESSAGE.startsWith(RESTORE_PREFIX)).toBe(true);
+      expect(versions.at(-1)).toMatchObject({ version: 5, storage: HUMAN });
+      const [i] = await incidents();
+      expect(i).toMatchObject({ status: 'changed-since' });
+      expect(i.restoredVersion).toBeUndefined();
+      expect(i.note).toMatch(/newer edit/);
+      expect(lines()).toEqual([
+        {
+          pageId: PAGE,
+          version: 2,
+          level: 'wipe',
+          action: 'restore-raced',
+          restoredVersion: 4,
+          newerVersion: 3,
+          undoVersion: 5,
+        },
+      ]);
+    });
+
+    it('leaves the page alone when yet another edit lands before the undo', async () => {
+      const { client, versions, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        addVersion(HUMAN);
+        const r = await real(...a);
+        addVersion('<p>And another edit.</p>'); // v5, on top of the raced restore
+        return r;
+      });
+      await onPageUpdate(event(2), deps(client));
+
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(versions.at(-1)!.version).toBe(5);
+      const [i] = await incidents();
+      expect(i).toMatchObject({ status: 'changed-since' });
+      expect(i.note).toMatch(/not undone/);
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3 },
+      ]);
+    });
+  });
+
+  it('says so when the status write after a restore is refused', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    const real = client.restoreVersion.getMockImplementation()!;
+    client.restoreVersion.mockImplementationOnce(async (...a) => {
+      await store.update(`${PAGE}:2`, { status: 'dismissed' }); // a person decides during the restore
+      return real(...a);
+    });
+    await onPageUpdate(event(2), deps(client));
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'dismissed' });
+    expect(lines()).toEqual([
+      { pageId: PAGE, version: 2, level: 'wipe', action: 'restored-not-recorded', restoredVersion: 3 },
+    ]);
+  });
+
+  it('falls back to handling time when the event has no timestamp, and still restores', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    const start = Date.now();
+    await onPageUpdate(event(2, { eventCreatedDate: undefined }), deps(client));
+    const [i] = await incidents();
+    expect(Date.parse(i.at)).toBeGreaterThanOrEqual(start - 1000);
+    expect(i).toMatchObject({ status: 'auto-restored' });
+  });
+
+  it('marks changed-since and does not restore when a newer version exists (Review Focus 2)', async () => {
+    const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    addVersion('<p>Someone started writing again.</p>');
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    const [i] = await incidents();
+    expect(i).toMatchObject({ status: 'changed-since', version: 2 });
+    expect(i.restoredVersion).toBeUndefined();
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since' }]);
+  });
+
+  it.each([
+    'Restored by Edit Guard (edit 4 removed 100% of text)',
+    'Restored by Edit Guard (spike)',
+  ])('records nothing for a version whose message is an Edit Guard restore: %s (Review Focus 3)', async (msg) => {
+    // The worst case: the app restored an empty version, which on its own would score as a wipe.
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: msg }]);
+    await onPageUpdate(event(2, { updateTrigger: 'revert' }), deps(client));
+    expect(await incidents()).toEqual([]);
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'ignore', action: 'own-restore' }]);
+  });
+
+  it('records nothing for version 1 and makes no calls', async () => {
+    const { client } = fakeClient([{ storage: before }]);
+    await onPageUpdate(event(1), deps(client));
+    expect(await incidents()).toEqual([]);
+    expect(client.getPageVersion).not.toHaveBeenCalled();
+    expect(client.getCurrent).not.toHaveBeenCalled();
+  });
+
+  it('leaves the incident open and logs one structured line when the restore is not permitted', async () => {
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    client.restoreVersion.mockRejectedValue(new NotPermitted(`restore page ${PAGE} to v1`));
+    await onPageUpdate(event(2), deps(client));
+    const [i] = await incidents();
+    expect(i).toMatchObject({ status: 'open' });
+    expect(client.restoreVersion).toHaveBeenCalledTimes(1); // 403 is never retried
+    expect(log).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(String(error.mock.calls[0][0]))).toEqual({
+      eventType: 'avi:confluence:updated:page',
+      eventCreatedDate: WHEN,
+      pageId: PAGE,
+      version: 2,
+      level: 'wipe',
+      action: 'error',
+      errorKind: 'NotPermitted',
+      status: 403,
+    });
+  });
+
+  it('logs no page content, excerpt or token', async () => {
+    const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    await onPageUpdate({ ...event(2), contextToken: 'secret-token' }, deps(client));
+    const [i] = await incidents();
+    const out = [...log.mock.calls, ...error.mock.calls].map((c) => c.join(' ')).join('\n');
+    expect(i.report.excerpt.length).toBeGreaterThan(0);
+    expect(out).not.toContain(i.report.excerpt.slice(0, 20));
+    expect(out).not.toContain('secret-token');
+  });
+
+  it('logs one error line and records nothing when the previous version is gone', async () => {
+    const { client } = fakeClient([{ storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(await incidents()).toEqual([]);
+    expect(lines()).toEqual([
+      expect.objectContaining({ pageId: PAGE, version: 2, action: 'error', errorKind: 'NotFound', status: 404 }),
+    ]);
+  });
+
+  it('skips an event without a page id or version, with one line', async () => {
+    const { client } = fakeClient([{ storage: before }]);
+    await onPageUpdate({ eventType: 'avi:confluence:updated:page' }, deps(client));
+    await onPageUpdate(null, deps(client));
+    expect(client.getPageVersion).not.toHaveBeenCalled();
+    expect(lines()).toEqual([
+      expect.objectContaining({ action: 'invalid-event' }),
+      expect.objectContaining({ action: 'invalid-event' }),
+    ]);
+  });
+
+  it('reads the live-recorded payload shape (string id, numeric space id, eventCreatedDate)', async () => {
+    const { client } = fakeClient([
+      { storage: halfDeleted.before },
+      { storage: halfDeleted.before },
+      { storage: halfDeleted.before },
+      { storage: halfDeleted.after },
+    ]);
+    await onPageUpdate(liveEvent, deps(client));
+    const [i] = await incidents();
+    expect(i).toMatchObject({
+      id: '4456449:4',
+      spaceId: '4292621',
+      version: 4,
+      prevVersion: 3,
+      at: liveEvent.eventCreatedDate,
+      editorId: liveEvent.content.version.by.accountId,
+    });
+  });
+
+  describe('recovery after a crash (redelivered event)', () => {
+    const wipeIncident = (): Incident => ({
+      id: `${PAGE}:2`,
+      pageId: PAGE,
+      spaceId: String(SPACE),
+      version: 2,
+      prevVersion: 1,
+      editorId: EDITOR,
+      at: WHEN,
+      report: { level: 'wipe', textRemovedRatio: 1, lost: { images: 0, tables: 0, macros: 0, headings: 1, links: 0 }, excerpt: 'x' },
+      status: 'open',
+    });
+
+    it('continues an unfinished auto-restore when the incident was recorded but not restored', async () => {
+      await store.put(wipeIncident());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+    });
+
+    it('recognises a restore that landed before the crash and does not restore again', async () => {
+      const recorded = wipeIncident();
+      await store.put(recorded);
+      const { client } = fakeClient([
+        { storage: emptied.before },
+        { storage: emptied.after },
+        { storage: emptied.before, message: restoreMessage(recorded) },
+      ]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+    });
+
+    it('stops when a person already handled the incident', async () => {
+      await store.put({ ...wipeIncident(), status: 'dismissed' });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'dismissed' });
+      expect(lines()).toEqual([expect.objectContaining({ action: 'duplicate' })]);
+    });
+  });
+
+  describe('a destructive write an agent confirmed through safe-update-page (ruling 3)', () => {
+    const wipeReport = {
+      level: 'wipe' as const,
+      textRemovedRatio: 1,
+      lost: { images: 0, tables: 0, macros: 0, headings: 1, links: 0 },
+      excerpt: 'x',
+    };
+    const intent = (over: Record<string, unknown> = {}) => ({
+      reason: 'Archiving the runbook; content moved to the new page',
+      accountId: EDITOR,
+      baseVersion: 1,
+      report: wipeReport,
+      at: WHEN,
+      ...over,
+    });
+
+    it('trigger first: records the version with the agent reason, open, and does not restore it', async () => {
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      const [i, ...rest] = await incidents();
+      expect(rest).toEqual([]);
+      expect(i).toMatchObject({
+        id: `${PAGE}:2`,
+        status: 'open',
+        agentReason: 'Archiving the runbook; content moved to the new page',
+        editorId: EDITOR,
+      });
+      expect(i.restoredVersion).toBeUndefined();
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'agent-confirmed' }]);
+    });
+
+    it('tool first: an incident that carries an agent reason is never auto-restored on the event', async () => {
+      await store.put({
+        id: `${PAGE}:2`,
+        pageId: PAGE,
+        spaceId: String(SPACE),
+        version: 2,
+        prevVersion: 1,
+        editorId: EDITOR,
+        at: WHEN,
+        report: wipeReport,
+        status: 'open',
+        agentReason: 'Archiving',
+      });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: 'Archiving' });
+      expect(lines()).toEqual([expect.objectContaining({ action: 'duplicate' })]);
+    });
+
+    it('either order ends with one open incident with the reason and no restore', async () => {
+      // Tool writes its intent, the page write lands, the trigger runs, then the tool records.
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      await store.put({
+        id: `${PAGE}:2`,
+        pageId: PAGE,
+        spaceId: String(SPACE),
+        version: 2,
+        prevVersion: 1,
+        editorId: EDITOR,
+        at: '2026-11-30T05:13:22.000Z',
+        report: wipeReport,
+        status: 'open',
+        agentReason: 'Archiving the runbook; content moved to the new page',
+      });
+      await onPageUpdate(event(2), deps(client)); // a redelivered copy
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
+        [`${PAGE}:2`, 'open', 'Archiving the runbook; content moved to the new page'],
+      ]);
+    });
+
+    it('ignores an intent made by another account, so that version is restored as usual', async () => {
+      await store.putIntent(`${PAGE}:2`, intent({ accountId: 'acct-someone-else' }));
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      const [i] = await incidents();
+      expect(i.agentReason).toBeUndefined();
+      expect(i.status).toBe('auto-restored');
+    });
+
+    it('applies an intent with no account to that version only', async () => {
+      await store.putIntent(`${PAGE}:3`, intent({ accountId: undefined, baseVersion: 2 }));
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect((await incidents())[0].agentReason).toBeUndefined();
+    });
+
+    it('records a confirmed flag-level write with the reason too', async () => {
+      await store.putIntent(`${PAGE}:2`, intent({ accountId: undefined }));
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect((await incidents())[0]).toMatchObject({ status: 'open', agentReason: expect.any(String) });
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'agent-confirmed' }]);
+    });
+  });
+
+  describe('retries', () => {
+    it('retries 5xx with growing backoff and then succeeds', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.getCurrent.getMockImplementation()!;
+      client.getCurrent
+        .mockRejectedValueOnce(new ConfluenceError('page failed with HTTP 503', 503))
+        .mockRejectedValueOnce(new ConfluenceError('page failed with HTTP 502', 502))
+        .mockImplementation(real);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(sleep).toHaveBeenCalledTimes(2);
+      const [d1, d2] = sleep.mock.calls.map((c) => c[0] as number);
+      expect(d2).toBeGreaterThan(d1);
+    });
+
+    it('honours Retry-After on a 429', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      const real = client.getPageVersion.getMockImplementation()!;
+      client.getPageVersion.mockImplementationOnce(async () => {
+        throw Object.assign(new ConfluenceError('rate limited', 429), { retryAfterMs: 2000 });
+      });
+      client.getPageVersion.mockImplementation(real);
+      await onPageUpdate(event(2), deps(client));
+      expect(sleep).toHaveBeenCalledWith(2000);
+      expect(await incidents()).toHaveLength(1);
+    });
+
+    it('gives up after three attempts, leaving the incident open with one error line', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 500', 500));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(3);
+      expect(sleep).toHaveBeenCalledTimes(2);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open' });
+      expect(lines()).toEqual([
+        expect.objectContaining({ action: 'error', errorKind: 'ConfluenceError', status: 500 }),
+      ]);
+    });
+
+    it('does not wait out a Retry-After longer than its budget, and asks Forge to redeliver after it', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.getPageVersion.mockRejectedValue(
+        Object.assign(new ConfluenceError('rate limited', 429), { retryAfterMs: 120_000 }),
+      );
+      const out = await onPageUpdate(event(2), deps(client));
+      expect(sleep).not.toHaveBeenCalled();
+      expect(out).toEqual({
+        _retry: true,
+        retryOptions: { retryAfter: 120, retryReason: 'FUNCTION_UPSTREAM_RATE_LIMITED' },
+      });
+      expect(lines()).toEqual([expect.objectContaining({ action: 'error', status: 429, redeliverInSeconds: 120 })]);
+    });
+
+    it('caps the redelivery delay at the 900 seconds Forge allows', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.getPageVersion.mockRejectedValue(
+        Object.assign(new ConfluenceError('rate limited', 429), { retryAfterMs: 3_600_000 }),
+      );
+      const out = await onPageUpdate(event(2), deps(client));
+      expect(out).toMatchObject({ retryOptions: { retryAfter: 900 } });
+    });
+
+    it('retries a transient KVS failure like a Confluence one, and records the wipe', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const put = store.put.bind(store);
+      vi.spyOn(store, 'getSettings').mockRejectedValueOnce(kvsError(503));
+      vi.spyOn(store, 'put')
+        .mockRejectedValueOnce(kvsError(429))
+        .mockImplementation(put);
+      const out = await onPageUpdate(event(2), deps(client));
+      expect(out).toBeUndefined();
+      expect(sleep).toHaveBeenCalledTimes(2);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored' });
+    });
+
+    it('never retries a KVS validation error, and does not ask for redelivery', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      vi.spyOn(store, 'put').mockRejectedValue(kvsError(400));
+      const out = await onPageUpdate(event(2), deps(client));
+      expect(sleep).not.toHaveBeenCalled();
+      expect(out).toBeUndefined();
+      expect(lines()).toEqual([expect.objectContaining({ action: 'error', errorKind: 'ForgeKvsError' })]);
+    });
+
+    it('asks Forge to redeliver when KVS stays down before anything was recorded, backing off per redelivery', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      vi.spyOn(store, 'put').mockRejectedValue(kvsError(503));
+      const first = await onPageUpdate(event(2), deps(client));
+      expect(vi.mocked(store.put)).toHaveBeenCalledTimes(3);
+      expect(first).toEqual({ _retry: true, retryOptions: { retryAfter: 30, retryReason: 'FUNCTION_RETRY_REQUEST' } });
+      const third = await onPageUpdate(
+        event(2, { retryContext: { retryCount: 2, retryReason: 'FUNCTION_RETRY_REQUEST' } }),
+        deps(client),
+      );
+      expect(third).toMatchObject({ retryOptions: { retryAfter: 120 } });
+      expect(lines()[1]).toMatchObject({ action: 'error', retryCount: 2, redeliverInSeconds: 120 });
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+    });
+
+    it('records the wipe and restores it on a redelivered event once KVS is back', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const put = store.put.bind(store);
+      vi.spyOn(store, 'put').mockRejectedValueOnce(kvsError(503)).mockRejectedValueOnce(kvsError(503)).mockRejectedValueOnce(kvsError(503));
+      expect(await onPageUpdate(event(2), deps(client))).toMatchObject({ _retry: true });
+      vi.mocked(store.put).mockImplementation(put);
+      const again = await onPageUpdate(event(2, { retryContext: { retryCount: 1 } }), deps(client));
+      expect(again).toBeUndefined();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', at: WHEN });
+    });
+
+    it('stops asking after the four redeliveries Forge allows, with one error line', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      vi.spyOn(store, 'put').mockRejectedValue(kvsError(503));
+      const out = await onPageUpdate(event(2, { retryContext: { retryCount: 4 } }), deps(client));
+      expect(out).toBeUndefined();
+      expect(lines()).toEqual([expect.objectContaining({ action: 'error', retryCount: 4 })]);
+      expect(lines()[0]).not.toHaveProperty('redeliverInSeconds');
+    });
+
+    it('does not ask for redelivery once the incident is recorded (a person restores it)', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 500', 500));
+      expect(await onPageUpdate(event(2), deps(client))).toBeUndefined();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open' });
+    });
+
+    it('does not ask for redelivery when Confluence gave a definite answer (404)', async () => {
+      const { client } = fakeClient([{ storage: emptied.after }]);
+      expect(await onPageUpdate(event(2), deps(client))).toBeUndefined();
+    });
+
+    it.each([401, 403, 404])('never retries %i', async (status) => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.getPageVersion.mockRejectedValue(new ConfluenceError('nope', status));
+      await onPageUpdate(event(2), deps(client));
+      expect(sleep).not.toHaveBeenCalled();
+    });
+  });
+});
+
+describe('restoreIfLatest', () => {
+  const incident = (over: Partial<Incident> = {}): Incident => ({
+    id: `${PAGE}:2`,
+    pageId: PAGE,
+    spaceId: String(SPACE),
+    version: 2,
+    prevVersion: 1,
+    editorId: EDITOR,
+    at: WHEN,
+    report: { level: 'flag', textRemovedRatio: 0.6, lost: { images: 0, tables: 1, macros: 0, headings: 0, links: 0 }, excerpt: 'x' },
+    status: 'open',
+    ...over,
+  });
+
+  it('restores as the given identity and marks a manual restore as restored', async () => {
+    await store.put(incident());
+    const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('restored');
+    expect(client.restoreVersion.mock.calls[0][3]).toBe('user');
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'restored', restoredVersion: 3 });
+  });
+
+  it('undoes a manual restore that raced a newer edit and logs restore-raced', async () => {
+    await store.put(incident());
+    const { client, versions, addVersion } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    const real = client.restoreVersion.getMockImplementation()!;
+    client.restoreVersion.mockImplementationOnce(async (...a) => {
+      addVersion('<p>newer</p>');
+      return real(...a);
+    });
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('changed-since');
+    expect(client.restoreVersion.mock.calls[1].slice(1)).toEqual([3, UNDO_MESSAGE, 'user']);
+    expect(versions.at(-1)!.storage).toBe('<p>newer</p>');
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
+    expect(lines()).toEqual([
+      { pageId: PAGE, version: 2, action: 'restore-raced', restoredVersion: 4, newerVersion: 3, undoVersion: 5 },
+    ]);
+  });
+
+  it('returns changed-since without writing to the page when a newer version exists', async () => {
+    await store.put(incident());
+    const { client, addVersion } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    addVersion('<p>newer</p>');
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('changed-since');
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
+  });
+});
+
+describe('restore message', () => {
+  it('starts with the prefix and names the edit and what it removed in plain words', () => {
+    const i = {
+      version: 7,
+      report: {
+        level: 'flag' as const,
+        textRemovedRatio: 0.923,
+        lost: { images: 1, tables: 2, macros: 0, headings: 0, links: 3 },
+        excerpt: '',
+      },
+    };
+    expect(RESTORE_PREFIX).toBe('Restored by Edit Guard');
+    expect(restoreMessage(i)).toBe('Restored by Edit Guard (edit 7 removed 92% of text, 2 tables, 1 image, 3 links)');
+  });
+
+  it('falls back to "content" when nothing countable was lost', () => {
+    expect(
+      lossSummary({ level: 'wipe', textRemovedRatio: 0.001, lost: { images: 0, tables: 0, macros: 0, headings: 0, links: 0 }, excerpt: '' }),
+    ).toBe('content');
+  });
+
+  it('uses singular and plural forms', () => {
+    expect(
+      lossSummary({ level: 'flag', textRemovedRatio: 0, lost: { images: 2, tables: 1, macros: 1, headings: 2, links: 0 }, excerpt: '' }),
+    ).toBe('1 table, 2 images, 1 macro, 2 headings');
+  });
+});

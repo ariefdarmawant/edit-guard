@@ -1,0 +1,236 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import { scoreEdit } from '../src/score/damage';
+import { storageStats } from '../src/score/stats';
+
+const fixture = (name: string, side: 'before' | 'after'): string =>
+  readFileSync(new URL(`./fixtures/${name}.${side}.xml`, import.meta.url), 'utf8');
+
+const score = (name: string, sensitivity: 'normal' | 'strict' = 'normal') =>
+  scoreEdit(fixture(name, 'before'), fixture(name, 'after'), sensitivity);
+
+describe('storageStats', () => {
+  it('counts text, images, tables, macros, headings and links', () => {
+    const stats = storageStats(
+      '<h1>Title</h1><p>Hello&nbsp;<a href="x">world</a> &amp; <ac:link><ri:page ri:content-title="T"/></ac:link></p>' +
+        '<ac:image><ri:attachment ri:filename="x.png"/></ac:image><table><tbody><tr><td><p>cell</p></td></tr></tbody></table>' +
+        '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>note</p></ac:rich-text-body></ac:structured-macro>',
+    );
+    expect(stats).toEqual({ textChars: 'TitleHelloworld&cellnote'.length, images: 1, tables: 1, macros: 1, headings: 1, links: 2 });
+  });
+
+  it('ignores whitespace runs and markup, decodes entities', () => {
+    expect(storageStats('<p>a  \n\t b&nbsp;&nbsp;c</p>').textChars).toBe(3);
+    // numeric entities decode to one char each; an unknown named entity counts as one char
+    expect(storageStats('<p>caf&#233; &#x41; &mdash;</p>').textChars).toBe(6);
+  });
+
+  it('counts CDATA text in code macros and skips macro parameters', () => {
+    const stats = storageStats(
+      '<ac:structured-macro ac:name="code"><ac:parameter ac:name="language">java</ac:parameter><ac:plain-text-body><![CDATA[a < b && c]]></ac:plain-text-body></ac:structured-macro>',
+    );
+    expect(stats.textChars).toBe('a<b&&c'.length);
+    expect(stats.macros).toBe(1);
+  });
+
+  it('counts macros on macros-heavy without throwing on unknown macro names', () => {
+    const stats = storageStats(fixture('macros-heavy', 'before'));
+    expect(stats.macros).toBe(6);
+  });
+
+  it('does not count comments or self-closing paragraphs as text', () => {
+    expect(storageStats('<!-- <p>hidden</p> --><p />').textChars).toBe(0);
+  });
+
+  it('does not throw on malformed storage', () => {
+    for (const bad of ['<p>unclosed <strong>bold', '<p', '<ac:image', '<![CDATA[never ends', '<!-- never ends', '</p></div><p>stray', '<a href="x>oops</a>', '']) {
+      expect(() => storageStats(bad)).not.toThrow();
+      expect(() => scoreEdit(bad, '<p />', 'normal')).not.toThrow();
+    }
+  });
+});
+
+describe('scoreEdit levels', () => {
+  it.each(['typo-fix', 'section-rewrite', 'reorder-sections', 'add-content'])('%s is ignore', (name) => {
+    const report = score(name);
+    expect(report.level).toBe('ignore');
+  });
+
+  it.each(['half-deleted', 'table-and-image-removed'])('%s is flag', (name) => {
+    expect(score(name).level).toBe('flag');
+  });
+
+  it.each(['body-emptied', 'ninety-five-percent-removed'])('%s is wipe', (name) => {
+    expect(score(name).level).toBe('wipe');
+  });
+
+  it('keeps section-rewrite at ignore under strict', () => {
+    expect(score('section-rewrite', 'strict').level).toBe('ignore');
+  });
+
+  it('treats forty-percent-removed as ignore under normal and flag under strict', () => {
+    const normal = score('forty-percent-removed', 'normal');
+    expect(normal.textRemovedRatio).toBeGreaterThan(0.35);
+    expect(normal.textRemovedRatio).toBeLessThan(0.45);
+    expect(normal.level).toBe('ignore');
+    expect(score('forty-percent-removed', 'strict').level).toBe('flag');
+  });
+
+  it('does not wipe a short page that was emptied (under 40 chars before)', () => {
+    expect(scoreEdit('<p>Meeting notes TBD</p>', '<p />', 'normal').level).not.toBe('wipe');
+  });
+
+  it('does not wipe when images or tables survive', () => {
+    const before = fixture('table-and-image-removed', 'before');
+    const after = '<ac:image><ri:attachment ri:filename="team-photo.jpg" /></ac:image>';
+    expect(scoreEdit(before, after, 'normal').level).toBe('flag');
+  });
+
+  it('flags the loss of three structural elements at once under normal, two under strict', () => {
+    const before = '<h2>A</h2><h2>B</h2><h2>C</h2><p>' + 'body text '.repeat(20) + '</p>';
+    const after3 = '<p>' + 'body text '.repeat(20) + '</p>';
+    expect(scoreEdit(before, after3, 'normal').level).toBe('flag');
+    const after2 = '<h2>A</h2><p>' + 'body text '.repeat(20) + '</p>';
+    expect(scoreEdit(before, after2, 'normal').level).toBe('ignore');
+    expect(scoreEdit(before, after2, 'strict').level).toBe('flag');
+  });
+
+  it('does not penalise a page that was empty before', () => {
+    const report = scoreEdit('<p />', '<p>hello</p>', 'normal');
+    expect(report.level).toBe('ignore');
+    expect(report.textRemovedRatio).toBe(0);
+  });
+});
+
+describe('scoreEdit: pages with no text and total loss', () => {
+  const twoImages =
+    '<ac:image ac:align="center"><ri:attachment ri:filename="arch-overview.png" /></ac:image>' +
+    '<ac:image ac:align="center"><ri:attachment ri:filename="arch-detail.png" /></ac:image>';
+  const drawio =
+    '<ac:structured-macro ac:name="drawio" ac:schema-version="1" ac:macro-id="5c1d0e7a-3b2f-4a6e-9d18-7e4b2a9c0f55"><ac:parameter ac:name="diagramName">checkout-flow</ac:parameter></ac:structured-macro>';
+
+  it('wipes an image-only page that was emptied', () => {
+    expect(scoreEdit(twoImages, '<p />', 'normal').level).toBe('wipe');
+    expect(scoreEdit(twoImages, '<p />', 'strict').level).toBe('wipe');
+  });
+
+  it('wipes a single-macro page that was emptied', () => {
+    expect(scoreEdit(drawio, '<p />', 'normal').level).toBe('wipe');
+  });
+
+  it('ignores an empty page that stays empty', () => {
+    expect(scoreEdit('<p />', '<p />', 'normal').level).toBe('ignore');
+    expect(scoreEdit('', '', 'strict').level).toBe('ignore');
+  });
+});
+
+describe('scoreEdit: edits that look like a wipe but are not', () => {
+  it('ignores emptying a heading-only stub', () => {
+    expect(scoreEdit('<h2>TBD</h2>', '<p />', 'normal').level).toBe('ignore');
+    expect(scoreEdit('<h2>TBD</h2>', '<p />', 'strict').level).toBe('ignore');
+  });
+
+  it('ignores emptying a link-only stub', () => {
+    expect(scoreEdit('<p><a href="https://wiki.example.com/x">x</a></p>', '<p />', 'normal').level).toBe('ignore');
+  });
+
+  it('flags, not wipes, a runbook replaced wholly by an include macro', () => {
+    const after =
+      '<ac:structured-macro ac:name="include" ac:schema-version="1" ac:macro-id="9a8b7c6d-1e2f-4a3b-8c4d-5e6f7a8b9c0d"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="Payments Runbook (shared)" /></ac:link></ac:parameter></ac:structured-macro>';
+    expect(scoreEdit(fixture('ninety-five-percent-removed', 'before'), after, 'normal').level).toBe('flag');
+    expect(scoreEdit(fixture('ninety-five-percent-removed', 'before'), after, 'strict').level).toBe('flag');
+  });
+});
+
+describe('scoreEdit: losing every image or table', () => {
+  const para = '<p>' + 'The payments team owns the settlement pipeline and its alerts. '.repeat(6) + '</p>';
+  const table = (n: number) =>
+    `<table><tbody><tr><th><p>Env ${n}</p></th><th><p>URL</p></th></tr><tr><td><p>prod</p></td><td><p>https://pay.example.com/${n}</p></td></tr></tbody></table>`;
+  const image = (f: string) => `<ac:image><ri:attachment ri:filename="${f}" /></ac:image>`;
+
+  it.each(['normal', 'strict'] as const)('flags a table flattened to plain text (%s)', (sensitivity) => {
+    const before = para + table(1);
+    const after = para + '<p>Env 1 URL prod https://pay.example.com/1</p>';
+    expect(scoreEdit(before, after, sensitivity).level).toBe('flag');
+  });
+
+  it.each(['normal', 'strict'] as const)('flags dropping all images while the text is kept (%s)', (sensitivity) => {
+    const before = para + image('a.png') + image('b.png');
+    expect(scoreEdit(before, para, sensitivity).level).toBe('flag');
+  });
+
+  it('keeps removing one of two tables with little text loss at ignore', () => {
+    expect(scoreEdit(para + table(1) + table(2), para + table(1), 'normal').level).toBe('ignore');
+  });
+});
+
+describe('scoreEdit: malformed input must not read as damage', () => {
+  const page = readFileSync(new URL('./fixtures/typo-fix.before.xml', import.meta.url), 'utf8');
+  const withTopInserted = (insert: string) => page.replace('<h2>Overview</h2>', insert + '<h2>Overview</h2>');
+
+  it('ignores an unclosed comment near the top', () => {
+    const broken = withTopInserted('<!-- reviewed by ops ');
+    expect(storageStats(broken).textChars).toBeGreaterThanOrEqual(storageStats(page).textChars);
+    expect(scoreEdit(page, broken, 'strict').level).toBe('ignore');
+  });
+
+  it('ignores an unclosed ac:parameter near the top', () => {
+    const broken = withTopInserted('<ac:parameter ac:name="title">Runbook');
+    expect(storageStats(broken).textChars).toBeGreaterThanOrEqual(storageStats(page).textChars);
+    expect(scoreEdit(page, broken, 'strict').level).toBe('ignore');
+  });
+
+  it('keeps the text after a truncated tag instead of dropping it', () => {
+    expect(storageStats('<p>before</p><p class="x').textChars).toBeGreaterThan('before'.length);
+  });
+});
+
+describe('scoreEdit report', () => {
+  it('reports only decreases in lost', () => {
+    const report = score('table-and-image-removed');
+    expect(report.lost).toEqual({ images: 2, tables: 1, macros: 0, headings: 0, links: 0 });
+    const added = score('add-content');
+    expect(added.lost).toEqual({ images: 0, tables: 0, macros: 0, headings: 0, links: 0 });
+  });
+
+  it('puts the largest removed paragraph of half-deleted in the excerpt', () => {
+    const report = score('half-deleted');
+    expect(report.excerpt).toContain('To roll back, run the rollout undo command');
+    expect(report.excerpt.length).toBeLessThanOrEqual(200);
+  });
+
+  it('returns an empty excerpt when nothing was removed', () => {
+    expect(score('add-content').excerpt).toBe('');
+  });
+
+  it('ignores reordering: moved blocks are not removed text', () => {
+    expect(score('reorder-sections').textRemovedRatio).toBe(0);
+    expect(score('reorder-sections').excerpt).toBe('');
+  });
+});
+
+describe('scoreEdit performance', () => {
+  it('scores a generated 4.5 MB body in under 2 seconds', () => {
+    const section = (i: number) =>
+      `<h2>Section ${i}</h2><p>Paragraph ${i} describes the retry policy &amp; backoff for the settlement worker, including <a href="https://wiki.example.com/${i}">links</a>.</p>` +
+      `<table><tbody><tr><td><p>Key ${i}</p></td><td><p>Value ${i}</p></td></tr></tbody></table>` +
+      `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[SELECT * FROM jobs WHERE id = ${i};]]></ac:plain-text-body></ac:structured-macro>\n`;
+    let before = '';
+    for (let i = 0; before.length < 4_500_000; i++) before += section(i);
+    const emptied = '<p>Page cleared.</p>';
+    const halved = before.split('\n').filter((_, n) => n % 2 === 0).join('\n');
+    expect(before.length).toBeGreaterThanOrEqual(4_500_000);
+
+    const t0 = performance.now();
+    const wipe = scoreEdit(before, emptied, 'normal');
+    const wipeMs = performance.now() - t0;
+    const t1 = performance.now();
+    const partial = scoreEdit(before, halved, 'normal');
+    const partialMs = performance.now() - t1;
+
+    expect(wipe.level).toBe('wipe');
+    expect(partial.level).toBe('flag');
+    expect(wipeMs).toBeLessThan(2000);
+    expect(partialMs).toBeLessThan(2000);
+  });
+});

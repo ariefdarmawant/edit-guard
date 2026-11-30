@@ -1,0 +1,244 @@
+import api, { route, type Route } from '@forge/api';
+
+/*
+ * Thin Confluence Cloud REST client. Endpoint shapes come from the official OpenAPI specs:
+ *  - v2 GET /wiki/api/v2/pages/{id}: query `version` (int) and `body-format`; response PageSingle with
+ *    `id`, `spaceId`, `title`, `version { number, message, authorId, createdAt }`, `body.storage.value`.
+ *  - v1 POST /wiki/rest/api/content/{id}/version: body VersionRestore
+ *    `{ operationKey: 'restore', params: { versionNumber, message, restoreTitle } }`, responds with a
+ *    Version whose `number` is the newly created version.
+ *  - v2 PUT /wiki/api/v2/pages/{id}: body PageUpdate `{ id, status, title, body { representation, value },
+ *    version { number, message } }` (all but the message required), responds with PageSingle.
+ */
+
+export type PageVersion = {
+  pageId: string;
+  spaceId: string;
+  title: string;
+  version: number;
+  message: string;
+  authorId: string;
+  storage: string;
+};
+
+type As = 'app' | 'user';
+
+export class ConfluenceError extends Error {
+  constructor(
+    message: string,
+    readonly status?: number,
+    /** From the `Retry-After` header (seconds or HTTP date), when the response had a readable one. */
+    readonly retryAfterMs?: number,
+  ) {
+    super(message);
+    this.name = 'ConfluenceError';
+  }
+}
+export class NotPermitted extends ConfluenceError {
+  constructor(what: string) {
+    super(`Not permitted: ${what}`, 403);
+    this.name = 'NotPermitted';
+  }
+}
+export class NotFound extends ConfluenceError {
+  constructor(what: string) {
+    super(`Not found: ${what}`, 404);
+    this.name = 'NotFound';
+  }
+}
+
+/**
+ * HTTP 409: nothing was written. For a page update the v2 spec documents it for spaces that require
+ * approval before publishing; a stale version number may also answer 409 [unverified live].
+ */
+export class Conflict extends ConfluenceError {
+  constructor(what: string) {
+    super(`Conflict: ${what}`, 409);
+    this.name = 'Conflict';
+  }
+}
+
+/**
+ * Confluence refused the request (403 or 404), so it wrote nothing. Any other failure (a timeout, a
+ * 5xx) may still have landed, so a caller holding a restore claim must keep it until it expires.
+ */
+export const isRefusal = (e: unknown): boolean => e instanceof NotPermitted || e instanceof NotFound;
+
+type Res = {
+  status: number;
+  ok: boolean;
+  headers?: { get(name: string): string | null };
+  json(): Promise<unknown>;
+};
+
+type Init = { method?: string; headers?: Record<string, string>; body?: string };
+
+const request = (as: As) => (url: Route, init?: Init) =>
+  as === 'app' ? api.asApp().requestConfluence(url, init) : api.asUser().requestConfluence(url, init);
+
+/** Parses `Retry-After` as delta seconds or an HTTP date. Undefined when absent or unreadable. */
+function retryAfterMs(res: Res): number | undefined {
+  const raw = res.headers?.get('retry-after')?.trim();
+  if (!raw) return undefined;
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const at = Date.parse(raw);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
+
+function check(res: Res, what: string): void {
+  if (res.status === 403) throw new NotPermitted(what);
+  if (res.status === 404) throw new NotFound(what);
+  if (res.status === 409) throw new Conflict(what);
+  if (!res.ok) {
+    throw new ConfluenceError(`${what} failed with HTTP ${res.status}`, res.status, retryAfterMs(res));
+  }
+}
+
+type PageResponse = {
+  id: string;
+  spaceId: string;
+  title: string;
+  version?: { number?: number; message?: string; authorId?: string };
+  body?: { storage?: { value?: string } };
+};
+
+function toPageVersion(pageId: string, p: PageResponse): PageVersion {
+  const storage = p.body?.storage?.value;
+  if (typeof storage !== 'string' || typeof p.version?.number !== 'number') {
+    throw new ConfluenceError(`page ${pageId}: response has no storage body or version number`);
+  }
+  return {
+    pageId: String(p.id ?? pageId),
+    spaceId: String(p.spaceId),
+    title: p.title,
+    version: p.version.number,
+    message: p.version.message ?? '',
+    authorId: p.version.authorId ?? '',
+    storage,
+  };
+}
+
+export async function getPageVersion(
+  pageId: string,
+  version: number,
+  as: As,
+): Promise<PageVersion> {
+  const res = await request(as)(
+    route`/wiki/api/v2/pages/${pageId}?version=${version}&body-format=storage`,
+    { headers: { Accept: 'application/json' } },
+  );
+  check(res, `page ${pageId} v${version}`);
+  return toPageVersion(pageId, (await res.json()) as PageResponse);
+}
+
+export async function getCurrent(pageId: string, as: As): Promise<PageVersion> {
+  const res = await request(as)(route`/wiki/api/v2/pages/${pageId}?body-format=storage`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, `page ${pageId}`);
+  return toPageVersion(pageId, (await res.json()) as PageResponse);
+}
+
+/** Restores `version` as a new latest version. Keeps the current title (`restoreTitle: false`). */
+export async function restoreVersion(
+  pageId: string,
+  version: number,
+  message: string,
+  as: As,
+): Promise<{ newVersion: number }> {
+  const res = await request(as)(route`/wiki/rest/api/content/${pageId}/version`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      operationKey: 'restore',
+      params: { versionNumber: version, message, restoreTitle: false },
+    }),
+  });
+  check(res, `restore page ${pageId} to v${version}`);
+  const body = (await res.json()) as { number?: number };
+  if (typeof body?.number !== 'number') {
+    throw new ConfluenceError(`restore page ${pageId}: response has no version number`);
+  }
+  return { newVersion: body.number };
+}
+
+/**
+ * Writes `storage` as version `baseVersion + 1`, so a write based on a stale version cannot land as a
+ * newer one. A 409 is thrown as `Conflict`. PageUpdate requires the title, so the caller passes the
+ * current one to keep it.
+ */
+export async function updatePage(
+  pageId: string,
+  storage: string,
+  baseVersion: number,
+  message: string,
+  as: 'user',
+  title: string,
+): Promise<{ newVersion: number; authorId?: string }> {
+  const res = await request(as)(route`/wiki/api/v2/pages/${pageId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      id: pageId,
+      status: 'current',
+      title,
+      body: { representation: 'storage', value: storage },
+      version: { number: baseVersion + 1, message },
+    }),
+  });
+  check(res, `update page ${pageId} from v${baseVersion}`);
+  const v = ((await res.json()) as PageResponse)?.version;
+  if (typeof v?.number !== 'number') {
+    throw new ConfluenceError(`update page ${pageId}: response has no version number`);
+  }
+  return { newVersion: v.number, authorId: v.authorId };
+}
+
+/** Title and web link of a page as the invoking user sees it. Undefined when they cannot see it. */
+export async function viewPage(pageId: string): Promise<{ title: string; webui?: string } | undefined> {
+  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages/${pageId}`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (res.status === 403 || res.status === 404) return undefined;
+  if (!res.ok) throw new ConfluenceError(`view check for page ${pageId} failed with HTTP ${res.status}`, res.status);
+  const p = (await res.json()) as { title?: string; _links?: { webui?: string } };
+  return { title: String(p.title ?? ''), webui: p._links?.webui };
+}
+
+/** Whether the invoking user can see the page. 403 and 404 both mean no; anything else is an error. */
+export async function canView(pageId: string): Promise<boolean> {
+  return (await viewPage(pageId)) !== undefined;
+}
+
+export type Operation = { operation: string; targetType: string };
+
+/**
+ * The invoking user's permitted operations (v2 "Get permitted operations"). Empty when the user cannot
+ * see the target (the API answers 404, or 403), and when the body is malformed: never grant by guess.
+ */
+async function operations(url: Route, what: string): Promise<Operation[]> {
+  const res = await api.asUser().requestConfluence(url, { headers: { Accept: 'application/json' } });
+  if (res.status === 403 || res.status === 404) return [];
+  if (!res.ok) throw new ConfluenceError(`${what} failed with HTTP ${res.status}`, res.status);
+  const ops = ((await res.json()) as { operations?: unknown })?.operations;
+  if (!Array.isArray(ops)) return [];
+  return ops
+    .filter((o): o is Operation => typeof o?.operation === 'string' && typeof o?.targetType === 'string')
+    .map(({ operation, targetType }) => ({ operation, targetType }));
+}
+
+export const pageOperations = (pageId: string) =>
+  operations(route`/wiki/api/v2/pages/${pageId}/operations`, `operations of page ${pageId}`);
+
+export const spaceOperations = (spaceId: string) =>
+  operations(route`/wiki/api/v2/spaces/${spaceId}/operations`, `operations of space ${spaceId}`);
+
+/** The numeric id (as a string) of a space key, looked up as the invoking user. */
+export async function spaceIdByKey(key: string): Promise<string | undefined> {
+  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces?keys=${key}`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, `space ${key}`);
+  const id = ((await res.json()) as { results?: Array<{ id?: unknown }> })?.results?.[0]?.id;
+  return id === undefined || id === null ? undefined : String(id);
+}

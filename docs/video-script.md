@@ -1,0 +1,25 @@
+# Video script: Edit Guard (target 4:20, limit 5:00)
+
+Public YouTube video. Shots marked OWNER are recorded by the owner on the production install; the rest can be screen recordings of the same session. Record at 1080p, browser zoom 125%, one take per shot, then cut. Tool names in the Claude Code shots must match what the production install lists.
+
+Before recording: install on a clean site, wait two minutes, seed "Edit Guard demo", enable the MCP tools in admin, connect Claude Code, and confirm each shot once off camera.
+
+| # | Time | On screen | Narration | Who |
+|---|---|---|---|---|
+| 1 | 0:00-0:25 | The Atlassian Community thread title and the quote "Every page that was renamed had its entire body silently deleted." Cut to a Confluence page that is empty, with its history showing a new version by the user. | "AI agents now write to Confluence. One reported bug in the MCP connector emptied the body of every page it renamed. Nobody was told. The only recovery is page history, and only if someone notices." | Owner |
+| 2 | 0:25-0:50 | The install link, the permissions screen, then the space "Edit Guard demo" with its four pages. | "Edit Guard is a Forge app. You install it from a link and it protects every page it can see. Here is a demo space with a runbook, an API reference, onboarding and release notes. Wait two minutes after install, then try it." | Owner |
+| 3 | 0:50-1:35 | Open "Payments incident runbook". Edit, Ctrl+A, Delete, Update. Reload after a few seconds: text is back. The byline title reads "Restored automatically"; open it for the green box with the edit, the editor and what was lost (100% of text, 6 headings). Open page history: the wipe, then "Restored by Edit Guard". | "I empty this page and publish. A few seconds later it is back. Edit Guard saw the edit, compared it to the version before, saw a wipe, and restored the previous version as a new version. The wipe is still in the history, so nothing was overwritten." | Owner |
+| 4 | 1:35-1:55 | Same page, byline panel: click "Keep the edit instead". Off camera afterwards: restore "Payments incident runbook" from page history so it is full again before shot 5. | "If the empty page was what I wanted, one click keeps my edit. Auto-restore only acts on a wipe, and it always says so on the page." | Owner |
+| 5 | 1:55-2:35 | On "Payments incident runbook", delete from "Mitigation" to the end, Update. Byline reads "Edit Guard: 1 risky edit". Open the panel: removed text, 3 headings, excerpt, Restore, Compare versions, Dismiss. Then Space apps > Edit Guard: the review list row. Click Restore. | "Deleting half a page is not a wipe, so Edit Guard does not decide for me. It flags the edit on the page and in the space's review list, shows what was lost, and one click restores it." | Owner |
+| 6 | 2:35-3:35 | Terminal with Claude Code. Ask it to list tools (the four Edit Guard tools). Use the page "Orders API reference". Ask it to read the page and replace the body with an empty paragraph. The tool returns "refused" with "100% of text, 1 table, 1 macro, 4 headings". Ask it again with a reason; it calls `safe-update-page` with `confirm_destructive` and the reason; written. Switch to Space apps > Edit Guard: the row shows the agent's reason. | "For agents there are four MCP tools. Here Claude Code tries to empty a page through Edit Guard. The tool refuses and says what would be lost. Claude confirms and gives a reason, and the write goes through. The reason shows up in the review list, so a person can see why and restore the page in one click. The tool judges damage, not intent, and the docs say where that falls short." | Owner |
+| 7 | 3:35-3:55 | Simple diagram: edit, Forge trigger, scorer, restore or flag, review list; MCP tools feeding the same scorer. Can be the README diagram. | "Under the hood a Forge trigger reads each edit and the version before it, and a scorer compares text, tables, images, macros and headings. The same scorer runs inside the MCP tool, so what is flagged after the fact is what gets refused before." | Edit from slides |
+| 8 | 3:55-4:10 | The Runs on Atlassian point: the manifest with no external permissions, the scopes list. | "Edit Guard runs on Atlassian. It makes no external calls and keeps no copies of your pages, only a small record for each flagged edit." | Edit from slides |
+| 9 | 4:10-4:20 | Title card: Edit Guard, Apps for Software Teams, Best app with Atlassian MCP, the repository address. | "Edit Guard catches the edit nobody meant to make, and gives agents a way to ask first." | Owner |
+
+## Notes for recording
+
+- Say the bonus out loud once, in shot 6 or 9: the entry is for Best app with Atlassian MCP.
+- Do not claim Edit Guard detects AI edits. It detects damage from any source.
+- If a restore takes longer than the narration, cut the wait; do not claim a time on screen. The recorded checks show 2.4 to 4.7 seconds.
+- Shot 6 needs the MCP tools enabled by an admin and a signed-in Claude Code. If the tool names show a suffix, say the names as they appear.
+- Keep the real page URL and the site name off screen if the site is the owner's personal one.

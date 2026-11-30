@@ -1,0 +1,207 @@
+/* Byline panel on every page: risky edits on this page, and Restore / Keep the edit instead / Dismiss. */
+import React, { useCallback, useEffect, useState } from 'react';
+import ForgeReconciler, {
+  Box,
+  Button,
+  ButtonGroup,
+  Heading,
+  Inline,
+  LinkButton,
+  LoadingButton,
+  SectionMessage,
+  Spinner,
+  Stack,
+  Text,
+  User,
+  xcss,
+} from '@forge/react';
+import { router } from '@forge/bridge';
+import type { Incident } from '../store/incidents';
+import type { ActionResult, PageStatus } from './resolvers';
+import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
+import { autoRestoredTail } from './copy';
+import { lossSummary } from '../score/summary';
+
+const card = xcss({
+  borderColor: 'color.border',
+  borderStyle: 'solid',
+  borderWidth: 'border.width',
+  borderRadius: 'radius.large',
+  padding: 'space.200',
+});
+
+const quote = xcss({
+  backgroundColor: 'color.background.neutral',
+  borderRadius: 'radius.small',
+  paddingBlock: 'space.100',
+  paddingInline: 'space.150',
+});
+
+type Action = 'restore' | 'keepEdit' | 'dismiss';
+type Busy = { id: string; action: Action } | undefined;
+
+const Removed = ({ excerpt }: { excerpt: string }) =>
+  excerpt ? (
+    <Stack space="space.050">
+      <Text size="small" color="color.text.subtle">
+        Removed text
+      </Text>
+      <Box xcss={quote}>
+        <Text>{excerpt}</Text>
+      </Box>
+    </Stack>
+  ) : null;
+
+/** The editor, or plain words when the record has no account id (the space list does the same). */
+const Editor = ({ i }: { i: Incident }) => (i.editorId ? <User accountId={i.editorId} /> : <>an unknown editor</>);
+
+const EditedBy = ({ i }: { i: Incident }) => (
+  <Text>
+    Edit {i.version} by <Editor i={i} />, {when(i.at)}
+  </Text>
+);
+
+type CardProps = { i: Incident; busy: Busy; act: (id: string, action: Action) => void };
+
+function OpenCard({ i, busy, act }: CardProps) {
+  const running = busy?.id === i.id;
+  const changed = i.status === 'changed-since';
+  return (
+    <Box xcss={card}>
+      <Stack space="space.150">
+        <Inline spread="space-between" alignBlock="center" space="space.100">
+          <Heading size="xsmall">Removed {lossSummary(i.report)}</Heading>
+          <StatusLozenge status={i.status} />
+        </Inline>
+        <EditedBy i={i} />
+        {i.agentReason ? <Text>An AI agent made this change on purpose: {i.agentReason}</Text> : null}
+        <Removed excerpt={i.report.excerpt} />
+        {changed ? (
+          <SectionMessage appearance="warning">
+            {i.note ??
+              'The page was edited again after this, so a restore would also undo the later edits. Compare the versions and restore by hand if needed.'}
+          </SectionMessage>
+        ) : null}
+        <ButtonGroup label="Decide on this edit">
+          {changed ? null : (
+            <LoadingButton
+              appearance="primary"
+              isLoading={running && busy?.action === 'restore'}
+              isDisabled={busy !== undefined}
+              onClick={() => act(i.id, 'restore')}
+            >
+              Restore
+            </LoadingButton>
+          )}
+          <LinkButton href={compareUrl(i.pageId, i.prevVersion, i.version)} target="_blank">
+            Compare versions
+          </LinkButton>
+          <LoadingButton
+            appearance="subtle"
+            isLoading={running && busy?.action === 'dismiss'}
+            isDisabled={busy !== undefined}
+            onClick={() => act(i.id, 'dismiss')}
+          >
+            Dismiss
+          </LoadingButton>
+        </ButtonGroup>
+      </Stack>
+    </Box>
+  );
+}
+
+function AutoCard({ i, busy, act }: CardProps) {
+  return (
+    <SectionMessage appearance="success" title="Restored automatically">
+      <Stack space="space.150">
+        <Text>
+          Edit {i.version} by <Editor i={i} />
+          {autoRestoredTail(i)}
+        </Text>
+        <Removed excerpt={i.report.excerpt} />
+        <Text>If the edit was meant, keep it instead.</Text>
+        <ButtonGroup label="Decide on the restore">
+          <LoadingButton
+            isLoading={busy?.id === i.id}
+            isDisabled={busy !== undefined}
+            onClick={() => act(i.id, 'keepEdit')}
+          >
+            Keep the edit instead
+          </LoadingButton>
+          <LinkButton href={compareUrl(i.pageId, i.prevVersion, i.version)} target="_blank" appearance="subtle">
+            Compare versions
+          </LinkButton>
+        </ButtonGroup>
+      </Stack>
+    </SectionMessage>
+  );
+}
+
+function App() {
+  const [status, setStatus] = useState<PageStatus | undefined>();
+  const [loadError, setLoadError] = useState(false);
+  const [result, setResult] = useState<ActionResult | undefined>();
+  const [busy, setBusy] = useState<Busy>();
+
+  const load = useCallback(async () => {
+    try {
+      setStatus(await call<PageStatus>('pageStatus'));
+      setLoadError(false);
+    } catch {
+      setLoadError(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const act = async (id: string, action: Action) => {
+    setBusy({ id, action });
+    setResult(undefined);
+    try {
+      setResult(await call<ActionResult>(action, { incidentId: id }));
+    } catch {
+      setResult(failed());
+    } finally {
+      setBusy(undefined);
+      await load();
+    }
+  };
+
+  if (loadError && !status) {
+    return (
+      <Stack space="space.100">
+        <SectionMessage appearance="error">Edit Guard could not load this page's edits.</SectionMessage>
+        <Button onClick={() => void load()}>Try again</Button>
+      </Stack>
+    );
+  }
+  if (!status) return <Spinner label="Loading" />;
+
+  const pageChanged = result?.status === 'restored' || result?.status === 'kept';
+  const nothing = !status.open.length && !status.lastAuto;
+  return (
+    <Stack space="space.200">
+      {result ? <ResultMessage result={result} /> : null}
+      {pageChanged ? (
+        <Button appearance="primary" onClick={() => void router.reload()}>
+          Reload page
+        </Button>
+      ) : null}
+      {status.lastAuto ? <AutoCard i={status.lastAuto} busy={busy} act={act} /> : null}
+      {status.open.map((i) => (
+        <OpenCard key={i.id} i={i} busy={busy} act={act} />
+      ))}
+      {nothing && !result ? (
+        <Text>No risky edits on this page. Edit Guard checks every edit and flags the ones that remove a lot.</Text>
+      ) : null}
+    </Stack>
+  );
+}
+
+ForgeReconciler.render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>,
+);

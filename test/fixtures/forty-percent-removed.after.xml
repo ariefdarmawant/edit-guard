@@ -1,0 +1,23 @@
+<ac:structured-macro ac:name="info" ac:schema-version="1" ac:macro-id="3f1c2a9e-5b7d-4c1e-9a10-0d6e8b2f7a11"><ac:rich-text-body><p>Owner: Payments Platform team. Reviewed after the March checkout incident. Do not edit during an active incident.</p></ac:rich-text-body></ac:structured-macro>
+<h2>Overview</h2>
+
+<h2>Symptoms</h2>
+<ul>
+<li>The PaymentsApi5xxRate alert is firing in the #payments-alerts channel.</li>
+<li>Checkout shows the message &quot;We couldn&rsquo;t process your payment&quot; for more than one customer.</li>
+<li>Authorisation latency on the Grafana dashboard is above 4 seconds at the 95th percentile.</li>
+</ul>
+<h2>Diagnosis</h2>
+
+<ac:structured-macro ac:name="code" ac:schema-version="1" ac:macro-id="a41b77d0-2c64-4f0e-8f6a-5e9d1c3b0a22"><ac:parameter ac:name="language">bash</ac:parameter><ac:parameter ac:name="title">Error breakdown</ac:parameter><ac:plain-text-body><![CDATA[kubectl -n payments logs deploy/payments-api --since=15m | grep -c "status=5"
+kubectl -n payments rollout history deploy/payments-api]]></ac:plain-text-body></ac:structured-macro>
+<h2>Mitigation</h2>
+<ol>
+<li>If a deploy went out in the last hour, roll it back first and confirm the error rate drops within five minutes.</li>
+<li>If the card processor status page reports an incident, switch the traffic split to the secondary processor in the feature flag console.</li>
+<li>Post an update in the incident channel every fifteen minutes until the error rate is below one percent.</li>
+</ol>
+<h2>Rollback</h2>
+
+<h2>Escalation</h2>
+<p>If the error rate is still above five percent after thirty minutes, page the secondary on-call listed in <ac:link><ri:page ri:content-title="On-call Rotation" /><ac:plain-text-link-body><![CDATA[the on-call rotation]]></ac:plain-text-link-body></ac:link> and open a bridge call. Vendor contacts are kept in the <a href="https://wiki.example.com/vendors">vendor directory</a>.</p>

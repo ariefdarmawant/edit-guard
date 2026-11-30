@@ -1,0 +1,233 @@
+# Spikes S1-S4
+
+Record of what the Forge platform actually did on a development Confluence Cloud site, 2026-11-30. Later tasks read payload paths, endpoint shapes and `asApp`/`asUser` choices from here.
+
+App: Edit Guard, id `ari:cloud:ecosystem::app/a95af27b-5167-48a3-ad26-367b4a3f5107`, environment `development`, one site install (Confluence). App user account `712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6` (accountType `app`, display name "Edit Guard").
+
+Status: all spikes done. S1-S3 and the Task 3 checks were made through the app's own calls; the steps that need a person (editor edit, live-doc editor edit, as-user restore, restricted page, S4) were made in a signed-in browser as the site owner, and matched here against `npx forge logs -e development` (05:20-05:40 UTC). Step 5 (edit through Atlassian's MCP server) was skipped. Raw spike data: `test/fixtures/live/` (scrubbed: context tokens and e-mails removed, site host replaced with `example.atlassian.net`).
+
+## Setup facts
+
+| Fact | Evidence |
+|---|---|
+| Forge CLI is a project devDependency, `@forge/cli` 16.0.0, run as `npx forge` under Node 24 | `npx forge --version` |
+| Templates use runtime `nodejs24.x`, 256 MB, arm64 | official `confluence-content-byline-ui-kit`, `product-trigger`, `webtrigger`, `action-rovo` template manifests |
+| `tsconfig.json` must not set `noEmit`: Forge bundles TypeScript with ts-loader, which fails with "TypeScript emitted no output for src/index.ts" | first `forge deploy`. Fix: `outDir: build` (gitignored); typecheck is `npm run typecheck` (`tsc --noEmit`) |
+| `app.rovo` is rejected by CLI 16.0.0 | `@forge/manifest` 13.9.1 validation: `app should NOT have additional property 'rovo'`; also absent in 13.10.0-next.3. The manifest reference says it becomes mandatory for `rovo:mcp` apps from 5 Jan 2027 [doc says X, unverified]. Left out; re-check before submission |
+| Removing a scope is a major version and needs `forge deploy --approve MAJOR_VERSION_RULE`, then `forge install --upgrade` | deploy of 3.0.0 after dropping `write:confluence-space` and `read:confluence-user` |
+| Install warns "You are about to install a development app to a production site" | `forge install` output. Harmless for the spike, but the judged build should be a production deploy |
+
+## What is deployed now (development, 4.4.0)
+
+- Trigger `page-edits` on `avi:confluence:updated:page` and `avi:confluence:snapshotted:page`, `ignoreSelf: false`, handler `onPageEvent` (`src/guard/on-update.ts`): scores each edit against the previous version, records `flag` and `wipe` edits as incidents, auto-restores wipes (one restore per incident, guarded by a `restore-claim:<id>` KVS key with a 120 s TTL, released once the outcome is recorded or Confluence refused the write, and kept until it expires after a failure that may still land; a restore that raced a newer edit is undone at once), skips versions whose message starts with "Restored by Edit Guard". Confluence and KVS calls are retried on 429 and 5xx within a 10 s wait budget. If a failure that may pass outlasts it before the incident is recorded, the handler returns an `InvocationError` from `@forge/events` so Forge delivers the event again (30 s, doubling, or Confluence's Retry-After, at most 900 s; at most four redeliveries), per developer.atlassian.com/platform/forge/events-reference/product_events/ ("Retry Atlassian app events") [documented; a redelivery has not been observed live].
+- Byline item `edit-guard-byline` (UI Kit, `src/ui/byline.tsx`, resolver `ui-resolver`, title from `dynamicProperties` function `byline-properties`): "Edit Guard: N risky edit(s)", "Restored automatically" (latest incident auto-restored, under 24 h old) or "Edit Guard". Panel: what was lost, editor, time, Restore / Compare versions / Dismiss on an open edit, Compare versions / Dismiss once the page changed since, Keep the edit instead / Compare versions after a restore. All Confluence calls as the clicking user.
+- Space page `edit-guard-space` (route `edit-guard`, `src/ui/space-page.tsx`, same resolver): incident table (Restore / Compare / Dismiss on open rows) and the two space settings (space admins only, checked with `GET /wiki/api/v2/spaces/{id}/operations` as the user).
+- The spike byline `spike-byline`, its resolver and `src/frontend/spike-byline.tsx` are gone.
+- MCP tools (`src/mcp/actions.ts`), all run as the calling user and are listed in `rovo:mcp` module `edit-guard-mcp`: actions `get-page` (GET), `safe-update-page` (UPDATE), `list-flagged-edits` (GET), `restore-page` (UPDATE). The spike handler `spikeGetPage` is gone. A destructive write the agent confirmed stores `agent-intent:<pageId>:<version>` (30 min TTL) before the PUT; the trigger records that version with `agentReason` and never auto-restores it. The review list and page panel show the agent's reason. `safe-update-page` answers `written-over-newer-edit` (with a message to check the page) when Confluence wrote a version other than baseVersion + 1, and treats a 408 like a 5xx: the outcome is unknown and the intent is kept.
+- Scopes (major version 4 dropped `read:confluence-content.all`, which no call used): `read:confluence-content.summary` (page events, `forge lint` rule permission-scope-required), `write:confluence-content` (v1 restore `POST /wiki/rest/api/content/{id}/version`, classic scope per the v1 docs), `read:page:confluence` (v2 page reads and page operations), `write:page:confluence` (v2 `PUT /pages/{id}`), `read:space:confluence` (v2 spaces by key and space operations), `storage:app` (KVS). Per-endpoint scopes read from the v2 OpenAPI spec (`openapi-v2.v3.json`, `x-atlassian-oauth2-scopes`) and the v1 Content versions docs. Deployed with `--approve MAJOR_VERSION_RULE`, then `forge install --upgrade` (install now on 4); the Claude Code MCP connection kept working without re-authentication.
+- The spike web trigger is removed (manifest, code, and the URL now answers HTTP 424). Spike space `EGSPIKE` (id 4292621) and its pages stay for the owner steps.
+
+Spike pages: `EG Spike page` 4423681, `EG Spike auto-restore page` 4456449, `EG Spike restricted` 4292913, `EG Spike live doc` 4587535 (live doc), `EG Spike live doc (query)` 4227088 (ordinary page, see S1 live docs).
+
+## S1 events
+
+Tried: through the (now removed) web trigger, as the app: created 3 pages, REST `PUT /wiki/api/v2/pages/{id}` edits (small append, half the body, wipe to `<p></p>`, refill), v1 restores, a round trip on a page the owner created (`Getting started in Confluence from Jira`, 4260003, owner's personal space), and a live doc. Owner: editor edits on a page, a live doc and a restricted page. Not tried: an edit through Atlassian's MCP server (owner step 5 skipped).
+
+Result (15 app-driven events, 4 owner-driven events; samples in `test/fixtures/live/event-*.json`):
+
+| What | Where it lives | Observed |
+|---|---|---|
+| Page id | `event.content.id` | string, e.g. `"4423681"` |
+| Version number | `event.content.version.number` | number |
+| Editor | `event.content.version.by.accountId` (also `accountType`); top-level `event.atlassianId` is the same account | app writes show the app account, `accountType: "app"` |
+| Space | `event.content.space.id` (**number**, `4292621`), `.key`, `.name` | v2 REST gives `spaceId` as a **string** (`"4292621"`). Task 4 must `String()` the event value before comparing or keying |
+| Event time | `event.eventCreatedDate` (ISO) | present on every event |
+| How the version was made | `event.updateTrigger` | `"edit_page"` for REST PUT and for a publish in the editor, `"revert"` for a restore (app or user), `"snapshot_live_page"` for a live-doc autosave. Absent on created/initialized/started |
+| Version message | not in the payload | `content.version` has `by`, `collaborators`, `number`, `when` only. The message must be read from v2 |
+| Body | not in the payload | fetched separately (S1 bodies) |
+| Self marker | `event.selfGenerated` | **`false` even for the app's own REST writes and restores** (all 15 events). Not usable to recognise the app's writes |
+| Agent marker | none observed, but **no agent write was ever recorded** (the MCP tool is read-only and owner step 5 was skipped) | an editor publish by the owner (v7, v8 of 4423681) has the same `updateTrigger: "edit_page"` and the same payload keys as the app's REST PUT; only the account differs. So an agent writing as a user through REST would presumably look like that user in the editor [inferred; not observed] |
+| Delivery delay | `eventCreatedDate` vs write time | 1-3 s once running |
+
+Owner editor edits on 4423681 (the owner's account, accountType `atlassian`):
+
+| Step | Version | Event | Notes |
+|---|---|---|---|
+| 1a, publish with no content change, ~05:22:30 | 7 | `updated:page`, `edit_page`, eventCreatedDate 05:22:27.253 (2.8 s before the log line) | **A publish without changes still makes a new version and an event.** Body text length 146 before and after (only lengths were logged). The handler must score it as no change and ignore it |
+| 1b, publish with one added sentence, ~05:22:55 | 8 | `updated:page`, `edit_page` | text 146 -> 179 |
+| 3, byline as-user restore, 05:23:19 | 9 | `updated:page`, `revert`, `version.by` = the owner | v2 message "Restored by Edit Guard (spike)"; the loop guard skipped it |
+
+Restricted page (owner step 4): after the owner restricted "EG Spike restricted" (4292913) to himself alone and published an edit at ~05:24:40, **no event reached the app at all** (no `spike-event` between 05:23:22 and 05:37:23). See S2 for the restore side.
+
+Events lost right after install: none of the 8 writes made between 05:10:48 and 05:11:02 UTC (about one to two minutes after `forge install`) produced an event, then and later; every write from 05:12:14 on did. Likely subscription propagation after install [inferred from timing; not documented]. Consequence: the install guide tells people to wait a couple of minutes before testing, and the same may apply after `forge install --upgrade`.
+
+Live docs:
+- `POST /wiki/api/v2/pages` with `"subtype": "live"` in the body creates a live doc (`subtype: "live"` in the response). `?subtype=live` as a query parameter is ignored and makes an ordinary page.
+- Creation fired `avi:confluence:initialized:page` and `avi:confluence:started:page` (both version 1, `content.subtype: "live"`), not `created:page`.
+- REST PUT edits on the live doc made numbered versions (2, 3) and fired `avi:confluence:updated:page` with `updateTrigger: "edit_page"`; a v1 restore worked (version 4, `"revert"`).
+- Editor sessions (owner step 2): typing at 05:25:28 and leaving at 05:26:34 made **no** version of its own. Emptying the doc at 05:26:50 produced version 5, message "Autosaved", by the owner, created 05:27:21.757 (about 30 s after the edit). Its event was `avi:confluence:snapshotted:page` with `updateTrigger: "snapshot_live_page"`, `content.subtype: "live"`, and **eventCreatedDate 05:37:21.431, ten minutes after the version**. No `updated:page` fired for it. The trigger read v5 (text 0) and v4 (text 242) as the app, so the wipe was visible to the scorer.
+- `published:page` was not seen (nobody published a live doc).
+- Consequence: editor edits in live docs are caught, but about 10 minutes late, and only the autosave snapshots are seen (intermediate typing can be folded into one version). By then someone may have edited again, so the spec's rule "restore only when the damaged version is still the latest" matters most here.
+
+## S1 bodies
+
+Working call: `GET /wiki/api/v2/pages/{id}?version={n}&body-format=storage` as the app, HTTP 200, from the trigger, for both the current and the previous version, on every event. Response keys: `id, status, title, spaceId, parentId, parentType, position, authorId, ownerId, lastOwnerId, createdAt, version, body, _links`. `version` = `{number, message, minorEdit, authorId, createdAt, ncsStepVersion}`; `body.storage` = `{representation: "storage", value}`. An older version has `status: "historical"`. Unknown version: HTTP 404 `{"errors":[{"status":404,"code":"NOT_FOUND","title":"Cannot find version [99] for page with id [4423681]"}]}`. Sample: `test/fixtures/live/page-v2-version.json`.
+
+The v1 fallback `GET /wiki/rest/api/content/{id}?status=historical&version=n&expand=body.storage,version` is **gone**: HTTP 410, "This deprecated endpoint has been removed." Use v2 only.
+
+`GET /wiki/api/v2/pages/{id}/versions` lists numbers, messages and authors but no body.
+
+## S2 restore
+
+`POST /wiki/rest/api/content/{id}/version` with `{"operationKey":"restore","params":{"versionNumber":N,"message":"Restored by Edit Guard (spike)","restoreTitle":false}}`:
+
+| Case | Identity | Result |
+|---|---|---|
+| App-created page 4423681, v5 -> restore v3 | asApp | HTTP 200, new version 6, `by.accountType: "app"`, message kept, body = v3 (226 chars of storage) |
+| From the trigger: page 4456449 wiped (v4), trigger restored v3 | asApp | HTTP 200, new version 5 about 3-4 s after the wipe write. One restore only |
+| Page the owner created, 4260003 (owner's personal space): app appended a line (v2), restored v1 (v3) | asApp | HTTP 200; v3 storage is byte-identical to v1 (sha256 prefix `19734ede47870055` both) |
+| Live doc 4587535, restore v1 | asApp | HTTP 200, version 4 |
+| Restricted page | asApp | **App-side read failed; app restore not attempted.** The app cannot set a restriction that excludes itself (`PUT .../restriction`: 400 "Provided ContentRestrictions evicts current user (you)"). When the owner restricted 4292913 to himself alone in the Share dialog (removing "Edit Guard - Can edit", which was there because the app created the page), the app got no event for his edit and its app-side read failed: the byline's guard threw "page 4292913 is not in space EGSPIKE" (it reads the page as the app and got no page back), `forge logs` 05:24:58 |
+| Restricted page, as the clicking user | asUser | **Unverified.** The spike's app-side guard threw before the as-user restore ran, so whether a user who can see the page can restore it through the app was never tested |
+| Page 4423681 v8 -> restore v7, byline button | asUser | HTTP 200, new version 9, `by.accountType: "atlassian"` (the clicking owner), message "Restored by Edit Guard (spike)", 05:23:19. The as-user restore on the restricted page was not reached because the app-side guard runs first |
+
+Response shape: top-level `number` (the new version), `message`, `by` (full user, `accountType`), `when`, `content`, plus `ncsStepVersion`, `confRev`. Matches what Task 3's `restoreVersion` reads. Sample: `test/fixtures/live/restore-v1.json`.
+
+## S3 loop guard
+
+- Every restore fires `avi:confluence:updated:page` with `updateTrigger: "revert"`, the app as `version.by`, and **no message in the payload**. The trigger reads the message from v2 (`version.message` = "Restored by Edit Guard (spike)").
+- Real loop test: restored the auto-restore page to its **empty** version as the app (v6, empty body, previous version full). That is exactly the shape that triggers an auto-restore. The trigger logged `[spike-loop-guard] skipped own restore {"pageId":"4456449","version":6,...}` and made no second restore (one `spike:auto-restore` record in total). The guard also skipped the app's own restores on 4423681 v6, 4292913 v3, 4260003 v3, 4456449 v5 and 4587535 v4 (`forge logs`).
+- The as-user restore (v9 of 4423681, author = owner) also carried the message, and the guard skipped it (`[spike-loop-guard]` at 05:23:22). An author-based guard would have missed it.
+- `selfGenerated` is `false` for app writes (S1), so `ignoreSelf: true` probably would not drop them either [not tested; inferred]. Do not rely on it.
+
+## Task 3 live checks
+
+| Task 3 assumption (from docs) | Live result | Change needed |
+|---|---|---|
+| v2 page-at-version shape: `spaceId`, `title`, `version.{number,message,authorId}`, `body.storage.value` | matches; extra fields `ncsStepVersion`, `status: "historical"` | none. Two tests added in `test/client.test.ts` parse the recorded responses (`test/fixtures/live/`) |
+| v1 restore returns a `Version` with top-level `number` = the new version | matches (6 after restoring v3 over v5) | none |
+| KVS `query()` order ascending by key | keys written `m,b,10,z,a,2,k` came back `10,2,a,b,k,m,z`, the same in one page and in pages of 2 (cursor) | none; byte-wise ascending, so the inverted-timestamp space key gives newest first |
+| `kvs.set(..., {keyPolicy: 'FAIL_IF_EXISTS'})` refuses a second write | throws `ForgeKvsError`, `code: "KEY_CONFLICT"`, message "Provided key already exists and cannot be overwritten"; stored value stays the first | none (`put` re-reads on any error). Task 4 may test `code === 'KEY_CONFLICT'` to skip the re-read |
+| v1 content GET as a fallback for old bodies | HTTP 410, removed | none in code (Task 3 uses v2 only); the plan's fallback no longer exists |
+
+The fixtures in `test/fixtures/api/` keep their hand-written values; their `_comment` now says the shape was checked live.
+
+## S4 MCP
+
+Deployed: action `get-page` (`actionVerb: GET`, input `pageId`, reads the page as the calling user) in `rovo:mcp` module `edit-guard-mcp`. **Passed**: at 05:39:34 UTC Claude Code listed one tool, `mcp__edit-guard__get-page_development`, and calling it on 4423681 returned `{"title":"EG Spike page","version":9,"storage":"<h2 ...>Runbook</h2>..."}`; the function logged the call at 05:39:41 as the owner's account.
+
+Steps a judge repeats (as done on the demo site):
+1. Rovo active on the org (admin overview shows Rovo settings and credits).
+2. https://admin.atlassian.com > the site > Connected apps (`/s/<siteId>/user-connected-apps`) > Edit Guard > TOOLS, "Expose tools to MCP-compatible apps": was **Disabled** by default; "Enable tools", confirm. One app-wide switch, not per tool. A development install shows "DEV" and notes "Enable app sharing to see all details".
+3. `claude mcp add --transport http edit-guard https://mcp.atlassian.com/forge/a95af27b-5167-48a3-ad26-367b4a3f5107` (registers in local scope, this project folder only; add `--scope user` to use it everywhere).
+4. `claude mcp login edit-guard` (or `/mcp` in a session): browser consent "Claude Code is requesting access to Edit Guard", pick the site, permissions "Read, Write, and Search". `claude mcp get edit-guard` then shows Connected. `--no-browser` cannot finish in a non-interactive shell.
+5. Ask for the tool. Its name carries the **environment suffix**: `get-page_development` here. A production install will give a different name (presumably no suffix or `_production` [unverified]). The install guide and any prompt or doc that names a tool must use the production name, checked after the production deploy.
+
+Security note: the action payload contains `contextToken` next to the inputs. The spike logged the whole payload once (05:39:41, token expired since); the handler now logs only the page id and the account id. Real actions must never log the raw payload.
+
+## Owner steps
+
+Done 2026-11-30, 05:22-05:39 UTC (results file above). Step 5 (edit through Atlassian's MCP server) skipped as optional.
+
+## Decisions
+
+(a) **Auto-restore: kept.** The app can restore as itself from the trigger (S2): on app-created pages, on a page the owner created, and on a live doc, within about 4 s of the damaging write, with the body byte-identical to the restored version. Pages restricted so the app cannot see them give no event and no read, so they are outside the safety net (product limit below). The one-click restore as the user works (S2) and stays as the manual path.
+
+(b) **Loop-guard key: the version message** (spec default), read from v2 `version.message` for `content.version.number`, prefix "Restored by Edit Guard". Not the author: the app account also authors non-restore writes, and the as-user restore (v9) carried the user as author yet was correctly skipped by message. Not `selfGenerated` (always false) and not `updateTrigger: "revert"` alone (a person's manual restore is also a revert [assumption]). Proven by the restore-to-empty test in S3.
+
+(c) **MCP: kept.** The `rovo:mcp` tool was called from Claude Code on the demo site on day 1 (S4). Tool names carry the environment suffix (`_development`); the install guide, the video script and any tool-name references must use the production name after the production deploy.
+
+(d) **Live docs: in.** API edits make numbered versions and fire `updated:page` within seconds. Editor edits make "Autosaved" versions about 30 s after the edit and fire `avi:confluence:snapshotted:page` (`snapshot_live_page`) about 10 minutes after that. The main trigger subscribes to `avi:confluence:updated:page` and `avi:confluence:snapshotted:page`, and treats `initialized`/`started` as creation. The install guide says editor damage in live docs is caught after about 10 minutes.
+
+## Task 4 check
+
+Run 2026-11-30 in a signed-in browser as the owner against development 3.2.0 (trigger `page-edits`, handler `onPageEvent`). Times are UTC; log lines from `npx forge logs -e development`.
+
+| Step | Page history | Log line |
+|---|---|---|
+| Wipe: select all, delete, publish, empty message | v10 by the owner, 05:55:27.939 | 05:55:32.272 `{"pageId":"4423681","version":10,"level":"wipe","action":"auto-restored"}` |
+| Auto-restore | v11 by "Edit Guard", 05:55:31.839 (3.9 s after the wipe), message `Restored by Edit Guard (edit 10 removed 100% of text, 1 table, 1 heading)` | same invocation, 05:55:34.312 `{"action":"spike-cleanup","deleted":40,"done":true}` |
+| Loop guard on the app's own restore (Review Focus 3) | no further version | 05:55:35.748 `{"pageId":"4423681","version":11,"level":"ignore","action":"own-restore"}` |
+| Small edit: one word appended | v12 by the owner, 05:56:05.852; still the latest 10 s later | 05:56:08.949 `{"pageId":"4423681","version":12,"level":"ignore","action":"ignored"}` |
+| Second wipe, after the race fix | v13 wipe 06:06:11.322, v14 by "Edit Guard" 06:06:15.991 (4.7 s after the wipe) | `auto-restored`, then `own-restore`, no error. Confirmed the KVS claim (`FAIL_IF_EXISTS` with a TTL) works live |
+
+No `"action":"error"` lines. Page: "EG Spike page" (4423681). The one-off spike cleanup deleted 40 `spike:*` keys on the first event and set `cleanup:spike-v1`; no cleanup line followed on later events. Not exercised live: auto-restore off, `changed-since`, retries, redelivery (covered by `test/on-update.test.ts`).
+
+## Task 5 check
+
+Run 2026-11-30 in a signed-in browser as the owner against development 3.4.0, page "EG Spike page" (4423681). Times are UTC; log lines from `npx forge logs -e development`. Every step behaved as the resolver tests say; no error lines in the logs (last 20 min).
+
+| Step | What the UI showed | Page history / log |
+|---|---|---|
+| 1. Byline on open | Title "Restored automatically" (Confluence appends "(Development)"). Panel: green "Restored automatically" box naming edit 13, the editor as a display name, what was lost, removed text, Keep the edit instead / Compare versions | none |
+| 2. Flag edit (two paragraphs deleted) | Title "Edit Guard: 1 risky edit"; card "Removed 87% of text", "Needs review", "Edit 15 by <owner's display name>, just now", removed text, Restore / Dismiss | v15 06:23:34 |
+| 3. Restore (byline) | "Restored. The page is back to how it was before edit 15. Reload the page to see it." and Reload page | v16 06:24:12 by the owner, "Restored by Edit Guard (edit 15 removed 87% of text)"; `manual-restore` restored, v16 `own-restore` |
+| 4. Space page (Space apps > Edit Guard) | Heading and explainer; table newest first with page link and edit number, editor (avatar and name), when, what was lost with excerpt, status, actions; edits 15 (Restored), 13 and 10 (Restored automatically) with Keep the edit instead; settings: toggle on, Normal, Save disabled | none |
+| 5. Keep on edit 15 (after a manual restore) | "Edit 15 is back on the page. Reload the page to see it."; row "Edit kept" | v17 06:24:54 "Restored by Edit Guard (kept edit 15 on request)"; `keep-edit` kept, v17 `own-restore`, no new incident |
+| 6. Keep on edit 13 (page changed since its restore) | "The page has changed since Edit Guard restored it, so the edit was not put back. Use the page history if you still want it." | no new version; `keep-edit` changed-since |
+| 7. Flag edit, then a one-word edit, then Restore; then Dismiss | "The page has changed since this edit, so Edit Guard did not restore it." Card switched to "Changed since" with the note box, Compare versions / Dismiss. Dismiss: "Dismissed. The page stays as it is." | v22 flagged, v23 ignored, no restore version; `manual-restore` changed-since, `dismiss` dismissed |
+| 8. Settings (off + Strict, then back) | "Settings saved." both times; values persisted across a reload | `settings` saved twice |
+| 9. Wipe, auto-restore, Keep at once | Text back, "Restored automatically"; Keep clicked immediately: "Edit 18 is back on the page." (not busy) | wipe v18 06:26:26.032, auto-restore v19 by Edit Guard 06:26:28.459 (2.4 s), v20 06:26:57 "Restored by Edit Guard (kept edit 18 on request)", no further restore |
+| 10. Cleanup | full text restored by the owner via REST from v16 | v21 ~06:27, logged `ignored` |
+
+Verified live by this run (were assumptions in Task 5):
+- **Byline title function**: `dynamicProperties` receives the page id at `payload.extension.content.id`; the title changed with the page's incidents (steps 1, 2, 3).
+- **Space page context**: the resolver found the space from the `confluence:spacePage` context (the list and settings loaded for EGSPIKE, step 4).
+- **Compare URL**: `/wiki/pages/diffpagesbyversion.action?pageId=4423681&selectedPageVersions=12&selectedPageVersions=13` redirects to the version-history compare view of v12 and v13. (The Browser pane blocked the new-tab popup; the URL was opened directly.)
+- **UI Kit `User` component** shows the display name and avatar with the current scopes (no `read:confluence-user`).
+- **Space admin check**: `GET /wiki/api/v2/spaces/{id}/operations` as the user lists `administer` on `space` for the owner (space admin); saving passed both times. A non-admin refusal was not exercised live (needs a second user; covered by `test/resolvers.test.ts`).
+- **Claim release**: Keep right after an auto-restore (step 9, about 30 s later) was not refused as busy.
+
+Copy fix after the run (3.5.0): the auto-restore sentence read "put back version 12 16 min ago". It now reads "Edit 13 by <name>, 16 min ago, removed .... Edit Guard put back version 12, so nothing was lost." (`src/ui/copy.ts`, `test/copy.test.ts`).
+
+Still unverified: an as-user restore on a page restricted away from the app (such a page produces no event, so it never has an incident to act on).
+
+## Task 6 check
+
+Run 2026-11-30 from Claude Code as the MCP client (`claude -p ... --allowedTools mcp__edit-guard`, non-interactive) against development 4.0.0 (4.1.0 and 4.2.0 for the last two rows), page "EG Spike page" (4423681). Times are UTC; log lines from `npx forge logs -e development`.
+
+Tool names Claude Code listed: `mcp__edit-guard__get-page_development`, `mcp__edit-guard__safe-update-page_development`, `mcp__edit-guard__list-flagged-edits_development`, `mcp__edit-guard__restore-page_development`.
+
+| Step | Tool result | Page history / log |
+|---|---|---|
+| (a) get-page | `{"title":"EG Spike page","spaceId":"4292621","version":23,"truncated":false,...}` | 06:54:01 `mcp-get-page` ok |
+| (b) ordinary edit: one paragraph appended, baseVersion 23 | `{"status":"written","version":24}` | 06:54:36 `mcp-safe-update` written, level ignore, `caller: known`; 06:54:40 v24 `ignored` |
+| (c) wipe (`<p></p>`), no confirmation | `{"status":"refused","level":"wipe","lost":{"images":0,"tables":1,"macros":0,"headings":1,"links":0},"textRemovedRatio":1,"excerpt":"...","summary":"100% of text, 1 table, 1 heading","hint":"... confirm_destructive: true and a reason ..."}` | 06:55:01 `mcp-safe-update` refused; no new version |
+| (d) same wipe, `confirm_destructive: true`, reason "Task 6 check: clearing the spike page on purpose." | `{"status":"written","version":25}` | 06:55:26 `mcp-safe-update` written, level wipe; 06:55:29 v25 trigger `duplicate` (the tool recorded first); no restore |
+| Not auto-restored | get-page at 06:55:40 and 06:58:52: still v25, body `<p />` | no `auto-restored` line |
+| Review list | list-flagged-edits (EGSPIKE): incident `4423681:25`, status open, `agentReason` as given. The space page (Space apps > Edit Guard) showed the row once with "AI agent's reason: ..." | 4.0.0 listed the incident twice (the tool's and the trigger's `at` differ, so the losing put wrote a second index key); fixed in 4.1.0 (index the stored record, dedupe lists), listed once after |
+| restore-page `4423681:25` | `{"status":"restored","message":"Restored. The page is back to how it was before edit 25. ...","restoredVersion":26}`; get-page v26 has the pre-wipe body | 06:59:02 `manual-restore` restored; 06:59:05 v26 `own-restore` |
+
+Verified live by this run (were assumptions): the action context carries `principal.accountId` (logged as `caller: known`); the v2 PUT as the user with `version.number = baseVersion + 1` writes the next version; removing a scope did not require re-authenticating the MCP connection. Not exercised live: the trigger-first order of a confirmed write (unit-tested both orders in `test/actions.test.ts` and `test/on-update.test.ts`), a 409 from a stale PUT (the v2 spec documents 409 only for spaces that need approval; the tool re-reads the version to tell conflict from refusal), truncation of a body over 200,000 characters.
+
+## Product limits (for the install guide)
+
+- **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them (Confluence lists "Edit Guard - Can edit" in the Share dialog for pages the app created; for other restricted pages it is presumably absent unless added [assumption, not tested]), observed: the app gets **no event** for edits, and an **app-side read of the page fails**. A manual one-click restore as the user (who can see the page) is **unverified**: the spike's app-side guard threw before it ran. Fix for the user: add Edit Guard to the page's restrictions. Owner step 4; S1 and S2.
+- **An edit can still go unrecorded if Confluence or KVS stays down for minutes.** The trigger retries within 10 s, then asks Forge to redeliver the event up to four times over about 7.5 minutes (30, 60, 120, 240 s). If every attempt fails, the edit is not recorded and one `error` line is logged with `retryCount: 4`. An error after the incident is recorded is not redelivered; the incident stays open for a person.
+- **Live docs edited in the editor are checked about 10 minutes late**, and only at autosave snapshots (S1 live docs).
+- **Right after install (and probably after an upgrade), wait a couple of minutes**: events for writes in the first one to two minutes were never delivered (S1).
+- **The agent gate judges damage, not intent.** `safe-update-page` scores what a change removes, the same way the trigger does. Three cases pass by design:
+  - Replacing text with the same amount of other text scores as no damage, so a rewrite that changes the meaning is written.
+  - Several smaller edits that each remove less than the threshold are not refused, even when together they remove most of the page.
+  - An agent can set `confirm_destructive` with a reason without being refused first. The write still goes through only with a reason, is recorded with that reason, and shows in the space review list (and the page panel) for a person to restore.
+- **The MCP tools need an org admin** to enable "Expose tools to MCP-compatible apps" on the app in admin.atlassian.com (off by default), and Rovo active (S4).
+
+## Carry-over for later tasks
+
+- Task 4: `String(event.content.space.id)`; `Incident.at` from `event.eventCreatedDate`; skip own restores by message; ignore `selfGenerated`; subscribe to `snapshotted:page` too; a no-change publish (S1, v7) is a new version and must score as no change.
+- Task 4: **no agent marker observed; the design must not rely on one** (spec: judge the damage, never the author). No agent write was recorded in the spikes.
+- Task 5: resolvers must not depend on an app-side read before an as-user restore (on a page restricted away from the app, that read fails and would block a restore the user may be allowed to make). Read and restore as the user, and check the as-user restore on a restricted page live.
+- Actions: never log the raw payload (it carries `contextToken`).
+- The judged build should be deployed to production, not development.
+
+## Spike leftovers to clean
+
+Do these when the real modules land (Task 4 onwards), before the demo:
+1. Done: the spike modules and code are gone (byline and resolver in Task 5, trigger in Task 4, `spikeGetPage` replaced by the real MCP tools in Task 6).
+2. Done: the `spike:*` KVS keys. The Task 4 handler's one-off cleanup deleted 40 keys on 2026-11-30 at 05:55 UTC (Task 4 check); the cleanup code was removed in Task 4 fix round 1. Its flag key `cleanup:spike-v1` (a timestamp, no user data) stays in KVS; nothing reads it. `forge logs` for the development environment hold expired context tokens from the spike (05:10-05:17 events, the 05:39:41 get-page call) and can hold user identifiers; they cannot be deleted by the app and age out. Never paste development logs into tracked files or tickets.
+3. Delete or archive the space "Edit Guard spike" (`EGSPIKE`, id 4292621) with its pages, including "EG Spike restricted", which is now restricted to the owner alone (the app was removed from it). If the space is kept for the demo, either delete that page or add Edit Guard back to its restrictions, so it does not show as an unprotected page.
+4. The round-trip on the owner's page "Getting started in Confluence from Jira" (4260003) left two extra versions (app edit v2, restore v3) in its history; content is identical to v1. Nothing to do unless the history matters for the demo.
+5. Done in Task 6: `read:confluence-content.all` dropped (major version 4); every remaining scope has a caller (see "What is deployed now").
+6. The `edit-guard` MCP server registered in the owner's local Claude Code config for this project: `claude mcp remove edit-guard -s local` after the demo, or keep it for the video.
+7. Done in Task 4: the trigger subscribes to `updated:page` and `snapshotted:page` only (`created`, `initialized`, `started`, `published` dropped).
+8. The development install on the test site: deploy to production and install the production version before judging (tool names then lose the `_development` suffix; re-check S4 there).

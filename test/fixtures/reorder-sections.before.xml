@@ -1,0 +1,15 @@
+<h1>Welcome to the Design Team</h1>
+<p>This page walks new designers through their first week. Read it top to bottom on your first day and ask your onboarding buddy if anything is unclear.</p>
+<h2>Your first week</h2>
+<ac:image ac:align="center" ac:width="680"><ri:attachment ri:filename="first-week-schedule.png" /></ac:image>
+<p>Monday is for accounts and equipment. On Tuesday you will join the design critique and meet the product managers you will be working with. By Friday you should have shipped one small change to the component library.</p>
+<h2>Tools and access</h2>
+<table data-layout="default"><tbody>
+<tr><th><p>Tool</p></th><th><p>What it is for</p></th><th><p>Who grants access</p></th></tr>
+<tr><td><p>Figma</p></td><td><p>Design files and the shared component library.</p></td><td><p>Design operations</p></td></tr>
+<tr><td><p>Jira</p></td><td><p>Tracking design tasks and bugs.</p></td><td><p>Your team lead</p></td></tr>
+<tr><td><p>Confluence</p></td><td><p>Specs, research notes and meeting records.</p></td><td><p>Automatic on day one</p></td></tr>
+</tbody></table>
+<h2>People to meet</h2>
+<p>Your onboarding buddy is listed in your welcome email. Also book coffee with the research lead and with one engineer from your squad. See <ac:link><ri:page ri:content-title="Team Directory" /></ac:link> for names.</p>
+<ac:image ac:align="center" ac:width="500"><ri:attachment ri:filename="team-photo.jpg" /></ac:image>

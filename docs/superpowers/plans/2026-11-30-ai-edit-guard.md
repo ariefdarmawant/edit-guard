@@ -1,7 +1,5 @@
 # AI-Edit Guard Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** A Forge app for Confluence Cloud that flags damaging page edits from any source, restores the previous version in one click (automatically for wipes), and gives AI agents MCP tools that refuse destructive writes unless the agent confirms with a logged reason.
 
 **Architecture:** A pure damage scorer compares two storage-format bodies. A Forge event trigger runs it on every page update and live-doc snapshot, records incidents in Forge KVS, and restores wipes through the Confluence version API. UI Kit modules (page byline, space page) show incidents and offer restore; `action` functions exposed through `rovo:mcp` give agents safe read and write tools over the same core.
@@ -83,7 +81,7 @@
   - `type Level = 'ignore' | 'flag' | 'wipe'`
   - `type DamageReport = { level: Level; textRemovedRatio: number; lost: Omit<StorageStats, 'textChars'>; excerpt: string }` (`lost` counts only decreases; `excerpt` is up to 200 chars of the largest removed text run)
   - `scoreEdit(before: string, after: string, sensitivity: 'normal' | 'strict'): DamageReport`
-- Initial thresholds (the builder may tune them, but every named test below must keep passing): `wipe` when `before.textChars >= 40` and after has under 2% of the text and no images or tables left. `flag` (normal) when `textRemovedRatio >= 0.5`, or any table or image is lost together with at least 25% of text, or 3 or more structural elements are lost in total. Strict lowers 0.5 to 0.3 and 3 to 2.
+- Initial thresholds (the builder may tune them, but every named test below must keep passing): `wipe` when `before.textChars >= 40` and after has under 10% of the text (90% or more removed) and no images or tables left. `flag` (normal) when `textRemovedRatio >= 0.5`, or any table or image is lost together with at least 25% of text, or 3 or more structural elements are lost in total. Strict lowers 0.5 to 0.3 and 3 to 2.
 
 - [ ] **Step 1: Write the failing tests** in `test/score.test.ts` over fixtures: `typo-fix`, `section-rewrite`, `reorder-sections`, `add-content` give `ignore`; `half-deleted`, `table-and-image-removed` give `flag`; `body-emptied` (after = `<p />`, the community-thread failure), `ninety-five-percent-removed` give `wipe`; `section-rewrite` under `strict` still gives `ignore`; `forty-percent-removed` is `ignore` under normal and `flag` under strict; `storageStats` on `macros-heavy` counts macros without throwing on unknown macro names; malformed storage (unclosed tags) does not throw; a generated 4.5 MB body scores in under 2 s (Review Focus 5); `excerpt` of `half-deleted` contains its removed paragraph.
 - [ ] **Step 2: Run** `npx vitest run test/score.test.ts`. Expected: FAIL (modules not found).
@@ -153,10 +151,11 @@
 
 **Files:**
 - Create: `src/mcp/actions.ts`, `test/actions.test.ts`
-- Modify: `manifest.yml` (four `action` modules and the `rovo:mcp` module listing them, `app.rovo` metadata; or, if Task 1 switched to Rovo, a `rovo:agent` with the same four actions)
+- Modify: `src/confluence/client.ts`, `test/client.test.ts`, `manifest.yml` (four `action` modules and the `rovo:mcp` module listing them, `app.rovo` metadata; or, if Task 1 switched to Rovo, a `rovo:agent` with the same four actions)
 
 **Interfaces:**
 - Consumes: client, `scoreEdit`, `IncidentStore`, `restoreIfLatest`.
+- Adds to `src/confluence/client.ts`: `updatePage(pageId: string, storage: string, baseVersion: number, message: string, as: 'user'): Promise<{ newVersion: number }>` (v2 `PUT /wiki/api/v2/pages/{id}` with version `baseVersion + 1`; a 409 becomes a `Conflict` error).
 - Produces action functions (inputs as the action schema; results are JSON the agent reads):
   - `get_page({ pageId })` returns `{ title, version, storage }`
   - `safe_update_page({ pageId, storage, baseVersion, confirm_destructive?, reason? })` returns `{ status: 'written', version } | { status: 'refused', level, lost, textRemovedRatio, excerpt, hint } | { status: 'conflict', currentVersion }`
@@ -178,7 +177,7 @@
 **Interfaces:**
 - Consumes: everything above; Task 1's recorded admin and client steps for MCP.
 
-- [ ] **Step 1: Seed script.** `scripts/seed-demo.ts` creates a space "Edit Guard demo" with four realistic pages (runbook, API reference with a table and code macro, onboarding with images, release notes), using the owner's own credentials from environment variables he sets; it never prints them. Run it once against a fresh demo site. Expected: four pages exist.
+- [ ] **Step 1: Seed script.** `scripts/seed-demo.ts` creates a space "Edit Guard demo" with four realistic pages (runbook, API reference with a table and code macro, onboarding with images, release notes), using the owner's own credentials from environment variables he sets; it never prints them. The owner runs it (agents never handle his API token). Expected: four pages exist.
 - [ ] **Step 2: Install guide** for judges: install link, the 3-minute sample scenario (edit a seeded page to wipe it, watch it restore, flag a half deletion, restore from the review list), the optional MCP section with every step from Task 1, and known limits (published pages and live docs per Task 1, no Jira).
 - [ ] **Step 3: Clean-site check.** On a second fresh demo site, follow only the guide. Expected: every step works as written; fix the guide where it does not.
 - [ ] **Step 4: README, Devpost text and video script** (under 5 minutes: the problem with the community-thread example, the wipe and auto-restore, the review list, the agent refused then confirming, how it works, "Runs on Atlassian"). Category: Apps for Software Teams; bonus: Best app with Atlassian MCP (or Best Rovo agents if Task 1 switched).

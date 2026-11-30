@@ -1,0 +1,11 @@
+{
+  "_comment": "Hand-written from the Confluence REST v1 docs (swagger.v3.json, restoreContentVersion returns Version), NOT recorded from a live site. Shape checked live in Task 1 (matches; see test/fixtures/live and docs/spikes.md); values here stay hand-written.",
+  "by": {
+    "type": "known",
+    "accountId": "acct-restorer"
+  },
+  "when": "2026-11-29T10:20:00.000Z",
+  "message": "Edit Guard: restored v3",
+  "number": 5,
+  "minorEdit": false
+}

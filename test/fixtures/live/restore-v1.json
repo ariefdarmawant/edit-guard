@@ -1,0 +1,79 @@
+{
+ "_comment": "Recorded live on a development Confluence site (host replaced with example.atlassian.net), 2026-11-30, by the Task 1 spike (docs/spikes.md). contextToken removed. POST /wiki/rest/api/content/{id}/version (restore), asApp, HTTP 200.",
+ "by": {
+  "type": "known",
+  "accountId": "712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6",
+  "accountType": "app",
+  "publicName": "Edit Guard",
+  "profilePicture": {
+   "path": "/wiki/aa-avatar/712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6",
+   "width": 48,
+   "height": 48,
+   "isDefault": false
+  },
+  "displayName": "Edit Guard",
+  "isExternalCollaborator": false,
+  "isGuest": false,
+  "accountStatus": "active",
+  "_expandable": {
+   "operations": "",
+   "personalSpace": ""
+  },
+  "_links": {
+   "self": "https://example.atlassian.net/wiki/rest/api/user?accountId=712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6"
+  }
+ },
+ "when": "2026-11-30T05:12:14.981Z",
+ "friendlyWhen": "just a moment ago",
+ "message": "Restored by Edit Guard (spike)",
+ "number": 6,
+ "minorEdit": false,
+ "ncsStepVersion": "12",
+ "ncsStepVersionSource": "ncs-ack",
+ "confRev": "confluence$content$4423681.14",
+ "contentTypeModified": false,
+ "content": {
+  "id": "4423681",
+  "type": "page",
+  "ari": "ari:cloud:confluence:3d758b36-71a8-45d6-a855-6073cdde6414:page/4423681",
+  "base64EncodedAri": "YXJpOmNsb3VkOmNvbmZsdWVuY2U6M2Q3NThiMzYtNzFhOC00NWQ2LWE4NTUtNjA3M2NkZGU2NDE0OmNvbnRlbnQvNDQyMzY4MQ==",
+  "status": "current",
+  "title": "EG Spike page",
+  "macroRenderedOutput": {},
+  "extensions": {
+   "position": 247
+  },
+  "_expandable": {
+   "container": "/rest/api/space/EGSPIKE",
+   "metadata": "",
+   "restrictions": "/rest/api/content/4423681/restriction/byOperation",
+   "history": "/rest/api/content/4423681/history",
+   "body": "",
+   "version": "",
+   "descendants": "/rest/api/content/4423681/descendant",
+   "space": "/rest/api/space/EGSPIKE",
+   "childTypes": "",
+   "schedulePublishInfo": "",
+   "operations": "",
+   "schedulePublishDate": "",
+   "children": "/rest/api/content/4423681/child",
+   "ancestors": "",
+   "draftVersion": ""
+  },
+  "_links": {
+   "self": "https://example.atlassian.net/wiki/rest/api/content/4423681",
+   "tinyui": "/x/AYBD",
+   "editui": "/pages/resumedraft.action?draftId=4423681",
+   "webui": "/spaces/EGSPIKE/pages/4423681/EG+Spike+page",
+   "edituiv2": "/spaces/EGSPIKE/pages/edit-v2/4423681"
+  }
+ },
+ "_expandable": {
+  "collaborators": ""
+ },
+ "_links": {
+  "self": "https://example.atlassian.net/wiki/rest/api/content/4423681/version/6",
+  "base": "https://example.atlassian.net/wiki",
+  "context": "/wiki"
+ }
+}

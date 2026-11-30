@@ -1,0 +1,35 @@
+{
+ "_comment": "Recorded live on a development Confluence site (host replaced with example.atlassian.net), 2026-11-30, by the Task 1 spike (docs/spikes.md). contextToken removed. GET /wiki/api/v2/pages/{id}?version=3&body-format=storage, asApp.",
+ "parentType": null,
+ "authorId": "712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6",
+ "parentId": null,
+ "ownerId": "712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6",
+ "lastOwnerId": null,
+ "createdAt": "2026-11-30T05:10:48.544Z",
+ "position": 247,
+ "version": {
+  "number": 3,
+  "message": "spike half edit",
+  "minorEdit": false,
+  "authorId": "712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6",
+  "createdAt": "2026-11-30T05:10:58.033Z",
+  "ncsStepVersion": "5"
+ },
+ "spaceId": "4292621",
+ "body": {
+  "storage": {
+   "representation": "storage",
+   "value": "<h2>Runbook</h2><p>Step one: check the dashboard for error rates above two percent.</p><p>Step two: page the on-call engineer and open an incident channel.</p><table><tbody><tr><th>Service</th><th>Own</th></tr></tbody></table>"
+  }
+ },
+ "status": "historical",
+ "title": "EG Spike page",
+ "id": "4423681",
+ "_links": {
+  "editui": "",
+  "webui": "/pages/viewpage.action?pageId=4128777",
+  "edituiv2": "",
+  "tinyui": "/x/CQA-/",
+  "base": "https://example.atlassian.net/wiki"
+ }
+}

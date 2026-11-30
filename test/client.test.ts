@@ -1,0 +1,296 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import pageFixture from './fixtures/api/page-v2-version.json';
+import restoreFixture from './fixtures/api/restore-v1.json';
+import livePage from './fixtures/live/page-v2-version.json';
+import liveRestore from './fixtures/live/restore-v1.json';
+
+const requestConfluence = vi.fn();
+vi.mock('@forge/api', () => ({
+  route: (strings: TemplateStringsArray, ...params: unknown[]) =>
+    strings.reduce((acc, s, i) => acc + s + (i < params.length ? String(params[i]) : ''), ''),
+  default: {
+    asApp: () => ({ requestConfluence: (...a: unknown[]) => requestConfluence('app', ...a) }),
+    asUser: () => ({ requestConfluence: (...a: unknown[]) => requestConfluence('user', ...a) }),
+  },
+}));
+
+import {
+  Conflict,
+  ConfluenceError,
+  NotFound,
+  NotPermitted,
+  canView,
+  getCurrent,
+  getPageVersion,
+  pageOperations,
+  restoreVersion,
+  spaceIdByKey,
+  spaceOperations,
+  updatePage,
+  viewPage,
+} from '../src/confluence/client';
+
+const res = (status: number, body: unknown = {}, headers: Record<string, string> = {}) => ({
+  status,
+  ok: status >= 200 && status < 300,
+  headers: { get: (n: string) => headers[n.toLowerCase()] ?? null },
+  json: async () => body,
+  text: async () => JSON.stringify(body),
+});
+
+beforeEach(() => requestConfluence.mockReset());
+
+describe('getPageVersion', () => {
+  it('maps the v2 response and asks for the storage body at that version', async () => {
+    requestConfluence.mockResolvedValue(res(200, pageFixture));
+    const v = await getPageVersion('98765', 4, 'app');
+    expect(v).toEqual({
+      pageId: '98765',
+      spaceId: '5551',
+      title: 'Runbook',
+      version: 4,
+      message: 'tidy up',
+      authorId: 'acct-editor',
+      storage: '<p>Step one</p><p>Step two</p>',
+    });
+    const [as, path] = requestConfluence.mock.calls[0];
+    expect(as).toBe('app');
+    expect(String(path)).toBe('/wiki/api/v2/pages/98765?version=4&body-format=storage');
+  });
+
+  it('uses the user identity when asked', async () => {
+    requestConfluence.mockResolvedValue(res(200, pageFixture));
+    await getPageVersion('98765', 4, 'user');
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+  });
+
+  it('defaults a missing version message to an empty string', async () => {
+    const body = { ...pageFixture, version: { ...pageFixture.version, message: undefined } };
+    requestConfluence.mockResolvedValue(res(200, body));
+    expect((await getPageVersion('98765', 4, 'app')).message).toBe('');
+  });
+
+  it('rejects a response without a storage body', async () => {
+    requestConfluence.mockResolvedValue(res(200, { ...pageFixture, body: {} }));
+    await expect(getPageVersion('98765', 4, 'app')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+
+  it('maps 403 to NotPermitted and 404 to NotFound', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    await expect(getPageVersion('1', 1, 'app')).rejects.toBeInstanceOf(NotPermitted);
+    requestConfluence.mockResolvedValueOnce(res(404));
+    await expect(getPageVersion('1', 1, 'app')).rejects.toBeInstanceOf(NotFound);
+  });
+
+  it('wraps other failures in ConfluenceError with the status', async () => {
+    requestConfluence.mockResolvedValue(res(503));
+    await expect(getPageVersion('1', 1, 'app')).rejects.toMatchObject({ status: 503 });
+  });
+});
+
+describe('Retry-After', () => {
+  it('carries Retry-After seconds on a 429 as retryAfterMs', async () => {
+    requestConfluence.mockResolvedValue(res(429, {}, { 'retry-after': '3' }));
+    await expect(getPageVersion('1', 1, 'app')).rejects.toMatchObject({ status: 429, retryAfterMs: 3000 });
+  });
+
+  it('reads the HTTP-date form relative to now', async () => {
+    const at = new Date(Date.now() + 5000).toUTCString();
+    requestConfluence.mockResolvedValue(res(503, {}, { 'retry-after': at }));
+    const err = await getCurrent('1', 'app').catch((e) => e);
+    expect(err.status).toBe(503);
+    expect(err.retryAfterMs).toBeGreaterThan(3000);
+    expect(err.retryAfterMs).toBeLessThanOrEqual(5000);
+  });
+
+  it('leaves retryAfterMs undefined when the header is absent or unreadable', async () => {
+    requestConfluence.mockResolvedValueOnce(res(429));
+    expect((await getCurrent('1', 'app').catch((e) => e)).retryAfterMs).toBeUndefined();
+    requestConfluence.mockResolvedValueOnce(res(429, {}, { 'retry-after': 'soon' }));
+    expect((await getCurrent('1', 'app').catch((e) => e)).retryAfterMs).toBeUndefined();
+  });
+});
+
+describe('getCurrent', () => {
+  it('omits the version parameter', async () => {
+    requestConfluence.mockResolvedValue(res(200, pageFixture));
+    await getCurrent('98765', 'app');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe(
+      '/wiki/api/v2/pages/98765?body-format=storage',
+    );
+  });
+});
+
+describe('restoreVersion', () => {
+  it('posts the v1 restore body and returns the new version number', async () => {
+    requestConfluence.mockResolvedValue(res(200, restoreFixture));
+    const out = await restoreVersion('98765', 3, 'Edit Guard: restored v3', 'app');
+    expect(out).toEqual({ newVersion: 5 });
+    const [as, path, init] = requestConfluence.mock.calls[0];
+    expect(as).toBe('app');
+    expect(String(path)).toBe('/wiki/rest/api/content/98765/version');
+    expect(init.method).toBe('POST');
+    expect(init.headers['Content-Type']).toBe('application/json');
+    expect(JSON.parse(init.body)).toEqual({
+      operationKey: 'restore',
+      params: { versionNumber: 3, message: 'Edit Guard: restored v3', restoreTitle: false },
+    });
+  });
+
+  it('maps 403 to NotPermitted', async () => {
+    requestConfluence.mockResolvedValue(res(403));
+    await expect(restoreVersion('1', 1, 'm', 'user')).rejects.toBeInstanceOf(NotPermitted);
+  });
+
+  it('surfaces a 400 (already current, unknown version) as ConfluenceError', async () => {
+    requestConfluence.mockResolvedValue(res(400));
+    await expect(restoreVersion('1', 1, 'm', 'app')).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('rejects a response without a version number', async () => {
+    requestConfluence.mockResolvedValue(res(200, {}));
+    await expect(restoreVersion('1', 1, 'm', 'app')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+});
+
+describe('updatePage', () => {
+  const updated = { ...pageFixture, version: { ...pageFixture.version, number: 5, authorId: 'acct-agent-user' } };
+
+  it('PUTs the storage body as the user with version baseVersion + 1, keeping the title', async () => {
+    requestConfluence.mockResolvedValue(res(200, updated));
+    const out = await updatePage('98765', '<p>new</p>', 4, 'Edited through Edit Guard', 'user', 'Runbook');
+    expect(out).toEqual({ newVersion: 5, authorId: 'acct-agent-user' });
+    const [as, path, init] = requestConfluence.mock.calls[0];
+    expect(as).toBe('user');
+    expect(String(path)).toBe('/wiki/api/v2/pages/98765');
+    expect(init.method).toBe('PUT');
+    expect(init.headers['Content-Type']).toBe('application/json');
+    expect(JSON.parse(init.body)).toEqual({
+      id: '98765',
+      status: 'current',
+      title: 'Runbook',
+      body: { representation: 'storage', value: '<p>new</p>' },
+      version: { number: 5, message: 'Edited through Edit Guard' },
+    });
+  });
+
+  it('maps 409 to Conflict', async () => {
+    requestConfluence.mockResolvedValue(res(409));
+    const err = await updatePage('1', '<p>x</p>', 1, 'm', 'user', 't').catch((e) => e);
+    expect(err).toBeInstanceOf(Conflict);
+    expect(err).toBeInstanceOf(ConfluenceError);
+    expect(err.status).toBe(409);
+  });
+
+  it('maps 403 to NotPermitted and keeps other statuses', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    await expect(updatePage('1', '', 1, 'm', 'user', 't')).rejects.toBeInstanceOf(NotPermitted);
+    requestConfluence.mockResolvedValueOnce(res(400));
+    await expect(updatePage('1', '', 1, 'm', 'user', 't')).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('rejects a response without a version number', async () => {
+    requestConfluence.mockResolvedValue(res(200, {}));
+    await expect(updatePage('1', '', 1, 'm', 'user', 't')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+});
+
+describe('canView', () => {
+  it('is true on 200 and asks as the user', async () => {
+    requestConfluence.mockResolvedValue(res(200, pageFixture));
+    expect(await canView('98765')).toBe(true);
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/pages/98765');
+  });
+
+  it('is false on 403 and 404', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    expect(await canView('1')).toBe(false);
+    requestConfluence.mockResolvedValueOnce(res(404));
+    expect(await canView('1')).toBe(false);
+  });
+
+  it('throws on other failures instead of guessing', async () => {
+    requestConfluence.mockResolvedValue(res(500));
+    await expect(canView('1')).rejects.toMatchObject({ status: 500 });
+  });
+});
+
+describe('viewPage', () => {
+  it('returns the title and web link, read as the user', async () => {
+    requestConfluence.mockResolvedValue(
+      res(200, { ...pageFixture, _links: { webui: '/spaces/EG/pages/98765/Runbook' } }),
+    );
+    expect(await viewPage('98765')).toEqual({ title: 'Runbook', webui: '/spaces/EG/pages/98765/Runbook' });
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/pages/98765');
+  });
+
+  it('is undefined on 403 and 404, and throws on other failures', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    expect(await viewPage('1')).toBeUndefined();
+    requestConfluence.mockResolvedValueOnce(res(404));
+    expect(await viewPage('1')).toBeUndefined();
+    requestConfluence.mockResolvedValueOnce(res(502));
+    await expect(viewPage('1')).rejects.toMatchObject({ status: 502 });
+  });
+});
+
+describe('pageOperations and spaceOperations', () => {
+  const ops = { operations: [{ operation: 'read', targetType: 'page' }, { operation: 'update', targetType: 'page' }] };
+
+  it('reads the permitted operations of the calling user', async () => {
+    requestConfluence.mockResolvedValue(res(200, ops));
+    expect(await pageOperations('98765')).toEqual(ops.operations);
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/pages/98765/operations');
+
+    requestConfluence.mockResolvedValue(res(200, { operations: [{ operation: 'administer', targetType: 'space' }] }));
+    expect(await spaceOperations('4292621')).toEqual([{ operation: 'administer', targetType: 'space' }]);
+    expect(requestConfluence.mock.calls[1][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[1][1])).toBe('/wiki/api/v2/spaces/4292621/operations');
+  });
+
+  it('is empty when the user cannot see the page or space, and throws on other failures', async () => {
+    requestConfluence.mockResolvedValueOnce(res(404));
+    expect(await pageOperations('1')).toEqual([]);
+    requestConfluence.mockResolvedValueOnce(res(403));
+    expect(await spaceOperations('1')).toEqual([]);
+    requestConfluence.mockResolvedValueOnce(res(500));
+    await expect(spaceOperations('1')).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('ignores a malformed body instead of granting anything', async () => {
+    requestConfluence.mockResolvedValue(res(200, { operations: 'all' }));
+    expect(await pageOperations('1')).toEqual([]);
+  });
+});
+
+describe('spaceIdByKey', () => {
+  it('looks the space up by key as the user', async () => {
+    requestConfluence.mockResolvedValue(res(200, { results: [{ id: '4292621', key: 'EGSPIKE' }] }));
+    expect(await spaceIdByKey('EGSPIKE')).toBe('4292621');
+    expect(requestConfluence.mock.calls[0][0]).toBe('user');
+    expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/spaces?keys=EGSPIKE');
+  });
+
+  it('is undefined when no space matches', async () => {
+    requestConfluence.mockResolvedValue(res(200, { results: [] }));
+    expect(await spaceIdByKey('NOPE')).toBeUndefined();
+  });
+});
+
+describe('live-recorded responses (Task 1 spike)', () => {
+  it('parses a real v2 page-at-version response', async () => {
+    requestConfluence.mockResolvedValue(res(200, livePage));
+    const v = await getPageVersion('4423681', 3, 'app');
+    expect(v).toMatchObject({ pageId: '4423681', spaceId: '4292621', version: 3, message: 'spike half edit' });
+    expect(v.authorId).toBe(livePage.version.authorId);
+    expect(v.storage).toBe(livePage.body.storage.value);
+  });
+
+  it('parses a real v1 restore response', async () => {
+    requestConfluence.mockResolvedValue(res(200, liveRestore));
+    expect(await restoreVersion('4423681', 3, 'Restored by Edit Guard (spike)', 'app')).toEqual({ newVersion: 6 });
+  });
+});

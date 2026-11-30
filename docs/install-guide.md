@@ -1,0 +1,120 @@
+# Edit Guard: install guide and 3-minute scenario
+
+Edit Guard watches every edit to a Confluence Cloud page. When an edit removes most of a page, it flags the edit, and when an edit empties a page it puts the previous version back within seconds. For AI agents it adds MCP tools that refuse a destructive write unless the agent confirms it with a recorded reason.
+
+You need a Confluence Cloud site where you can install apps (site admin). Nothing else: the scenario below works without any AI tool. The MCP part at the end is optional.
+
+## 1. Install
+
+1. Open the install link: `<INSTALL_LINK>`
+2. Pick your Confluence site and accept the permissions. Edit Guard asks to read and write Confluence pages, read spaces, and store its own records. It makes no calls outside Atlassian.
+3. **Wait two minutes before you test.** Page events written in the first one to two minutes after an install were never delivered in our checks, so an edit made straight away may not be seen.
+
+## 2. Create the demo content
+
+The scenario uses a space called "Edit Guard demo" (key `EGDEMO`) with four pages: a payments incident runbook, an Orders API reference, a new engineer onboarding page and release notes.
+
+The account whose token you use needs permission to create spaces on the site. Your own pages work as well. Any page with a few paragraphs behaves the same, except that the "delete half" step below names the runbook sections. If the maintainer has already seeded your site, skip to step 3.
+
+To create the space yourself, get the repository and run its seed script with an API token for your own account. The token stays on your machine and is only sent to your own site. The script uses only Node's built-in modules, so no `npm install` is needed for it.
+
+```
+git clone <REPO_URL> edit-guard
+cd edit-guard
+export ATLASSIAN_SITE=https://your-site.atlassian.net
+export ATLASSIAN_EMAIL=you@example.com
+export ATLASSIAN_API_TOKEN=<token from id.atlassian.com/manage-profile/security/api-tokens>
+node scripts/seed-demo.ts
+```
+
+It needs Node 24 and prints one line per space and page. Running it again skips what exists.
+
+## 3. The 3-minute scenario
+
+### a. Empty a page and watch it come back (about 1 minute)
+
+1. Open the space "Edit Guard demo" and the page "Payments incident runbook".
+2. Click Edit, select everything (Ctrl+A or Cmd+A), press Delete, then click Update.
+3. Wait a few seconds and reload the page. The full text is back. In the recorded checks the restore landed 2.4 to 4.7 seconds after the wipe.
+4. Look at the page byline (next to the author and date). Its title reads "Restored automatically" for 24 hours after an automatic restore. Open it: a green box names the edit, who made it and what was lost.
+5. Open the page history. The wipe is version N, and Edit Guard's restore is version N+1 with a message that starts "Restored by Edit Guard". Nothing was overwritten, so the wipe is still in the history.
+
+### b. Keep the edit instead (about 30 seconds, optional)
+
+If the empty page was what you meant, open the byline panel and click "Keep the edit instead". The page goes back to the version you made, and the edit is marked as kept. The page is now empty again. **Before step c, restore the runbook from page history** (open the page history and restore the version from before your wipe), or the next step has nothing to delete.
+
+### c. Delete half a page and see it flagged (about 1 minute)
+
+1. On "Payments incident runbook", click Edit.
+2. Delete everything from the heading "Mitigation" down to the end of the page. That is a little over half of the text.
+3. Click Update and reload. This time the page is not restored automatically, because it is damage but not a wipe. The byline now reads "Edit Guard: 1 risky edit".
+4. Open it. The panel says how much text and how many headings were removed, shows an excerpt of what was removed, and offers Restore, Compare versions and Dismiss.
+5. Do not click Restore yet.
+
+### d. Restore from the space review list (about 30 seconds)
+
+1. In the space sidebar, open Space apps and choose Edit Guard.
+2. The review list shows the edit: page, edit number, editor, time, what was lost and its status. Edits restored automatically are there too.
+3. Click Restore on the flagged runbook edit. The page returns to how it was before the deletion, as a new version.
+
+The same page has two settings, for space admins only: whether wiped pages are restored automatically (on by default) and the sensitivity. Normal flags an edit that removes half of the text, or three headings, tables, images, macros or links. Strict flags at 30% of the text or two such items. At both levels, an edit that removes every image or every table on a page is flagged too.
+
+## 4. Optional: AI agent tools through MCP
+
+Edit Guard exposes four tools to MCP clients. They run as the person who signs in, so an agent can only touch pages that person can edit.
+
+| Tool | What it does |
+|---|---|
+| `get-page` | Reads a page and returns its title, space id, current version and storage-format body. |
+| `safe-update-page` | Replaces a page body. Needs the version the agent read. A change that removes a lot is refused with what would be lost. |
+| `list-flagged-edits` | Lists flagged edits on pages you can view, with any reason an agent gave. |
+| `restore-page` | Restores the version before a flagged edit, while that edit is still the latest. |
+
+### Admin step (once per site)
+
+Rovo must be active on the organization. A site admin then opens https://admin.atlassian.com, picks the site, goes to Connected apps, opens Edit Guard, chooses the Tools tab, and under "Expose tools to MCP-compatible apps" clicks "Enable tools" and confirms. The setting is off by default and is one switch for all four tools.
+
+### Connect Claude Code
+
+1. Register the server: `claude mcp add --transport http edit-guard https://mcp.atlassian.com/forge/<APP_ID>` (add `--scope user` to use it in every project, not only the current folder).
+2. Start `claude`, run `/mcp`, choose edit-guard and sign in. The browser asks "Claude Code is requesting access to Edit Guard". Pick your site and approve. `claude mcp get edit-guard` should now show Connected.
+3. Ask Claude Code to list its tools. You should see the four tool names above. If it shows them with a suffix, use the names it shows.
+
+### Try it: a refusal, then a confirmed write
+
+Find the page id in the page URL (the number after `/pages/`). Then ask:
+
+1. Use the page "Orders API reference". "Read page `<id>` with get-page, then use safe-update-page to replace the whole body with an empty paragraph." Edit Guard refuses. The reply says what the change would remove (on that page: "100% of text, 1 table, 1 macro, 4 headings") and that the call must be repeated with `confirm_destructive` and a reason. The page is unchanged.
+2. "Do it anyway: the page is being retired. Pass confirm_destructive true and the reason 'Page retired, content moved to the new runbook'." The write goes through.
+3. Open Space apps, Edit Guard. The edit is in the list with the agent's reason. It is not restored automatically, because the agent confirmed it on purpose. Click Restore, or ask the agent to call `restore-page` with the incident id from `list-flagged-edits`.
+
+## 5. Known limits
+
+- **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them, Edit Guard gets no event for edits to it and cannot read it. Add Edit Guard to the page restrictions to cover it. Pages the app created list "Edit Guard" in the Share dialog.
+- **Live docs edited in the editor are checked about 10 minutes late**, and only at autosave snapshots. Edits to live docs made through the API are seen within seconds. Ordinary pages are not affected.
+- **Wait a couple of minutes after install**, and probably after an upgrade, before testing.
+- **The agent gate judges damage, not intent.** `safe-update-page` scores what a change removes, the same way the page watcher does. Three things pass by design: replacing text with the same amount of different text (a rewrite that changes the meaning), several smaller edits that each stay under the threshold, and a call that sets `confirm_destructive` with a reason on the first try. The last one is still written only with a reason, is recorded with it, and appears in the review list for a person to restore.
+- **The MCP tools need an org admin** to switch on "Expose tools to MCP-compatible apps", and Rovo active on the organization. `rovo:mcp` is a Preview module.
+- **Confluence pages only.** No Jira issues, blog posts, whiteboards, databases or comments.
+- **Moving content counts as removing it.** Moving half a page to a child page is flagged, because Edit Guard sees one page at a time. The restore is one click and the edit can be dismissed.
+
+Support: `<SUPPORT_EMAIL>`
+
+## For the maintainer
+
+These are not part of the judge path.
+
+1. Deploy to production: `npx forge deploy -e production`, then `npx forge install -e production -p Confluence -s <site>`. Production tool names should lose the `_development` suffix; check this with `/mcp` on the production install and correct section 4 if the names differ.
+2. In the developer console, enable sharing for the app and copy the install link into `<INSTALL_LINK>`. Fill `<APP_ID>` from `app.id` in `manifest.yml` (the part after `app/`), `<REPO_URL>` and `<SUPPORT_EMAIL>`. The same values go in `README.md` and `docs/devpost.md`.
+3. `app.rovo` metadata becomes mandatory for `rovo:mcp` apps on 5 January 2027 [Atlassian manifest reference; unverified]. Forge CLI 16.0.0 rejected the key when we tried it. Re-check before submitting.
+4. Seed the demo site: the seed script above, or the same data from `scripts/demo-pages.json` through a signed-in session. The seed script has not yet been run against a live site. Its space creation uses the v1 `POST /wiki/rest/api/space`, which is unverified; it is covered by unit tests only. Running it is part of the clean-site check below.
+
+Clean-site check (not yet done; needs a second demo site that has never seen the app):
+
+- [ ] Provision a new site with `forge site provision` or take a fresh free site, and enable Rovo.
+- [ ] Open the install link from a signed-out browser and install. Note any permission or admin screen the guide does not mention.
+- [ ] Run `node scripts/seed-demo.ts` from section 2 against the new site. It has never run live: check that the space and the four pages appear, and fix the script if the v1 space call fails.
+- [ ] Wait two minutes. Run section 2 and section 3 exactly as written, with no other knowledge.
+- [ ] Check the byline wording, the Space apps menu path and the button names against what the guide says.
+- [ ] Do the admin step and the Claude Code steps in section 4 as written, on production tool names.
+- [ ] Fix every sentence that did not match what appeared.

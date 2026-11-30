@@ -1,0 +1,20 @@
+<h1>Orders API reference</h1>
+<p>The Orders API lets internal services create, read and cancel customer orders. All requests are authenticated with a service token and must send the <code>X-Request-Id</code> header so that retries are idempotent.</p>
+<h2>Endpoints</h2>
+<table data-layout="default" ac:local-id="7d2c1e50-91aa-4b36-8d27-1f0c5e6a9b33"><colgroup><col /><col /><col /></colgroup><tbody>
+<tr><th><p>Method</p></th><th><p>Path</p></th><th><p>Purpose</p></th></tr>
+<tr><td><p>POST</p></td><td><p>/v2/orders</p></td><td><p>Create an order from a cart and reserve stock.</p></td></tr>
+<tr><td><p>GET</p></td><td><p>/v2/orders/{id}</p></td><td><p>Fetch an order with its line items and payment state.</p></td></tr>
+<tr><td><p>DELETE</p></td><td><p>/v2/orders/{id}</p></td><td><p>Cancel an unfulfilled order and release reserved stock.</p></td></tr>
+</tbody></table>
+<h2>Create an order</h2>
+<p>Send the cart identifier and the shipping address. Amounts are integers in the smallest currency unit, so 19&nbsp;EUR is sent as 1900. Fields marked required in the schema are rejected with a 422 response when missing.</p>
+<ac:structured-macro ac:name="code" ac:schema-version="1" ac:macro-id="c09e3b14-6d52-4a8f-b7e1-92a4d0f15c44"><ac:parameter ac:name="language">json</ac:parameter><ac:plain-text-body><![CDATA[{
+  "cartId": "cart_8f2d61",
+  "shipping": { "country": "DE", "postalCode": "10115" },
+  "currency": "EUR"
+}]]></ac:plain-text-body></ac:structured-macro>
+<h2>Errors</h2>
+<p>Errors use the problem+json format. A 409 means the idempotency key was reused with a different body; see <ac:link><ri:page ri:content-title="Idempotency Guidelines" /></ac:link> for the retry policy.</p>
+<h2>Rate limits</h2>
+<p>Each service token may send 600 requests per minute. Responses include the X-RateLimit-Remaining header, and a 429 response carries a Retry-After value in seconds.</p>

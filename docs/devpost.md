@@ -1,0 +1,87 @@
+# Devpost entry text: Edit Guard
+
+Paste each section into the matching field. Placeholders in angle brackets are filled by the maintainer.
+
+## Project name
+
+Edit Guard
+
+## Tagline (under 60 characters)
+
+Catches and undoes damaging Confluence edits
+
+## Category
+
+Apps for Software Teams
+
+## Bonus prize
+
+Best app with Atlassian MCP
+
+## Elevator pitch
+
+AI agents now write to Confluence, and one bad write can leave a page empty with nobody the wiser. Edit Guard watches every page edit, flags the ones that remove most of a page, puts the previous version back automatically when a page is emptied, and gives agents MCP tools that refuse destructive writes unless they confirm with a reason.
+
+## Inspiration
+
+A report in Atlassian Community describes a title-only update through the MCP connector that silently deleted the body of every page it touched. The poster asked for a pre-flight check and an automatic snapshot. Page history is the only recovery Confluence offers, and it only helps if someone notices. We found no app that does this.
+
+## What it does
+
+- Scores every page update against the previous version, whatever made it. Edits in the editor and writes through the REST API were checked live. Edit Guard's own MCP tools were called from Claude Code. An edit through another client, Atlassian's MCP server included, should arrive as an ordinary page update that the trigger checks; we infer that from the event payloads and have not yet shown it.
+- Flags damaging edits with a byline item on the page ("Edit Guard: 1 risky edit") and a review list for the space. Each shows what was lost, with a short excerpt, and offers Restore, Compare versions and Dismiss.
+- Restores a wiped page automatically, within seconds, as a new version, and offers "Keep the edit instead" if the empty page was intended. Nothing is overwritten.
+- Exposes four MCP tools: `get-page`, `safe-update-page`, `list-flagged-edits` and `restore-page`. `safe-update-page` checks a change before writing it and refuses a destructive one, saying what would be lost. The agent can confirm with `confirm_destructive` and a reason; the write then goes through and the reason appears in the review list.
+- Per-space settings for auto-restore and sensitivity (Normal or Strict).
+
+## How we built it
+
+Forge, TypeScript and UI Kit. A product trigger on `avi:confluence:updated:page` and `avi:confluence:snapshotted:page` reads the new and previous version through the Confluence REST API v2 and passes the two storage-format bodies to a scorer. The scorer compares the share of text removed and the counts of images, tables, macros, headings and links, and returns ignore, flag or wipe. A wipe is restored with the version-restore endpoint. Incident records live in Forge storage. The byline item and the space page are UI Kit modules that act as the signed-in user. The MCP tools are Forge actions exposed through a `rovo:mcp` module and run as the person who signs in, so an agent never gets more access than that person has.
+
+The same scorer runs in the trigger and in `safe-update-page`, so what the app flags after the fact is what the tool refuses beforehand. The scorer is covered by fixture tests that include the failure from the community report (a body replaced by an empty paragraph), and the platform behavior behind the design was checked on a live Confluence site where we could. The repository records what was checked and what was not.
+
+Edit Guard runs on Atlassian: no external egress, no remote, no copies of page content. Confluence keeps the versions, and the app keeps only a small incident record per flagged edit.
+
+## Challenges we ran into
+
+- **There is no marker for agent writes.** In our checks, the page-update event for an API write had the same fields as a person's publish in the editor; only the account differed. An agent writing as a user should therefore look like that user. We designed around that: Edit Guard judges the damage, not the author, and the docs say so.
+- **The app's own restores come back as events.** The self-generated flag was false even for the app's own writes, so it could not be used to prevent a loop. We tag every restore with a version message and skip versions that carry it. We tested this by restoring a page to an empty version as the app and confirming no second restore followed.
+- **Restores race with later edits.** A restore only happens while the damaged version is still the latest, and a claim in storage makes sure two deliveries of the same event restore once. If someone edited in between, the flag stays and the panel offers Compare instead.
+- **Live docs arrive late.** An editor edit to a live doc produces an autosave version about 30 seconds later, and the event for it reached the app about 10 minutes after that. We subscribe to the snapshot event and say plainly that live-doc damage from the editor is caught late.
+- **Restricted pages are invisible to the app.** If a page is restricted and the app is not on the list, there is no event and no read. We documented the limit and the fix (add Edit Guard to the restrictions) instead of pretending to cover it.
+- **An agent can confirm its own destructive write.** We chose not to block an agent that states a reason. The write is recorded with that reason, is never auto-restored, and shows in the review list for a person.
+
+## Accomplishments that we are proud of
+
+- In recorded checks on a live site, a wiped page was restored 2.4 to 4.7 seconds after the damaging write, and the restored body was byte-identical to the version it came from.
+- The restore never triggers the guard again, tested live with a restore to an empty version.
+- An agent calling Edit Guard from Claude Code was refused on a wipe with a plain explanation (on our test page: 100% of text, 1 table, 1 heading), and its confirmed write with a reason showed in the review list.
+- The install needs no setup for the safety net. The MCP part is optional and documented step by step.
+
+## What we learned
+
+- Confluence page-update events carry the page id, the version and the editor, but not the body or the version message, so every decision needs a second read. Version history makes it possible to store nothing.
+- A publish with no change still creates a version and an event, so the scorer has to treat "same content" as a normal case.
+- Tool names reach MCP clients with the environment as a suffix on a development install, which is easy to miss when writing instructions.
+- "Judge the damage, not the author" is a weaker claim than "detect AI edits", and it is the one we can keep.
+
+## What's next
+
+- Jira: issue descriptions and comments, with the same scorer idea.
+- A human approval step for confirmed agent writes, for teams that want one.
+- Warnings for restricted pages that Edit Guard cannot see.
+- Tuning the thresholds with real usage data from more sites.
+
+## Built with
+
+Atlassian Forge, Forge UI Kit, Forge storage (KVS), Forge product triggers, `rovo:mcp` (Atlassian MCP), Confluence Cloud REST API v1 and v2, TypeScript, Node.js 24, React, Vitest, Claude Code (as the MCP client in the demo).
+
+## Try it
+
+- Install link: `<INSTALL_LINK>`
+- Instructions and 3-minute scenario: `docs/install-guide.md` in the repository `<REPO_URL>`
+- Video: `<YOUTUBE_URL>`
+
+## Testing instructions (for the field that asks for them)
+
+Install Edit Guard on a Confluence Cloud site and wait two minutes. Open the space "Edit Guard demo" (or any page), empty a page and publish, then reload: the page is back and its byline says it was restored automatically. Delete the second half of the page instead: the byline reads "Edit Guard: 1 risky edit", and Space apps, Edit Guard lists the edit with a Restore button. Full steps, including the optional MCP part, are in the install guide.
