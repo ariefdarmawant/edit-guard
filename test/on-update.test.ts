@@ -522,6 +522,14 @@ describe('onPageUpdate', () => {
       expect(await store.get(`${PAGE}:2`)).toBeUndefined();
     });
 
+    it('a user marker with no account id matches no author (fails closed)', async () => {
+      await store.putWriteMarker(PAGE, 2, { message: SPOOF, writer: 'user' });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(lines()[0]).toEqual({ pageId: PAGE, version: 2, action: 'prefix-without-marker' });
+      expect((await store.get(`${PAGE}:2`))?.status).toBe('auto-restored');
+    });
+
     it('a manual restore marks its version with the clicking user, and only that user matches', async () => {
       const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
       await onPageUpdate(event(2), deps(client)); // flagged
@@ -617,6 +625,29 @@ describe('onPageUpdate', () => {
       await onPageUpdate(event(2), deps(client));
       expect(versions.at(-1)!.storage).toBe(emptied.after);
       expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
+    });
+
+    it('moves the marker to the raced version where its write landed behind a lost response', async () => {
+      await store.setAppAccountId(APP);
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        addVersion('<p>' + 'Fresh long text written right after the wipe. '.repeat(20) + '</p>', '', 'acct-racer');
+        await real(...a); // lands at version 4, not the expected 3
+        throw new ConfluenceError('restore failed with HTTP 502', 502);
+      });
+      await onPageUpdate(event(2), deps(client));
+      expect(await store.getWriteMarker(PAGE, 3)).toBeUndefined();
+      expect(await store.getWriteMarker(PAGE, 4)).toMatchObject({ writer: 'app', accountId: APP });
+      log.mockClear();
+      await onPageUpdate(event(3), deps(client)); // the racer's edit
+      await onPageUpdate(event(4), deps(client)); // the raced restore
+      await onPageUpdate(event(5), deps(client)); // its undo
+      expect(lines().map((l) => [l.version, l.action])).toEqual([
+        [3, 'ignored'],
+        [4, 'own-restore'],
+        [5, 'own-restore'],
+      ]);
     });
 
     it('writes no marker when the page changed since, and nothing to the page', async () => {

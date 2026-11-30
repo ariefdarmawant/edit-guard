@@ -60,8 +60,8 @@ export const restoreMessage = (i: Pick<Incident, 'version' | 'report'>): string 
  * `latest` is stale, so a person should look.
  *
  * Before the write it stores a write marker for version `latest + 1` (message and writer: the app's own
- * account for `as: 'app'`, user `by` for `as: 'user'`); no marker, no write. Once Confluence answers, the
- * marker is bound to the version that was written and its author. It is dropped when no write can have
+ * account for `as: 'app'`, user `by` for `as: 'user'`); no marker, no write. Once Confluence answers, or
+ * the write is found behind a lost response, the marker is bound to the version written and its author. It is dropped when no write can have
  * landed (none was sent, or every one was answered 4xx); after a 5xx or timeout it stays for its TTL.
  *
  * A newer latest version carrying `message` is taken as this write having landed behind a lost response
@@ -92,7 +92,14 @@ async function restoreOverLatest(
       if (cur.version > latest && cur.message === message) {
         const sent = mayHaveLanded || (await markerFor(store, pageId, cur.version, message)) !== undefined;
         const ours = sent && (await writerMatches(store, { writer, accountId: by }, { accountId: cur.authorId }));
-        return ours ? cur.version : undefined;
+        if (!ours) return undefined;
+        // The write landed behind a lost response, possibly after a raced edit: bind the marker this call
+        // stored to the version that holds the write, as after a normal answer.
+        if (marked) {
+          const res = { newVersion: cur.version, authorId: cur.authorId };
+          await bindMarker(store, pageId, expected, res, message, writer, by, as);
+        }
+        return cur.version;
       }
       if (cur.version !== latest) return undefined;
       if (!marked) {

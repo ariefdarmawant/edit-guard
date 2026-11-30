@@ -17,7 +17,7 @@ export const CONFIRMED_MARKER_TTL_SECONDS = 3600;
 /**
  * Whether `author` is the writer `m` names. The app's account id is learned from its first restore
  * (restoreVersion's `by`); until then an app marker matches an author whose account type is `app`. A user
- * marker with no account id (the caller was not known) is bound by page, version and message only.
+ * write needs the clicking user's account id: a user marker without one matches no author (fails closed).
  */
 export async function writerMatches(
   store: Pick<IncidentStore, 'getAppAccountId'>,
@@ -26,7 +26,7 @@ export async function writerMatches(
 ): Promise<boolean> {
   const expected = m.accountId ?? (m.writer === 'app' ? await store.getAppAccountId() : undefined);
   if (expected) return author.accountId === expected;
-  return m.writer === 'app' ? author.accountType === 'app' : true;
+  return m.writer === 'app' && author.accountType === 'app';
 }
 
 /** The marker of `version` when it carries `message`; whether its author matches is a separate check. */
