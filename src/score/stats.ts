@@ -11,6 +11,13 @@ export type StorageAnalysis = {
   stats: StorageStats;
   /** Normalised text of each block (paragraph, list item, table cell, heading, code body), in document order. */
   blocks: string[];
+  /** Normalised text of each h1-h6 that has text, in document order. */
+  headings: string[];
+  /**
+   * Links that lead somewhere else: an `a` whose href is not a same-page anchor, or an `ac:link` to a
+   * page, blog post, URL, space or other content. Links to people, attachments and anchors do not count.
+   */
+  outboundLinks: number;
 };
 
 // Elements whose text flows into the surrounding block. Every other tag (p, li,
@@ -23,6 +30,14 @@ const INLINE = new Set([
 
 // Elements whose text is configuration or bookkeeping, not page content.
 const NON_CONTENT = new Set(['ac:parameter', 'ac:task-id', 'ac:task-uuid', 'ac:task-status']);
+
+// Macros that only decorate or navigate the page (a table of contents, an anchor, a status lozenge).
+// They are neither content nor structure: a page left with only these is empty, and removing them is
+// no loss. Emoticons (ac:emoticon) are never counted anywhere, so they need no entry.
+const DECORATIVE_MACROS = new Set(['toc', 'anchor', 'status']);
+
+// Targets of an ac:link that lead to other content. ri:user (a mention) and ri:attachment do not.
+const OUTBOUND_TARGETS = new Set(['ri:page', 'ri:blog-post', 'ri:url', 'ri:space', 'ri:content-entity']);
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
@@ -41,6 +56,16 @@ const decodeEntities = (text: string): string =>
   });
 
 const isNameStart = (c: string): boolean => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+const isHeading = (name: string): boolean =>
+  name.length === 2 && name[0] === 'h' && name[1] >= '1' && name[1] <= '6';
+
+/** Value of attribute `name` in the text of one start tag, entities left as they are; undefined if absent. */
+function attribute(tag: string, name: string): string | undefined {
+  const re = new RegExp(`\\s${name.replace(/[.:-]/g, '\\$&')}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = re.exec(tag);
+  return m ? (m[1] ?? m[2]) : undefined;
+}
 
 /** Index of the '>' that closes the tag starting at `from`, skipping quoted attribute values; -1 if none. */
 const findTagEnd = (s: string, from: number): number => {
@@ -69,6 +94,12 @@ const findTagEnd = (s: string, from: number): number => {
 export function analyzeStorage(storage: string): StorageAnalysis {
   const stats: StorageStats = { textChars: 0, images: 0, tables: 0, macros: 0, headings: 0, links: 0 };
   const blocks: string[] = [];
+  const headings: string[] = [];
+  let outboundLinks = 0;
+  // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
+  let headingStart = -1;
+  // Inside an ac:link whose target has not been seen yet.
+  let linkTargetPending = false;
   let current = '';
   let skipDepth = 0;
   // Text seen while inside a skipped element. Normally discarded; if the element is
@@ -149,18 +180,41 @@ export function analyzeStorage(storage: string): StorageAnalysis {
 
     if (closing) {
       if (NON_CONTENT.has(name) && skipDepth > 0) skipDepth--;
+      if (name === 'ac:link') linkTargetPending = false;
+      if (isHeading(name) && headingStart !== -1) {
+        const title = blocks.slice(headingStart).join(' ');
+        if (title !== '') headings.push(title);
+        headingStart = -1;
+      }
       continue;
     }
     if (NON_CONTENT.has(name) && !selfClosing) skipDepth++;
+    const tag = storage.slice(nameEnd, end);
 
     switch (name) {
       case 'ac:image': stats.images++; break;
       case 'table': stats.tables++; break;
-      case 'ac:structured-macro': stats.macros++; break;
-      case 'a':
-      case 'ac:link': stats.links++; break;
+      case 'ac:structured-macro':
+        if (!DECORATIVE_MACROS.has((attribute(tag, 'ac:name') ?? '').trim().toLowerCase())) stats.macros++;
+        break;
+      case 'a': {
+        stats.links++;
+        const href = attribute(tag, 'href')?.trim();
+        if (href && !href.startsWith('#')) outboundLinks++;
+        break;
+      }
+      case 'ac:link':
+        stats.links++;
+        linkTargetPending = !selfClosing;
+        break;
       default:
-        if (name.length === 2 && name[0] === 'h' && name[1] >= '1' && name[1] <= '6') stats.headings++;
+        if (isHeading(name)) {
+          stats.headings++;
+          if (!selfClosing) headingStart = blocks.length;
+        } else if (linkTargetPending && OUTBOUND_TARGETS.has(name)) {
+          outboundLinks++;
+          linkTargetPending = false;
+        }
     }
   }
   flush();
@@ -170,7 +224,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     current = skipped;
     flush();
   }
-  return { stats, blocks };
+  return { stats, blocks, headings, outboundLinks };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

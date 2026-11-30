@@ -34,8 +34,9 @@ describe('storageStats', () => {
   });
 
   it('counts macros on macros-heavy without throwing on unknown macro names', () => {
+    // 6 macros, of which toc and status are decorative and not counted (A3).
     const stats = storageStats(fixture('macros-heavy', 'before'));
-    expect(stats.macros).toBe(6);
+    expect(stats.macros).toBe(4);
   });
 
   it('does not count comments or self-closing paragraphs as text', () => {
@@ -232,5 +233,106 @@ describe('scoreEdit performance', () => {
     expect(partial.level).toBe('flag');
     expect(wipeMs).toBeLessThan(2000);
     expect(partialMs).toBeLessThan(2000);
+  });
+});
+
+describe('scoreEdit: move and retirement stubs (A3)', () => {
+  const runbook = fixture('ninety-five-percent-removed', 'before');
+
+  it('flags, never wipes, a page replaced by "Moved to" and a link to another page', () => {
+    const stub = '<p>Moved to <ac:link><ri:page ri:content-title="Payments Runbook" ri:space-key="PAY" /></ac:link></p>';
+    for (const s of ['normal', 'strict'] as const) expect(scoreEdit(runbook, stub, s).level).toBe('flag');
+  });
+
+  it('flags, never wipes, a stub with a bodyless page link and no text at all', () => {
+    const stub = '<p><ac:link><ri:page ri:content-title="Payments Runbook" /></ac:link></p>';
+    expect(scoreEdit(runbook, stub, 'normal').level).toBe('flag');
+  });
+
+  it('flags, never wipes, a retirement note that links to a URL', () => {
+    const stub = '<p>This page is retired. The current process lives at <a href="https://wiki.example.com/pay/runbook">the new runbook</a>.</p>';
+    expect(scoreEdit(runbook, stub, 'normal').level).toBe('flag');
+  });
+
+  it('flags an image-only page replaced by a link stub', () => {
+    const images = '<ac:image><ri:attachment ri:filename="a.png" /></ac:image><ac:image><ri:attachment ri:filename="b.png" /></ac:image>';
+    const stub = '<p><a href="https://wiki.example.com/x">Moved</a></p>';
+    expect(scoreEdit(images, stub, 'normal').level).toBe('flag');
+  });
+
+  it('still wipes when the only link left points inside the page or at a person', () => {
+    expect(scoreEdit(runbook, '<p>See <a href="#top">top</a></p>', 'normal').level).toBe('wipe');
+    expect(scoreEdit(runbook, '<p>Ask <ac:link><ri:user ri:account-id="abc" /></ac:link></p>', 'normal').level).toBe('wipe');
+    expect(scoreEdit(runbook, '<p><ac:link ac:anchor="steps"><ac:plain-text-link-body><![CDATA[steps]]></ac:plain-text-link-body></ac:link></p>', 'normal').level).toBe('wipe');
+  });
+
+  it('still wipes when the text left with the link is not short', () => {
+    const before = '<p>' + 'Settlement runs nightly and pages on-call when it fails. '.repeat(120) + '</p>';
+    const after = '<p>' + 'x'.repeat(400) + ' <a href="https://wiki.example.com/x">more</a></p>';
+    expect(scoreEdit(before, after, 'normal').level).toBe('wipe');
+  });
+});
+
+describe('scoreEdit: decorative macros (A3)', () => {
+  const runbook = fixture('ninety-five-percent-removed', 'before');
+  const toc = '<ac:structured-macro ac:name="toc" ac:schema-version="1" ac:macro-id="0b6c1a2e-1111-4a3b-8c4d-5e6f7a8b9c0d" />';
+  const status = (t: string) =>
+    `<ac:structured-macro ac:name="status" ac:schema-version="1"><ac:parameter ac:name="title">${t}</ac:parameter><ac:parameter ac:name="colour">Green</ac:parameter></ac:structured-macro>`;
+  const anchor = '<ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">top</ac:parameter></ac:structured-macro>';
+
+  it('does not count toc, anchor or status macros', () => {
+    expect(storageStats(toc + anchor + status('DONE')).macros).toBe(0);
+    expect(storageStats(toc + '<ac:structured-macro ac:name="info" />').macros).toBe(1);
+  });
+
+  it('wipes a page gutted to a lone toc macro', () => {
+    expect(scoreEdit(runbook, toc, 'normal').level).toBe('wipe');
+    expect(scoreEdit(runbook, `<p>${anchor}</p>${toc}`, 'normal').level).toBe('wipe');
+  });
+
+  it('ignores removing three status lozenges with no text lost', () => {
+    const para = '<p>' + 'The payments team owns the settlement pipeline. '.repeat(5) + '</p>';
+    const row = (s: string) => `<p>Step ${s} ${status(s)}</p>`;
+    const before = para + row('ONE') + row('TWO') + row('THREE');
+    const after = para + '<p>Step ONE </p><p>Step TWO </p><p>Step THREE </p>';
+    const report = scoreEdit(before, after, 'normal');
+    expect(report.textRemovedRatio).toBe(0);
+    expect(report.lost.macros).toBe(0);
+    expect(report.level).toBe('ignore');
+  });
+
+  it('counts the other macros of macros-heavy, not its toc and status', () => {
+    expect(storageStats(fixture('macros-heavy', 'before')).macros).toBe(4);
+  });
+});
+
+describe('scoreEdit report: removed section titles (A7)', () => {
+  it('names the headings that are gone, in document order', () => {
+    const before =
+      '<h1>Runbook</h1><p>intro</p><h2>Mitigation</h2><p>a</p><h2>Escalation</h2><p>b</p><h3>Contacts <strong>(on-call)</strong></h3>';
+    const after = '<h1>Runbook</h1><p>intro</p>';
+    expect(scoreEdit(before, after, 'normal').removedHeadings).toEqual(['Mitigation', 'Escalation', 'Contacts (on-call)']);
+  });
+
+  it('does not name moved or kept headings, and counts duplicates', () => {
+    const before = '<h2>Notes</h2><h2>Notes</h2><h2>Owners</h2>';
+    const after = '<h2>Owners</h2><h2>Notes</h2>';
+    expect(scoreEdit(before, after, 'normal').removedHeadings).toEqual(['Notes']);
+  });
+
+  it('keeps at most 5 titles, each cut to 80 characters, and skips empty headings', () => {
+    const long = 'L'.repeat(120);
+    const before = `<h2></h2><h2>${long}</h2>` + ['A', 'B', 'C', 'D', 'E', 'F'].map((t) => `<h2>${t}</h2>`).join('');
+    const titles = scoreEdit(before, '<p />', 'normal').removedHeadings;
+    expect(titles).toEqual(['L'.repeat(80), 'A', 'B', 'C', 'D']);
+  });
+
+  it('reads a heading that holds an anchor macro as its text only', () => {
+    const before = '<h2><ac:structured-macro ac:name="anchor"><ac:parameter ac:name="">esc</ac:parameter></ac:structured-macro>Escalation</h2><p>body</p>';
+    expect(scoreEdit(before, '<p>body</p>', 'normal').removedHeadings).toEqual(['Escalation']);
+  });
+
+  it('is empty when no heading was removed', () => {
+    expect(score('add-content').removedHeadings).toEqual([]);
   });
 });
