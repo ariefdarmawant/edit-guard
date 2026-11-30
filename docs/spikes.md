@@ -335,6 +335,19 @@ Unit-tested; not yet checked live.
 - edit-section and replace-text say in the written result what the change removed, when it removed anything: "Section 2 was changed (removed 7% of text). The page is now version 10."
 - The append-to-page action description broke "safe-update-page" across a folded YAML line ("safe-update- page"); rewrapped without breaking on hyphens.
 
+## Round 2 core (C1 to C10), 5.8.0 (development, 2026-11-30)
+
+Unit-tested; not yet checked live. Part D rewrites the user docs, so the Product limits below are partly out of date: the padding point (now: a wipe keeps at most 10% of the content-bearing structure, empty panels and tables do not count), the "confirmed agent write is the agent vouching for itself" point and the third agent-gate case (now: a confirmed change goes to a person; a confirmed wipe is put back until a person keeps it, where the space restores automatically).
+
+- **C1** A confirmed destructive write is handled like anyone's (src/guard/on-update.ts): wipe restored when auto-restore is on, else flagged open; always commented on unless comments are off. The tool returns `held-for-review` for a confirmed wipe it expects to be put back, otherwise `written` with a review sentence (src/mcp/actions.ts). When the tool records first and the wipe stays, the trigger's duplicate path posts the comment.
+- **C2/C3** Wipe rule in src/score/damage.ts; content-bearing structure in src/score/stats.ts (`ContentStructure`). A body macro counts as kept only with the same name, parameters and text; a new macro without a body (include, Jira) keeps the edit at flag. A wipe leaving 5 to 300 visible characters is `flag` with `stub: true`. Old tests changed by C3: the `ninety-five-percent-removed` fixture (65 characters left) is now a flag, and the round 1 "finding 3" cases with 5 or more visible characters (mailto, tel, anchor links with words) are now flags; the 4.5 MB performance case wipes to `<p />`.
+- **C4** `ac:placeholder` is non-content (src/storage/tokens.ts). An unclosed non-content tag no longer hides structure: its opener is dropped and the page read again.
+- **C5** Removing, or emptying, a code or noformat macro with content flags at both levels.
+- **C6** src/guard/cap.ts: 3 auto-restores of a page within 60 minutes, then the next wipe is flagged with the note and at most one cap comment per page per hour. Counted with one KVS key per restore (`auto-restored:<pageId>:<incidentId>`, 1 h TTL) and a prefix query, not a read-modify-write counter. Two wipes racing at the cap can both be restored (soft cap).
+- **C7** Comment references in `comment:<incidentId>`; the follow-up is `PUT /wiki/api/v2/footer-comments/{id}` as the app with the next version number. Its scope in openapi-v2.v3.json is `write:comment:confluence`, already granted, so no manifest change. Whether Confluence accepts the app updating its own comment with version 2 is unverified live.
+- **C8** edit-section compares the macros of the replaced range with the new body (decorative toc, anchor and status left out). A confirmed change the scorer alone would ignore is recorded and commented on by the tool, since the trigger never sees it.
+- **C9** list-flagged-edits returns `agentReason: { text, note }`; the four write tools and Dismiss refuse a caller with no account id; every UI action checks the page as the user before saying anything about an incident.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
