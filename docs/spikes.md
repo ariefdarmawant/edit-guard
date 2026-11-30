@@ -213,12 +213,33 @@ Verified live on 5.0.0 by the controller in the owner's browser: a wipe was auto
 
 ## Part B changes (judge tweaks, 2026-11-30)
 
-Unit-tested only; nothing below was checked on the site when this was written.
+Unit-tested when written; the live results are in "Part B check" below.
 
 - Fixes from the Part A re-review: a restore found behind a lost response at a raced version re-binds its marker to that version; a user write marker without an account id matches no author; move stubs ignore zero-width characters (U+200B to U+200D, U+2060, U+FEFF) and a `ri:url` to `mailto:`, `tel:` or `#...` is not a link elsewhere.
 - Byline and space list show removed section titles and who restored, kept or dismissed an edit and when; the byline lists the page's decisions of the last 24 hours (at most 3). An agent's reason reads "The agent gave this reason (not checked): ...". Restore, Keep, the auto-restore box and the page comment name both versions ("put back version 11 as version 13").
 - Space settings gain the `notify` toggle ("Comment on the page and mention the editor").
 - "Add demo pages to this space" (space admins only, the same `administer` space operation check as the settings): creates the four pages of `scripts/demo-pages.json`, bundled into the function, as the user with v2 `POST /wiki/api/v2/pages`, after a title lookup with v2 `GET /wiki/api/v2/spaces/{id}/pages?title=` [scopes `write:page:confluence` and `read:page:confluence`, already granted; no scope change]. That a duplicate title in a space is refused by Confluence is an assumption [unverified live]; the button relies on it only for two clicks at the same moment.
+
+- Restore and Keep (byline, space page, and MCP `restore-page` through the same handler) refuse when the call carries no account id ("Edit Guard could not tell who you are, so nothing was changed. Reload the page and try again."; MCP: sign in again): a user write marker without one matches no author, so the write would be scored as anyone's and a Keep auto-restored again. Resolver calls carried the account id in every live check (`caller: known`), so this is a guard, not an observed case.
+
+## Part B check (live, 2026-11-30)
+
+Checked by the controller in the owner's browser on development 5.2.0, with the space's comment setting off except where a comment is quoted below (no mention e-mails to the owner's inbox).
+
+- Space page settings: the toggle "Comment on the page and mention the editor" is there, and so is "At both levels, an edit that removes every image or every table on a page is flagged too."
+- Demo button, in a space that already had the four pages: "The 4 demo pages are already in this space, so nothing was added." In a space without them: "Added 4 demo pages to this space: Payments incident runbook, Orders API reference, New engineer onboarding, Release notes 2.4." The pages land under the space home page (v2 `POST /wiki/api/v2/pages` with no `parentId`).
+- Cutting the new runbook from "Mitigation" down (edit 2): page comment "Edit Guard flagged edit 2 by @user: it removed 58% of text, 3 headings. Review it from Edit Guard on this page."; byline card "Removed 58% of text, 3 headings", "Removed sections: Mitigation, Customer communication, After the incident", with Restore, Compare versions and Dismiss.
+- Restore from that card: "Put back version 1 as version 3, so the page is as it was before edit 2." Recent decisions then read "Edit 2: Restored by <user>, just now. Put back version 1 as version 3."
+- A page with no incidents: the byline card says "No risky edits recorded on this page."
+- Space list: resolved rows show "Kept by <user>" and "Put back version 5 as version 7" and no removed text; open and changed-since rows keep the removed text.
+
+Earlier, on 5.1.0 (fix round 1 of Part A), also live:
+
+- The forged-message attack (a wipe, then an empty version published with the computed "Restored by Edit Guard (edit N removed ...)" message) ended `changed-since`, with the "flagged" comment and no "put back" comment.
+- Keep held: no second restore in the 25 s watched after it.
+- The mention notification for the app's comment was delivered.
+
+Not checked live: the no-account-id refusal above, the demo button's admin gate as a non-admin, a create that fails part way, and the "put back version X as version Y" wording of the auto-restore comment (comments stayed off for auto-restores).
 
 ## Product limits (for the install guide)
 

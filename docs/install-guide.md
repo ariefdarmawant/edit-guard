@@ -16,7 +16,7 @@ The scenario uses four pages: "Payments incident runbook", "Orders API reference
 
 1. Pick a space you administer, or create an empty one (for example "Edit Guard demo").
 2. In the space sidebar, open Space apps and choose Edit Guard.
-3. Under "Demo pages", click "Add demo pages to this space". The button is shown to space admins only. The pages are created as you.
+3. Under "Demo pages", click "Add demo pages to this space". The button is shown to space admins only. The pages are created as you, under the space home page.
 4. A message says which pages were added. A page whose title is already in the space is left as it is, so clicking twice adds nothing new.
 
 Your own pages work as well. Any page with a few paragraphs behaves the same, except that the "delete half" step below names the runbook sections.
