@@ -538,7 +538,6 @@ describe('list_flagged_edits', () => {
       prevVersion: 4,
       level: 'flag',
       lost: '55% of text, 1 table, 1 heading',
-      excerpt: 'Escalation steps for on-call',
       status: 'open',
       agentReason: 'Archiving',
     });
@@ -585,7 +584,28 @@ describe('list_flagged_edits', () => {
   });
 });
 
+describe('list_flagged_edits keeps removed content out (A4, A7)', () => {
+  it('returns no excerpt and no section titles, even for pages the user can view', async () => {
+    fake.addPage(PAGE, ['<p>a</p>']);
+    await store.put(incident({ version: 3, report: { ...report, removedHeadings: ['Escalation contacts'] } }));
+    const out = (await actions.list_flagged_edits({})) as { edits: Array<Record<string, unknown>> };
+    expect(out.edits).toHaveLength(1);
+    expect(out.edits[0]).not.toHaveProperty('excerpt');
+    expect(out.edits[0]).not.toHaveProperty('removedHeadings');
+    expect(JSON.stringify(out)).not.toMatch(/Escalation/);
+  });
+});
+
 describe('restore_page', () => {
+  it("records the calling user as the one who restored (A5)", async () => {
+    fake.addPage(PAGE, ['<p>full</p>', '<p/>']);
+    await store.put(incident({ version: 2 }));
+    await actions.restore_page({ incidentId: `${PAGE}:2` }, caller);
+    const i = await store.get(`${PAGE}:2`);
+    expect(i).toMatchObject({ status: 'restored', resolvedBy: USER });
+    expect(Date.parse(i?.resolvedAt ?? '')).not.toBeNaN();
+  });
+
   it('restores an open incident as the user and says which version it wrote', async () => {
     fake.addPage(PAGE, ['<p>full</p>', '<p/>']);
     await store.put(incident({ version: 2, agentReason: 'Archiving' }));

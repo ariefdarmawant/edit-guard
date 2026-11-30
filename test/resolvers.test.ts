@@ -431,8 +431,47 @@ describe('dismiss', () => {
   });
 });
 
+describe('audit trail (A5)', () => {
+  const PERSON = { accountId: 'acct-person' };
+  const isRecent = (iso: string | undefined) => Math.abs(Date.parse(iso ?? '') - Date.now()) < 5_000;
+
+  it('restore records who restored and when', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5 }));
+    await ui.restore({ incidentId: `${PAGE}:5` }, onPage, PERSON);
+    const i = await store.get(`${PAGE}:5`);
+    expect(i).toMatchObject({ status: 'restored', resolvedBy: 'acct-person' });
+    expect(isRecent(i?.resolvedAt)).toBe(true);
+  });
+
+  it('keepEdit records who kept the edit and when', async () => {
+    fake.addPage(PAGE, 6);
+    await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
+    await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, PERSON);
+    const i = await store.get(`${PAGE}:5`);
+    expect(i).toMatchObject({ status: 'kept', resolvedBy: 'acct-person' });
+    expect(isRecent(i?.resolvedAt)).toBe(true);
+  });
+
+  it('dismiss records who dismissed and when', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5 }));
+    await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, PERSON);
+    const i = await store.get(`${PAGE}:5`);
+    expect(i).toMatchObject({ status: 'dismissed', resolvedBy: 'acct-person' });
+    expect(isRecent(i?.resolvedAt)).toBe(true);
+  });
+
+  it('the audit fields never reach the log', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5 }));
+    await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, PERSON);
+    expect(logged()).not.toContain('acct-person');
+  });
+});
+
 describe('spaceList', () => {
-  it('blanks title and excerpt for a page the user cannot view', async () => {
+  it('leaves out every row of a page the user cannot view (A6)', async () => {
     fake.addPage(PAGE, 5);
     fake.addPage(OTHER_PAGE, 3, { canView: false, title: 'Salaries 2027' });
     await store.put(incident({ version: 5, at: new Date(NOW - 2 * HOUR).toISOString() }));
@@ -440,13 +479,11 @@ describe('spaceList', () => {
       incident({ version: 3, pageId: OTHER_PAGE, at: new Date(NOW - HOUR).toISOString(), note: 'agent reason: payroll cleanup' }),
     );
     const rows = await ui.spaceList({ spaceId: SPACE, limit: 50 });
-    expect(rows.map((r) => r.id)).toEqual([`${OTHER_PAGE}:3`, `${PAGE}:5`]);
-    expect(rows[0]).toMatchObject({ canView: false, title: '', excerpt: '', url: undefined, note: undefined });
-    expect(JSON.stringify(rows[0])).not.toContain('Salaries');
-    expect(JSON.stringify(rows[0])).not.toContain(report.excerpt);
-    expect(JSON.stringify(rows[0])).not.toContain('payroll');
-    expect(rows[1]).toMatchObject({
-      canView: true,
+    expect(rows.map((r) => r.id)).toEqual([`${PAGE}:5`]);
+    expect(JSON.stringify(rows)).not.toContain(OTHER_PAGE);
+    expect(JSON.stringify(rows)).not.toContain('Salaries');
+    expect(JSON.stringify(rows)).not.toContain('payroll');
+    expect(rows[0]).toMatchObject({
       title: `Page ${PAGE}`,
       excerpt: report.excerpt,
       url: `/wiki/spaces/EG/pages/${PAGE}`,
@@ -465,16 +502,36 @@ describe('spaceList', () => {
     await store.put(incident({ version: 3, pageId: OTHER_PAGE, agentReason: 'payroll cleanup' }));
     const rows = await ui.spaceList({ spaceId: SPACE, limit: 50 });
     expect(rows.find((r) => r.pageId === PAGE)?.agentReason).toBe('Archiving the runbook');
-    expect(rows.find((r) => r.pageId === OTHER_PAGE)?.agentReason).toBeUndefined();
+    expect(rows.find((r) => r.pageId === OTHER_PAGE)).toBeUndefined();
     expect(JSON.stringify(rows)).not.toContain('payroll');
   });
 
   it('treats a failed view check as no access instead of failing the list', async () => {
     fake.addPage(PAGE, 5);
+    fake.addPage(OTHER_PAGE, 3);
     await store.put(incident({ version: 5 }));
-    fake.client.viewPage.mockRejectedValueOnce(new Error('HTTP 502'));
+    await store.put(incident({ version: 3, pageId: OTHER_PAGE }));
+    fake.client.viewPage.mockImplementationOnce(async () => {
+      throw new Error('HTTP 502');
+    });
     const rows = await ui.spaceList({ spaceId: SPACE, limit: 50 });
-    expect(rows[0]).toMatchObject({ canView: false, title: '', excerpt: '' });
+    expect(rows).toHaveLength(1);
+  });
+
+  it('shows the removed section titles to viewers, and an empty list for older records (A7)', async () => {
+    fake.addPage(PAGE, 9);
+    await store.put(incident({ version: 5, report: { ...report, removedHeadings: ['Mitigation', 'Escalation'] } }));
+    await store.put(incident({ version: 7, at: new Date(NOW - 2 * HOUR).toISOString() }));
+    const rows = await ui.spaceList({ spaceId: SPACE, limit: 50 });
+    expect(rows.find((r) => r.version === 5)?.removedHeadings).toEqual(['Mitigation', 'Escalation']);
+    expect(rows.find((r) => r.version === 7)?.removedHeadings).toEqual([]);
+  });
+
+  it('shows who resolved an edit and when', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5, status: 'dismissed', resolvedBy: 'acct-person', resolvedAt: new Date(NOW).toISOString() }));
+    const [row] = await ui.spaceList({ spaceId: SPACE, limit: 50 });
+    expect(row).toMatchObject({ resolvedBy: 'acct-person', resolvedAt: new Date(NOW).toISOString() });
   });
 
   it('checks each page once and caps the limit', async () => {

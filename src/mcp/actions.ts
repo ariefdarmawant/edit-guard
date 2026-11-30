@@ -76,6 +76,10 @@ export type SafeUpdateResult =
   | { status: 'auto-restored'; version: number; restoredVersion?: number; message: string }
   | Failure;
 
+/**
+ * No removed text or section titles: a list reaches the agent's context and transcripts, which outlive
+ * Edit Guard's 90-day record. People read those in Edit Guard on the page or the space page.
+ */
 export type FlaggedEdit = {
   incidentId: string;
   pageId: string;
@@ -86,7 +90,6 @@ export type FlaggedEdit = {
   level: DamageReport['level'];
   lost: string;
   textRemovedRatio: number;
-  excerpt: string;
   status: Incident['status'];
   at: string;
   editorId: string;
@@ -187,7 +190,6 @@ function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
     level: i.report.level,
     lost: lossSummary(i.report),
     textRemovedRatio: Math.round(i.report.textRemovedRatio * 1000) / 1000,
-    excerpt: i.report.excerpt,
     status: i.status,
     at: i.at,
     editorId: i.editorId,
@@ -493,7 +495,7 @@ export function createMcpActions(deps: McpDeps) {
   }
 
   /** The same restore as the Restore button (claim, latest-version check, status write), as the user. */
-  async function restore_page(input: RestoreInput): Promise<RestoreResult> {
+  async function restore_page(input: RestoreInput, caller: Caller = {}): Promise<RestoreResult> {
     const id = typeof input?.incidentId === 'string' ? input.incidentId.trim() : '';
     const notFound = { status: 'not-found', message: MESSAGES.noIncident } as const;
     let i: Incident | undefined;
@@ -506,7 +508,7 @@ export function createMcpActions(deps: McpDeps) {
         logLine({ action: 'mcp-restore', result: 'not-found' });
         return notFound;
       }
-      out = await ui.restore({ incidentId: i.id }, { pageId: i.pageId });
+      out = await ui.restore({ incidentId: i.id }, { pageId: i.pageId }, { accountId: caller.accountId });
       if (out.status === 'restored') {
         const restoredVersion = (await store.get(i.id))?.restoredVersion;
         return { status: 'restored', message: out.message, restoredVersion };
@@ -548,4 +550,5 @@ export const mcpSafeUpdatePage = (payload: Payload, context?: ActionContext) =>
 export const mcpListFlaggedEdits = (payload: Payload) =>
   live().list_flagged_edits({ spaceId: payload?.spaceId, limit: payload?.limit });
 
-export const mcpRestorePage = (payload: Payload) => live().restore_page({ incidentId: payload?.incidentId });
+export const mcpRestorePage = (payload: Payload, context?: ActionContext) =>
+  live().restore_page({ incidentId: payload?.incidentId }, { accountId: str(context?.principal?.accountId) });

@@ -49,7 +49,6 @@ const HEAD = {
 };
 
 function PageCell({ r }: { r: SpaceRow }) {
-  if (!r.canView) return <Text color="color.text.subtle">A page you cannot view</Text>;
   return (
     <Stack space="space.025">
       {r.url ? <Link href={r.url}>{r.title || 'Untitled page'}</Link> : <Text>{r.title || 'Untitled page'}</Text>}
@@ -82,7 +81,6 @@ function LostCell({ r }: { r: SpaceRow }) {
 }
 
 function Actions({ r, busy, act }: { r: SpaceRow; busy: Busy; act: (id: string, a: Action) => void }) {
-  if (!r.canView) return null;
   const button = (action: Action, label: string, appearance?: 'primary' | 'subtle') => (
     <LoadingButton
       spacing="compact"

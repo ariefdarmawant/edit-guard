@@ -63,14 +63,15 @@ export type ActionStatus =
  */
 export type ActionResult = { status: ActionStatus; message: string };
 
+/** One row of the space list. Only pages the person can view are listed at all. */
 export type SpaceRow = {
   id: string;
   pageId: string;
-  /** False when the person cannot view the page; title, url, excerpt and note are then blank. */
-  canView: boolean;
   title: string;
   url?: string;
   excerpt: string;
+  /** Titles of the sections the edit removed (at most 5); empty once resolved or for older records. */
+  removedHeadings: string[];
   editorId: string;
   at: string;
   version: number;
@@ -79,8 +80,11 @@ export type SpaceRow = {
   lost: string;
   status: IncidentStatus;
   note?: string;
-  /** Why an AI agent made this change on purpose (safe-update-page). Blank like the excerpt. */
+  /** Why an AI agent made this change on purpose (safe-update-page). */
   agentReason?: string;
+  /** Account id of who restored, kept or dismissed the edit, and when. */
+  resolvedBy?: string;
+  resolvedAt?: string;
 };
 
 export type SettingsView = { settings: SpaceSettings; canEdit: boolean };
@@ -248,7 +252,7 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     /** Restore from the panel or the list: the version before the edit, as the user. */
-    async restore({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+    async restore({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (i.status !== 'open') {
@@ -256,7 +260,7 @@ export function createUiHandlers(deps: UiDeps) {
         return { status: 'not-allowed', message };
       }
       return underClaim('manual-restore', i, async () => {
-        const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep });
+        const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep }, actor.accountId);
         // Here the user's restore went through Confluence as them, so they can view the page.
         return out === 'restored'
           ? { status: 'restored', message: MESSAGES.restored(i) }
@@ -265,7 +269,7 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     /** "Keep the edit instead": put the damaging edit back over Edit Guard's restore, as the user. */
-    async keepEdit({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+    async keepEdit({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (!RESTORED.has(i.status) || i.restoredVersion === undefined) {
@@ -273,7 +277,7 @@ export function createUiHandlers(deps: UiDeps) {
       }
       return underClaim('keep-edit', i, async () => {
         const retry = retrier(deps.sleep ?? realSleep);
-        const out = await keepIncident(i, 'user', { client, store, retry });
+        const out = await keepIncident(i, 'user', { client, store, retry }, actor.accountId);
         switch (out.kind) {
           case 'kept':
             if (!out.recorded) {
@@ -297,7 +301,7 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     /** Leaves the page as it is and closes the incident. Needs the right to edit the page. */
-    async dismiss({ incidentId }: { incidentId: string }, scope: Scope): Promise<ActionResult> {
+    async dismiss({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (!NEEDS_DECISION.has(i.status)) {
@@ -317,7 +321,11 @@ export function createUiHandlers(deps: UiDeps) {
             return { status: 'error', message: MESSAGES.error };
           }
           if (!mayEdit) return { status: 'not-permitted', message: MESSAGES.noEditRight };
-          const updated = await store.update(i.id, { status: 'dismissed' }, { expect: i.status });
+          const updated = await store.update(
+            i.id,
+            { status: 'dismissed', resolvedBy: actor.accountId, resolvedAt: new Date().toISOString() },
+            { expect: i.status },
+          );
           return updated
             ? { status: 'dismissed', message: MESSAGES.dismissed }
             : { status: 'conflict', message: MESSAGES.conflict };
@@ -326,7 +334,11 @@ export function createUiHandlers(deps: UiDeps) {
       );
     },
 
-    /** The space review list, newest first. Title, link, excerpt and note only for pages the user can view. */
+    /**
+     * The space review list, newest first, of pages the user can view: rows of other pages are left out
+     * entirely, so not even their ids, editors or times reach the user. A failed view check counts as no
+     * access. The list can therefore hold fewer rows than `limit`.
+     */
     async spaceList({ spaceId, limit }: { spaceId: string; limit?: number }): Promise<SpaceRow[]> {
       const incidents = await store.listBySpace(spaceId, clampLimit(limit));
       const pageIds = [...new Set(incidents.map((i) => i.pageId))];
@@ -341,25 +353,30 @@ export function createUiHandlers(deps: UiDeps) {
           }
         }),
       );
-      return incidents.map((i) => {
+      return incidents.flatMap((i): SpaceRow[] => {
         const view = views.get(i.pageId);
-        return {
-          id: i.id,
-          pageId: i.pageId,
-          canView: view !== undefined,
-          title: view?.title ?? '',
-          url: view?.webui ? `/wiki${view.webui}` : undefined,
-          excerpt: view ? i.report.excerpt : '',
-          editorId: i.editorId,
-          at: i.at,
-          version: i.version,
-          prevVersion: i.prevVersion,
-          level: i.report.level,
-          lost: lossSummary(i.report),
-          status: i.status,
-          note: view ? i.note : undefined,
-          agentReason: view ? i.agentReason : undefined,
-        };
+        if (!view) return [];
+        return [
+          {
+            id: i.id,
+            pageId: i.pageId,
+            title: view.title,
+            url: view.webui ? `/wiki${view.webui}` : undefined,
+            excerpt: i.report.excerpt,
+            removedHeadings: i.report.removedHeadings ?? [],
+            editorId: i.editorId,
+            at: i.at,
+            version: i.version,
+            prevVersion: i.prevVersion,
+            level: i.report.level,
+            lost: lossSummary(i.report),
+            status: i.status,
+            note: i.note,
+            agentReason: i.agentReason,
+            resolvedBy: i.resolvedBy,
+            resolvedAt: i.resolvedAt,
+          },
+        ];
       });
     },
 
@@ -455,9 +472,9 @@ const define = (
   );
 
 define('pageStatus', async (_p, s) => live().pageStatus({ pageId: need(s.pageId, 'a page') }));
-define('restore', async (p, s) => live().restore({ incidentId: String(p.incidentId ?? '') }, s));
-define('keepEdit', async (p, s) => live().keepEdit({ incidentId: String(p.incidentId ?? '') }, s));
-define('dismiss', async (p, s) => live().dismiss({ incidentId: String(p.incidentId ?? '') }, s));
+define('restore', async (p, s, a) => live().restore({ incidentId: String(p.incidentId ?? '') }, s, a));
+define('keepEdit', async (p, s, a) => live().keepEdit({ incidentId: String(p.incidentId ?? '') }, s, a));
+define('dismiss', async (p, s, a) => live().dismiss({ incidentId: String(p.incidentId ?? '') }, s, a));
 define('spaceList', async (p, s) =>
   live().spaceList({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
 );
