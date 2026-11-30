@@ -1,6 +1,6 @@
 # Edit Guard: install guide and 3-minute scenario
 
-Edit Guard adds guardrails for the agents and people who edit Confluence Cloud pages. It checks each page update it can see. When an edit removes most of a page, it flags the edit, and when an edit empties a page it puts the previous version back within seconds. Either way it adds a page comment that mentions the editor. For AI agents it adds MCP tools that refuse a destructive write unless the agent confirms it with a recorded reason. It judges the damage an edit does, not who made it.
+Edit Guard adds guardrails for the agents and people who edit Confluence Cloud pages. It checks each page update it can see. When an edit removes a lot of a page, it flags the edit, and when an edit empties a page it puts the previous version back within seconds and adds a page comment that mentions the editor. For AI agents it adds MCP tools that refuse a destructive write unless the agent confirms it with a recorded reason. It judges the damage an edit does, not who made it.
 
 You need a Confluence Cloud site where you can install apps (site admin). Nothing else: the scenario below works without any AI tool. The MCP part at the end is optional.
 
@@ -41,7 +41,7 @@ If the empty page was what you meant, open the byline panel and click "Keep the 
 1. On "Payments incident runbook", click Edit.
 2. Delete everything from the heading "Mitigation" down to the end of the page. That is a little over half of the text.
 3. Click Update and reload. This time the page is not restored automatically, because it is damage but not a wipe. The byline now reads "Edit Guard: 1 risky edit".
-4. Open it. The panel says what was removed (58% of text, 3 headings), names the sections ("Removed sections: Mitigation, Customer communication, After the incident"), shows an excerpt, and offers Restore, Compare versions and Dismiss. The page also has a new comment that mentions you: "Edit Guard flagged edit N by @you: it removed 58% of text, 3 headings. Review it from Edit Guard on this page."
+4. Open it. The panel says what was removed (58% of text, 3 headings), names the sections ("Removed sections: Mitigation, Customer communication, After the incident"), shows an excerpt, and offers Restore, Compare versions and Dismiss. No page comment this time: by default Edit Guard comments only after it restores a page itself (see the settings below).
 5. Do not click Restore yet.
 
 ### d. Restore from the space review list (about 30 seconds)
@@ -50,7 +50,16 @@ If the empty page was what you meant, open the byline panel and click "Keep the 
 2. The review list shows the edit: page, edit number, editor, time, what was lost and its status. Edits restored automatically are there too.
 3. Click Restore on the flagged runbook edit. The page returns to how it was before the deletion, as a new version, and the message names both versions ("Put back version N-1 as version N+1"). The row's status now reads "Restored by <you>" with the time.
 
-The same page has three settings, for space admins only: whether wiped pages are restored automatically (on by default), whether Edit Guard comments on the page and mentions the editor (on by default), and the sensitivity. Normal flags an edit that removes half of the text, or three headings, tables, images, macros or links. Strict flags at 30% of the text or two such items. At both levels, an edit that removes every image or every table on a page is flagged too.
+The same page has three settings, for space admins only:
+
+- **Restore wiped pages automatically**, on by default.
+- **Page comments**: when Edit Guard adds a comment that mentions the editor. "Only after Edit Guard restores a page automatically" is the default. "Also when Edit Guard flags an edit for review" comments on flags too, for example "Edit Guard flagged edit N by @you: it removed 58% of text, 3 headings. Review it from Edit Guard on this page." "Never" turns comments off. Spaces set up before this setting existed keep comments off if they had switched them off, and otherwise get the default.
+- **Sensitivity.** Normal flags an edit that removes half of the text, two sections with a quarter of the text, or three headings, tables, images or macros; two removed links count as one. Strict flags at 30% of the text, one section with 15% of the text, or two such items. At both levels an edit is flagged too when it removes every table, or every image of a page that had two or more. A table counts as removed only when at least half of its text is gone, so turning a table into a list is not flagged. Removing a few dead links or a page's one image is not flagged either.
+
+### e. Every space in one list (about 30 seconds)
+
+1. Open Apps in the Confluence top navigation and choose Edit Guard.
+2. The list shows the edits of every space, newest first, with the space each one is in, and the same Restore, Compare, Keep the edit instead and Dismiss buttons. It lists only pages you can view; edits on other pages are left out entirely. There are no settings here; they stay on each space's Edit Guard page.
 
 ## 4. Optional: AI agent tools through MCP
 
@@ -86,7 +95,8 @@ Find the page id in the page URL (the number after `/pages/`). Then ask:
 - **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them, Edit Guard gets no event for edits to it and cannot read it. Add Edit Guard to the page restrictions to cover it. Adding a restriction that leaves Edit Guard out ends the protection without a warning.
 - **Deleting, trashing or moving a page is not seen.** Edit Guard watches page updates only.
 - **Padding gets past the scorer.** A wipe that leaves empty headings, an empty table or some filler text can stay under the thresholds.
-- **A short note with a link is flagged, not restored.** A page replaced by "Moved to <link>" reads as a move or retirement, so it is only flagged. Someone who wants to avoid the auto-restore can use that; the flag and the comment still tell people.
+- **A short note with a link is flagged, not restored.** A page replaced by "Moved to <link>" reads as a move or retirement, so it is only flagged. Someone who wants to avoid the auto-restore can use that; the flag still tells people, and so does a comment if the space comments on flags.
+- **Same-size rewrites pass.** Replacing text with the same amount of different text removes nothing Edit Guard counts. On Normal, deleting one section passes unless it holds half of the text; Strict flags one section with 15% of the text.
 - **Auto-restore puts back content someone removed on purpose.** To remove sensitive text for good, choose Keep the edit instead, then delete the older versions that still hold the text from page history. Edit Guard clears its own excerpt when you choose Keep.
 - **What Edit Guard keeps.** For each flagged edit: counts, a short excerpt (up to 200 characters) and the titles of removed sections, for up to 90 days. The excerpt and titles are cleared when someone restores, keeps or dismisses the edit. Restore, Keep, Dismiss and settings changes record the account and the time.
 - **Live docs edited in the editor are checked about 10 minutes late**, and only at autosave snapshots. Edits to live docs made through the API are seen within seconds. Ordinary pages are not affected.
@@ -122,6 +132,6 @@ Clean-site check (not yet done; needs a second demo site that has never seen the
 - [ ] Provision a new site with `forge site provision` or take a fresh free site, and enable Rovo.
 - [ ] Open the install link from a signed-out browser and install. Note any permission or admin screen the guide does not mention.
 - [ ] Wait two minutes. Run section 2 (the demo pages button) and section 3 exactly as written, with no other knowledge.
-- [ ] Check the byline wording, the Space apps menu path and the button names against what the guide says.
+- [ ] Check the byline wording, the Space apps menu path, the Apps menu path to the all-spaces page and the button names against what the guide says.
 - [ ] Do the admin step and the Claude Code steps in section 4 as written, on production tool names.
 - [ ] Fix every sentence that did not match what appeared.

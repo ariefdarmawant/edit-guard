@@ -243,10 +243,39 @@ Earlier, on 5.1.0 (fix round 1 of Part A), also live:
 
 Not checked live: the no-account-id refusal above, the demo button's admin gate as a non-admin, a create that fails part way, and the "put back version X as version Y" wording of the auto-restore comment (comments stayed off for auto-restores).
 
+## Noise cut (2026-11-30)
+
+Deployed to development as **5.4.0** (minor: one new module, no scope change; the site install on 5 shows Up-to-date, no approval needed). Unit-tested; not yet checked live (see the end of this section). Why: a judge named false alarms as the main design cost, since each flag posted a comment that mentions the editor.
+
+Scorer (`src/score/damage.ts`, named constants with a reason each):
+
+- A table counts as lost only when at least half of its own text is gone (`TABLE_LOST_TEXT_RATIO` 0.5), wherever a lost table counts: every table lost, the structural count, and a table or image lost with 25% of the text. `analyzeStorage` now records which blocks sit in each table (`tableBlocks`). The after-version's words are matched once each, the text outside tables first, so words the kept prose shares cannot stand in for a deleted table. A table with no text is never counted as lost.
+- A lost link is half a structural loss, rounded down after summing (`LINK_LOSS_WEIGHT`).
+- "Lost every image" flags only on a page that had 2 or more (`LOST_ALL_IMAGES_MIN`).
+- Section rule (`SECTION_LOSS`): 2 headings lost with 25% of the text flags at both levels; strict also flags 1 heading with 15%.
+- Cases, on the demo pages (`test/score.test.ts`, "noise cut"): a table turned into a bullet list with the same text, 3 dead links removed, the only image removed: ignore at both levels. The API reference table deleted with its text, 6 links removed, every image of a page with 2 or more removed, 2 of the 6 runbook sections deleted (Detection and Triage, 33% of text): flag at both levels. 1 runbook section (Triage, 15.5%): ignore on normal, flag on strict. Wipe and move-stub tests unchanged.
+- One existing test changed: "flags a table flattened to plain text" now expects ignore (the same words survive, so the table is not lost). No other expectation moved.
+- The install-guide scenario still holds: cutting the runbook from "Mitigation" down is 58% of text, 3 headings, flagged on normal.
+
+Page comments (`src/store/incidents.ts`, `src/guard/notify.ts`):
+
+- `notify: boolean` is replaced by `comments: 'auto-restores' | 'all' | 'off'`, default `'auto-restores'`. `shouldComment`: 'auto-restores' comments only after a completed auto-restore (a restore that found the page changed, or raced an edit, posts nothing); 'all' also on flags (the 5.3.0 behaviour); 'off' never.
+- Old stored settings: `notify: false` reads as 'off', `notify: true` (or no field) as 'auto-restores'. Saving writes `comments` only; a save that sends `notify` is refused like any malformed setting.
+- Event log lines carry `notify` only when a comment was attempted, so flag lines on a default space no longer show `notify: posted`.
+
+All-spaces page (`confluence:globalPage`, key `edit-guard-all-spaces`, title "Edit Guard", `src/ui/global-page.tsx`):
+
+- Lists edits of every space, newest first, with the space name and key, and the space page's actions; no settings. The resolver knows the page by its module key (`context.moduleKey`) and gives it the scope `allSpaces`.
+- Same read as `list-flagged-edits` with no space: `listViewable` in `src/ui/viewable.ts`, now shared by both (the `recent:` index through `store.listPage`). No new index. Limit 100 like the space list, at most 5 reads of 100, with "Some older edits are not listed here" when that cap stops it.
+- Every row passes the as-user view check (a failed check leaves the row out). Every action from this page re-checks the incident's page as the user first; a page the user cannot view is answered as not found, with no write and no permission call.
+- Space names: one as-user v2 `GET /wiki/api/v2/spaces?ids=...&limit=n` per 100 ids [`ids` and the scope `read:space:confluence` from the v2 reference page; the response fields `key` and `name` are an assumption, unverified live]. If it fails, the rows still list, marked "Unknown space".
+
+Not checked live yet (no site access in this run): where Confluence puts the global page (the guide says Apps in the top navigation [unverified]), that `context.moduleKey` reaches the resolver (it is in the `@forge/bridge` FullContext type), the spaces call, and the new sensitivity and comments copy on the space page.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
-- **Padding passes the scorer.** A wipe that leaves empty headings, an empty table or filler text can stay under the thresholds (headings and tables are counted, not their content; text is a share of characters).
+- **Padding passes the scorer.** A wipe that leaves empty headings, an empty table or filler text can stay under the thresholds (headings are counted, not their content; a table counts by whether its words survive; text is a share of characters).
 - **Auto-restore puts back content someone removed on purpose.** To remove sensitive text for good: choose Keep the edit instead, then delete the older versions that hold the text from page history (the current version cannot be deleted). Keep clears Edit Guard's excerpt and section titles (src/store/incidents.ts, `RESOLVED`).
 - **A confirmed agent write is the agent vouching for itself.** The reason is recorded and shown as not checked; nothing verifies it.
 - **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them (Confluence lists "Edit Guard - Can edit" in the Share dialog for pages the app created; for other restricted pages it is presumably absent unless added [assumption, not tested]), observed: the app gets **no event** for edits, and an **app-side read of the page fails**. A manual one-click restore as the user (who can see the page) is **unverified**: the spike's app-side guard threw before it ran. Fix for the user: add Edit Guard to the page's restrictions. Owner step 4; S1 and S2.

@@ -1,6 +1,6 @@
 # Edit Guard
 
-Edit Guard is an Atlassian Forge app for Confluence Cloud: guardrails for the agents and people who edit your pages. It flags page edits that remove most of a page, puts the previous version back automatically when an edit empties a page, tells the editor in a page comment, and gives AI agents MCP tools that refuse destructive writes unless the agent confirms them with a recorded reason. It judges the damage an edit does, not who made it.
+Edit Guard is an Atlassian Forge app for Confluence Cloud: guardrails for the agents and people who edit your pages. It flags page edits that remove a lot of a page, puts the previous version back automatically when an edit empties a page and tells the editor in a page comment, and gives AI agents MCP tools that refuse destructive writes unless the agent confirms them with a recorded reason. It judges the damage an edit does, not who made it.
 
 It is an entry to Atlassian Codegeist 2026, category Apps for Software Teams, bonus Best app with Atlassian MCP.
 
@@ -11,9 +11,10 @@ AI agents now write to Confluence: through Rovo, through Atlassian's MCP server 
 ## What it does
 
 - **Checks page edits it can see**, whoever or whatever made them. Confluence offers no marker for agent writes, so Edit Guard judges the damage, not the author.
-- **Flags damaging edits** on the page (a byline item, "Edit Guard: 1 risky edit") and in a review list for the space, with what was lost (counts, the titles of removed sections and a short excerpt) and one-click Restore, Compare versions and Dismiss.
+- **Flags damaging edits** on the page (a byline item, "Edit Guard: 1 risky edit"), in a review list for the space and in one list for all spaces (Apps, Edit Guard), with what was lost (counts, the titles of removed sections and a short excerpt) and one-click Restore, Compare versions and Dismiss. Each list shows only pages the viewer can open.
+- **Flags real losses, not tidying.** On the default Normal sensitivity an edit is flagged when it removes half of the text, two sections with a quarter of the text, every table, every image of a page that had two or more, or three headings, tables, images or macros (two links count as one). Strict flags at 30% of the text, one section with 15% of the text, or two such items. Turning a table into a list, pruning a few dead links or dropping a page's one screenshot is not flagged.
 - **Restores wipes automatically.** If an edit empties the page or removes about 90% of the text, Edit Guard restores the previous version as a new version, usually within a few seconds, and offers "Keep the edit instead". Auto-restore can be switched off per space. A page replaced by a short note with a link ("Moved to ...") is flagged, never restored automatically.
-- **Tells the editor.** After an auto-restore or a flag, Edit Guard adds a page comment that mentions the editor, so Confluence notifies them, for example "Edit Guard put back version 11 as version 13. Edit 12 by @Sam removed 92% of text, 2 tables, 1 heading. If that was on purpose, open Edit Guard on this page and choose Keep the edit instead." The comment gives counts only, never the removed text. Space admins can switch comments off.
+- **Tells the editor.** After an auto-restore, Edit Guard adds a page comment that mentions the editor, so Confluence notifies them, for example "Edit Guard put back version 11 as version 13. Edit 12 by @Sam removed 92% of text, 2 tables, 1 heading. If that was on purpose, open Edit Guard on this page and choose Keep the edit instead." The comment gives counts only, never the removed text. That is the default; space admins can also have flagged edits commented on, or switch comments off.
 - **Records who decided.** Restore, Keep and Dismiss record the account and the time, and the byline and the review list show them ("Restored by Sam, 5 min ago"). Settings record who saved them and when.
 - **Gives agents safe tools.** `safe-update-page` runs the same check before it writes and refuses a destructive change, saying what would be lost. The agent can repeat the call with `confirm_destructive` and a reason. The write is then made, never auto-restored, and the reason shows in the review list.
 
@@ -29,16 +30,17 @@ flowchart LR
   A --> R
   R --> B[Page byline panel]
   R --> L[Space review list and settings]
+  R --> G[All-spaces review list]
   M[Agent via MCP: get-page, safe-update-page, list-flagged-edits, restore-page] --> S
   M -->|confirmed write with reason| R
 ```
 
 1. The trigger (`src/guard/on-update.ts`) receives each `avi:confluence:updated:page` and `avi:confluence:snapshotted:page` event, reads the new and previous version through the Confluence REST API v2, and scores the pair.
-2. The scorer (`src/score/damage.ts`) compares the storage-format bodies: share of text removed and the counts of images, tables, macros, headings and links before and after. Levels are ignore, flag and wipe. Thresholds are tested against fixtures in `test/fixtures`.
+2. The scorer (`src/score/damage.ts`) compares the storage-format bodies: share of text removed and the counts of images, tables, macros, headings and links before and after. A table counts as lost only when at least half of its own text is gone, a lost link counts as half, and deleted sections are judged by headings lost together with the share of text. Levels are ignore, flag and wipe. Thresholds are named constants, tested against fixtures in `test/fixtures` and the demo pages.
 3. A wipe on a space with auto-restore on is restored with the v1 version-restore endpoint. Before each of its writes (auto-restore, manual restore, Keep), Edit Guard stores a short-lived marker for the version it is about to create, with the message and the expected author. The trigger skips a version as Edit Guard's own only when the marker matches; a version that merely carries the "Restored by Edit Guard" message is scored like any other edit. A KVS claim with a 120 second TTL makes a restore happen once per incident. A restore is skipped when the damaged version is no longer the latest.
-4. After an auto-restore or a flag, the app posts one page comment (v2 footer comments, as the app) that mentions the editor, if the space's comment setting is on. A failed comment never undoes the restore.
+4. After an auto-restore, the app posts one page comment (v2 footer comments, as the app) that mentions the editor. The space's comment setting decides: only after auto-restores (the default), also on flags, or never. A failed comment never undoes the restore.
 5. Incidents live in Forge storage (`src/store/incidents.ts`): page id, version, editor, time, counts, the titles of removed headings (at most 5) and a short excerpt of what was removed (up to 200 characters), an agent's reason when there is one, and who resolved it and when. Records expire 90 days after the edit. The excerpt and the section titles are cleared when someone restores, keeps or dismisses the edit.
-6. The page byline and the space page (`src/ui`, UI Kit) read those records and act as the signed-in user. Space admins can add four demo pages to a space from the space page.
+6. The page byline, the space page and the all-spaces page (`src/ui`, UI Kit) read those records and act as the signed-in user. Every list row and every action checks, as that user, that they can view the page. Space admins can add four demo pages to a space from the space page.
 7. The four MCP tools (`src/mcp/actions.ts`, module `rovo:mcp`) run as the calling user. `list-flagged-edits` never returns excerpts or section titles.
 
 ## Runs on Atlassian
@@ -76,11 +78,14 @@ What was checked on a live site, with timings and raw responses, is recorded in 
 - Pages restricted so that Edit Guard cannot see them are not protected: no event arrives and the app cannot read them. Adding a restriction that leaves Edit Guard out ends the protection without a warning.
 - Deleting, trashing or moving a page is not seen. Edit Guard watches page updates only.
 - A wipe padded with filler passes the scorer: empty headings, an empty table or a few lines of junk text can keep an edit under the thresholds.
+- A same-size rewrite passes: replacing text with the same amount of different text removes nothing the scorer counts. On Normal, deleting one section passes unless it holds half of the text.
+- Moving content counts as removing it. Moving half a page to a child page is flagged, because Edit Guard sees one page at a time.
 - Auto-restore also puts back content someone removed on purpose. To remove sensitive text for good, choose Keep the edit instead, then delete the older versions that still hold the text from page history (Confluence does not let you delete the current version). Edit Guard's own excerpt of it is cleared when you choose Keep.
 - A confirmed agent write is the agent vouching for itself. Edit Guard records the reason the agent gave but does not check it.
 - Edits to live docs made in the editor are seen about 10 minutes late, at autosave snapshots.
 - Events in the first one to two minutes after an install were not delivered in our checks.
 - The agent gate judges damage, not intent. A same-size rewrite, several small edits that each stay under the threshold, and a confirmed destructive write (which needs a reason and is recorded) all pass by design.
+- The all-spaces list reads at most five batches of 100 records looking for pages the viewer can open; past that it says older edits may be missing, and each space's own list has them.
 - The MCP tools need an org admin to enable "Expose tools to MCP-compatible apps" and Rovo active on the organization. `rovo:mcp` is a Preview module.
 - Edits made through Atlassian's MCP server were not tested live. Edit Guard's own MCP tools were called from Claude Code on a development site. An edit through any client, Atlassian's MCP server included, should reach Confluence as an ordinary page update, which the trigger checks; that is inferred from the event payloads, not yet shown.
 - Confluence pages only. No Jira.
