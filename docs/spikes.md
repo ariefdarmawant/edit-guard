@@ -19,7 +19,7 @@ Status: all spikes done. S1-S3 and the Task 3 checks were made through the app's
 
 ## What was deployed at 4.4.0 (development)
 
-The current development deploy is 5.3.0. What changed since 4.4.0 (write markers instead of the message-prefix skip, page comments and the `write:comment:confluence` scope, the scorer changes, record expiry, the audit fields, the demo pages button) is in "Part A changes" and "Part B check" below; this section describes 4.4.0.
+The current development deploy is 5.7.0. What changed since 4.4.0 (write markers instead of the message-prefix skip, page comments and the `write:comment:confluence` scope, the scorer changes, record expiry, the audit fields, the demo pages button) is in "Part A changes" and "Part B check" below; this section describes 4.4.0.
 
 - Trigger `page-edits` on `avi:confluence:updated:page` and `avi:confluence:snapshotted:page`, `ignoreSelf: false`, handler `onPageEvent` (`src/guard/on-update.ts`): scores each edit against the previous version, records `flag` and `wipe` edits as incidents, auto-restores wipes (one restore per incident, guarded by a `restore-claim:<id>` KVS key with a 120 s TTL, released once the outcome is recorded or Confluence refused the write, and kept until it expires after a failure that may still land; a restore that raced a newer edit is undone at once), skips versions whose message starts with "Restored by Edit Guard". Confluence and KVS calls are retried on 429 and 5xx within a 10 s wait budget. If a failure that may pass outlasts it before the incident is recorded, the handler returns an `InvocationError` from `@forge/events` so Forge delivers the event again (30 s, doubling, or Confluence's Retry-After, at most 900 s; at most four redeliveries), per developer.atlassian.com/platform/forge/events-reference/product_events/ ("Retry Atlassian app events") [documented; a redelivery has not been observed live].
 - Byline item `edit-guard-byline` (UI Kit, `src/ui/byline.tsx`, resolver `ui-resolver`, title from `dynamicProperties` function `byline-properties`): "Edit Guard: N risky edit(s)", "Restored automatically" (latest incident auto-restored, under 24 h old) or "Edit Guard". Panel: what was lost, editor, time, Restore / Compare versions / Dismiss on an open edit, Compare versions / Dismiss once the page changed since, Keep the edit instead / Compare versions after a restore. All Confluence calls as the clicking user.
@@ -321,7 +321,9 @@ Live results on 5.6.0, run by the controller from Claude Code on the same test p
 | the same, confirmed with a reason | written as v12; listed open with the agent's reason; not auto-restored after 20 s |
 | restore-page | v13, 6 sections back |
 
-Not exercised live: append-to-page, a stale baseVersion, a page made in the editor with layouts and macros.
+Not exercised live at 5.6.0: append-to-page, a stale baseVersion, a page made in the editor with layouts and macros.
+
+On 5.7.0, from Claude Code: append-to-page after "After the incident" wrote v14 (section 5); edit-section "Detection" wrote v15 with "Section 1 was changed (removed 13% of text)"; the stricter storage check accepted four pages saved in the editor (a spike page, a live doc, an onboarding page, an auto-restore test page): replace-text answered `no-match`, never `unsupported`. Still not exercised live: a stale baseVersion, and an editor page with a layout, an expand macro and a code block.
 
 ### Fix round 1 (review), 5.7.0
 

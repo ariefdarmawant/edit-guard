@@ -63,7 +63,7 @@ Edit Guard runs on Atlassian: no external egress, no remote. Confluence keeps th
 ## Accomplishments that we are proud of
 
 - In recorded checks on a live site, a wiped page was restored 2.4 to 4.8 seconds after the damaging write, and the restored body was byte-identical to the version it came from.
-- The failure from the community report, reproduced: Claude Code, connected to Atlassian's MCP server, emptied the runbook page; Edit Guard restored it in 4.8 seconds and told the user in a page comment.
+- The failure the community report describes, a page body emptied through Atlassian's MCP server, checked live: Claude Code, connected to Atlassian's MCP server, emptied the runbook page; Edit Guard restored it in 4.8 seconds and told the user in a page comment.
 - An agent using Edit Guard's own tools changed one section of the runbook and left every byte outside that section as it was.
 - The restore never triggers the guard again, tested live with a restore to an empty version.
 - An agent calling Edit Guard from Claude Code was refused on a wipe with a plain explanation (on our test page: 100% of text, 1 table, 1 heading), and its confirmed write with a reason showed in the review list.

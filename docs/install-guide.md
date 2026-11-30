@@ -75,7 +75,7 @@ Edit Guard exposes seven tools to MCP clients. They run as the person who signs 
 | `list-flagged-edits` | Lists flagged edits on pages you can view, with any reason an agent gave. |
 | `restore-page` | Restores the version before a flagged edit, while that edit is still the latest. |
 
-Every write tool needs the version the agent read and runs the same check: a change that removes a lot is refused with what would be lost, until the agent repeats it with `confirm_destructive` and a reason. A written result gives the new version and, when the change removed anything, how much ("Section 2 was changed (removed 7% of text). The page is now version 10.").
+Every write tool needs the version the agent read and runs the same check: a change that removes a lot is refused with what would be lost, until the agent repeats it with `confirm_destructive` and a reason. A written result gives the new version and, when the change removed anything, how much ("Section 1 was changed (removed 13% of text). The page is now version 15.").
 
 Agents that use Atlassian's own MCP server instead are still covered, after the fact: their writes reach Confluence as ordinary page updates. In our check, Claude Code connected to Atlassian's MCP server replaced the body of "Payments incident runbook" with an empty paragraph; Edit Guard restored the page 4.8 seconds later and posted its comment mentioning the user, exactly as in section 3a.
 
@@ -96,13 +96,13 @@ Find the page id in the page URL (the number after `/pages/`). Use the page "Pay
 These are the results we got on a development install (version numbers depend on the page's history):
 
 1. "Show me the outline of page `<id>` with get-page, outlineOnly true." The reply lists six sections, from "Payments incident runbook" (index 0, level 1) to "After the incident" (index 5), and no body.
-2. "Use edit-section on the section 'Triage' to turn its text into two bullet points, one for severity one and one for severity two, with the same meaning." The write goes through as a new version. Everything outside the Triage section is unchanged, to the byte; Compare versions in page history shows the same.
+2. "Use edit-section on the section 'Triage' to turn its text into two bullet points, one for severity one and one for severity two, with the same meaning." The write goes through as a new version. Everything outside the Triage section is unchanged, to the byte.
 3. "Use edit-section on the section 'Rollback'." The page has no such section: Edit Guard answers `no-match` and writes nothing.
 4. "Use replace-text to change 'thirty minutes' to '30 minutes'." Edit Guard answers that the text occurs 3 times and asks for `all: true`. "Yes, replace all of them." Three replacements, one new version.
 5. "Use edit-section to replace the section 'Payments incident runbook' with the single line 'Moved to the new runbook.'" That heading starts the whole page, so the change would remove 98% of the text and 5 headings. Edit Guard refuses and says so, and the page is unchanged.
-6. "Do it anyway, with confirm_destructive true and the reason 'Moving to the new runbook'." The write goes through. Space apps, Edit Guard lists it as open with the agent's reason, and it is not restored automatically.
+6. "Do it anyway, with confirm_destructive true and the reason 'Live check of the edit tools'." The write goes through. list-flagged-edits shows it as open with the agent's reason, and it is not restored automatically.
 7. "Undo it with restore-page, using the incident id from list-flagged-edits." The page is back, with its six sections.
-8. To add text without touching the rest: "Use append-to-page to add the paragraph 'Last reviewed on 30 November.' at the end of the section 'After the incident'."
+8. To add text without touching the rest: "Use append-to-page to add the paragraph 'Last reviewed on 30 November.' at the end of the section 'After the incident'." The paragraph is added at the end of that section as a new version.
 
 ### Try it: a refusal, then a confirmed write
 
