@@ -11,6 +11,7 @@ import { ConfluenceError, NotPermitted, type PageVersion } from '../src/confluen
 import { RESTORE_PREFIX } from '../src/guard/restore';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
 import { bylineTitle, createUiHandlers, keepMessage, type UiClient } from '../src/ui/resolvers';
+import demoData from '../scripts/demo-pages.json';
 
 const SPACE = '4292621';
 const PAGE = '4423681';
@@ -24,7 +25,12 @@ type FakePage = { title: string; versions: Version[]; canView: boolean; canEdit:
 /** Fake Confluence as seen by one user: per-page history, view and edit rights, space admin flag. */
 function fakeConfluence() {
   const pages = new Map<string, FakePage>();
-  const state = { spaceAdmin: false, beforeRestore: undefined as undefined | ((pageId: string) => void) };
+  const state = {
+    spaceAdmin: false,
+    beforeRestore: undefined as undefined | ((pageId: string) => void),
+    /** Page titles in the space, for the demo pages button. */
+    titles: new Set<string>(),
+  };
   const page = (id: string) => {
     const p = pages.get(id);
     if (!p) throw new Error(`no fake page ${id}`);
@@ -58,6 +64,12 @@ function fakeConfluence() {
       if (!page(id).canView) return [];
       const ops = [{ operation: 'read', targetType: 'page' }];
       return page(id).canEdit ? [...ops, { operation: 'update', targetType: 'page' }] : ops;
+    }),
+    pageTitleTaken: vi.fn(async (_spaceId: string, title: string) => state.titles.has(title)),
+    createPage: vi.fn(async (_spaceId: string, title: string, _storage: string) => {
+      if (state.titles.has(title)) throw new ConfluenceError('create page failed with HTTP 400', 400);
+      state.titles.add(title);
+      return { id: String(7000 + state.titles.size) };
     }),
     spaceOperations: vi.fn(async (_id: string) =>
       state.spaceAdmin
@@ -174,7 +186,41 @@ describe('pageStatus', () => {
   });
 });
 
+describe('pageStatus: recent decisions (B1)', () => {
+  beforeEach(() => fake.addPage(PAGE, 9));
+  const decided = (version: number, status: Incident['status'], hoursAgo: number) =>
+    incident({ version, status, resolvedBy: 'acct-person', resolvedAt: new Date(NOW - hoursAgo * HOUR).toISOString() });
+
+  it('lists what people decided in the last 24 hours, newest decision first', async () => {
+    await store.put(decided(2, 'kept', 2));
+    await store.put(decided(4, 'restored', 1));
+    await store.put(decided(6, 'dismissed', 25));
+    await store.put(incident({ version: 8, status: 'auto-restored', restoredVersion: 9 }));
+    const s = await ui.pageStatus({ pageId: PAGE });
+    expect(s.recent?.map((i) => i.id)).toEqual([`${PAGE}:4`, `${PAGE}:2`]);
+  });
+
+  it('shows at most three, and leaves the key out when there are none', async () => {
+    for (const v of [2, 3, 4, 5]) await store.put(decided(v, 'dismissed', 6 - v));
+    expect((await ui.pageStatus({ pageId: PAGE })).recent?.map((i) => i.version)).toEqual([5, 4, 3]);
+    store = createMemoryStore();
+    ui = createUiHandlers({ client: fake.client, store, now: () => NOW, sleep: async () => {} });
+    expect(await ui.pageStatus({ pageId: PAGE })).toEqual({ open: [] });
+  });
+
+  it('shows nothing to a user who cannot view the page', async () => {
+    fake.page(PAGE).canView = false;
+    await store.put(decided(4, 'restored', 1));
+    expect(await ui.pageStatus({ pageId: PAGE })).toEqual({ open: [] });
+  });
+});
+
 describe('pageTitle (byline title function)', () => {
+  it('does not claim more than Edit Guard knows on a page with no records (B3)', async () => {
+    const t = await ui.pageTitle({ pageId: PAGE });
+    expect(t).toEqual({ title: 'Edit Guard', tooltip: 'No risky edits recorded on this page.' });
+  });
+
   it('needs no Confluence call and returns only the title and tooltip', async () => {
     await store.put(incident({ version: 2 }));
     const t = await ui.pageTitle({ pageId: PAGE });
@@ -208,6 +254,8 @@ describe('restore', () => {
     expect([target, as]).toEqual([4, 'user']);
     expect(message.startsWith(RESTORE_PREFIX)).toBe(true);
     expect(await store.get(`${PAGE}:5`)).toMatchObject({ status: 'restored', restoredVersion: 6 });
+    // B4: both versions, so history readers can match them.
+    expect(r.message).toBe('Put back version 4 as version 6, so the page is as it was before edit 5. Reload the page to see it.');
   });
 
   it('returns changed-since and writes nothing when the page changed since the damaging edit', async () => {
@@ -316,6 +364,7 @@ describe('keepEdit', () => {
     expect(keepMessage(5).startsWith(RESTORE_PREFIX)).toBe(true); // the trigger must skip it
     expect(fake.page(PAGE).versions[6].storage).toBe(fake.page(PAGE).versions[4].storage);
     expect((await store.get(`${PAGE}:5`))?.status).toBe('kept');
+    expect(r.message).toBe('Edit 5 is back on the page as version 7. Reload the page to see it.');
   });
 
   it('works after a manual restore too', async () => {
@@ -534,6 +583,13 @@ describe('spaceList', () => {
     expect(row).toMatchObject({ resolvedBy: 'acct-person', resolvedAt: new Date(NOW).toISOString() });
   });
 
+  it('carries the version a restore created (B4)', async () => {
+    fake.addPage(PAGE, 6);
+    await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
+    const [row] = await ui.spaceList({ spaceId: SPACE, limit: 50 });
+    expect(row).toMatchObject({ prevVersion: 4, restoredVersion: 6 });
+  });
+
   it('checks each page once and caps the limit', async () => {
     fake.addPage(PAGE, 9);
     for (const v of [3, 5, 7]) await store.put(incident({ version: v }));
@@ -595,6 +651,96 @@ describe('settings', () => {
       expect(r).toMatchObject({ ok: false });
     }
     expect(await store.getSettings(SPACE)).toEqual(DEFAULTS);
+  });
+});
+
+describe('addDemoPages (B5)', () => {
+  const titles = demoData.pages.map((p) => p.title);
+
+  it('creates the four demo pages in the space as the user, with the bundled storage bodies', async () => {
+    fake.state.spaceAdmin = true;
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'done', created: titles, skipped: [], failed: [] });
+    expect(r.message).toBe(`Added 4 demo pages to this space: ${titles.join(', ')}.`);
+    expect(fake.client.createPage.mock.calls).toEqual(demoData.pages.map((p) => [SPACE, p.title, p.body]));
+  });
+
+  it('skips titles that already exist, and says so', async () => {
+    fake.state.spaceAdmin = true;
+    fake.state.titles.add(titles[0]).add(titles[2]);
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'done', created: [titles[1], titles[3]], skipped: [titles[0], titles[2]], failed: [] });
+    expect(r.message).toBe(
+      `Added 2 demo pages to this space: ${titles[1]}, ${titles[3]}. Already here, left as they are: ${titles[0]}, ${titles[2]}.`,
+    );
+    expect(fake.client.createPage).toHaveBeenCalledTimes(2);
+  });
+
+  it('adds nothing a second time', async () => {
+    fake.state.spaceAdmin = true;
+    await ui.addDemoPages({ spaceId: SPACE });
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'done', created: [], skipped: titles });
+    expect(r.message).toBe('The 4 demo pages are already in this space, so nothing was added.');
+    expect(fake.client.createPage).toHaveBeenCalledTimes(4);
+  });
+
+  it('refuses a user who is not a space admin and creates nothing', async () => {
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'not-permitted', message: 'Only space admins can add the demo pages.' });
+    expect(fake.client.pageTitleTaken).not.toHaveBeenCalled();
+    expect(fake.client.createPage).not.toHaveBeenCalled();
+  });
+
+  it('says so when the permission check fails, and creates nothing', async () => {
+    fake.client.spaceOperations.mockRejectedValueOnce(new ConfluenceError('HTTP 503', 503));
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'error', message: 'Edit Guard could not check your permissions. Try again in a moment.' });
+    expect(fake.client.createPage).not.toHaveBeenCalled();
+  });
+
+  it('carries on past a page it could not create, and names it', async () => {
+    fake.state.spaceAdmin = true;
+    fake.client.createPage.mockRejectedValueOnce(new NotPermitted('create page'));
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'partial', created: titles.slice(1), skipped: [], failed: [titles[0]] });
+    expect(r.message).toBe(
+      `Added 3 demo pages to this space: ${titles.slice(1).join(', ')}. Could not add: ${titles[0]}. Try again in a moment.`,
+    );
+  });
+
+  it('counts a page another click created meanwhile as already here', async () => {
+    fake.state.spaceAdmin = true;
+    fake.client.pageTitleTaken.mockResolvedValueOnce(false); // checked before the other click created it
+    fake.state.titles.add(titles[0]);
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ created: titles.slice(1), skipped: [titles[0]], failed: [] });
+  });
+
+  it('retries a create that may have landed, and counts it as created once it is there', async () => {
+    fake.state.spaceAdmin = true;
+    const real = fake.client.createPage.getMockImplementation()!;
+    fake.client.createPage.mockImplementationOnce(async (...a) => {
+      await real(...a);
+      throw new ConfluenceError('create page failed with HTTP 502', 502);
+    });
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'done', created: titles, skipped: [], failed: [] });
+  });
+
+  it('fails a page whose title lookup fails, rather than risk a duplicate', async () => {
+    fake.state.spaceAdmin = true;
+    fake.client.pageTitleTaken.mockRejectedValueOnce(new NotPermitted('pages'));
+    const r = await ui.addDemoPages({ spaceId: SPACE });
+    expect(r).toMatchObject({ status: 'partial', failed: [titles[0]] });
+    expect(fake.client.createPage).toHaveBeenCalledTimes(3);
+  });
+
+  it('logs one line with counts only', async () => {
+    fake.state.spaceAdmin = true;
+    await ui.addDemoPages({ spaceId: SPACE });
+    expect(JSON.parse(logged())).toEqual({ action: 'demo-pages', spaceId: SPACE, result: 'done', created: 4, skipped: 0, failed: 0 });
+    expect(logged()).not.toContain(demoData.pages[0].body.slice(0, 40));
   });
 });
 

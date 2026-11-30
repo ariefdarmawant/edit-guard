@@ -20,8 +20,9 @@ import ForgeReconciler, {
   xcss,
 } from '@forge/react';
 import type { SpaceSettings } from '../store/incidents';
-import type { ActionResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
+import type { ActionResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
 import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
+import { agentReasonText, decidedBy, removedSectionsText, restoredAsText } from './copy';
 
 const LIMIT = 100;
 const ROWS_PER_PAGE = 20;
@@ -60,20 +61,55 @@ function PageCell({ r }: { r: SpaceRow }) {
 }
 
 function LostCell({ r }: { r: SpaceRow }) {
+  const sections = removedSectionsText(r.removedHeadings);
   return (
     <Stack space="space.025">
       <Text>{r.level === 'wipe' ? `Emptied: ${r.lost}` : r.lost}</Text>
+      {sections ? <Text size="small">{sections}</Text> : null}
       {r.excerpt ? (
         <Text size="small" color="color.text.subtle" maxLines={2}>
           {r.excerpt}
         </Text>
       ) : null}
-      {r.agentReason ? (
-        <Text size="small">AI agent's reason: {r.agentReason}</Text>
-      ) : null}
+      {r.agentReason ? <Text size="small">{agentReasonText(r.agentReason)}</Text> : null}
       {r.note ? (
         <Text size="small" color="color.text.warning">
           {r.note}
+        </Text>
+      ) : null}
+    </Stack>
+  );
+}
+
+function EditorCell({ r }: { r: SpaceRow }) {
+  return (
+    <Stack space="space.025">
+      {r.editorId ? <User accountId={r.editorId} /> : <Text>Unknown</Text>}
+      {r.agentReason ? (
+        <Text size="small" color="color.text.subtle">
+          Through an AI agent, as this person
+        </Text>
+      ) : null}
+    </Stack>
+  );
+}
+
+/** The status, who decided and when (A5), and the versions a restore used (B4). */
+function StatusCell({ r }: { r: SpaceRow }) {
+  const by = decidedBy(r.status);
+  const versions = r.status === 'restored' || r.status === 'auto-restored' ? restoredAsText(r) : '';
+  return (
+    <Stack space="space.050">
+      <StatusLozenge status={r.status} />
+      {by ? (
+        <Text size="small">
+          {by} {r.resolvedBy ? <User accountId={r.resolvedBy} /> : 'someone'}
+          {r.resolvedAt ? `, ${when(r.resolvedAt)}` : ''}
+        </Text>
+      ) : null}
+      {versions ? (
+        <Text size="small" color="color.text.subtle">
+          {versions}
         </Text>
       ) : null}
     </Stack>
@@ -165,15 +201,15 @@ function Incidents({ onResult }: { onResult: (r: ActionResult) => void }) {
       head={HEAD}
       isLoading={rows === undefined}
       rowsPerPage={ROWS_PER_PAGE}
-      emptyView={<Text>No damaging edits found in this space yet. Edit Guard checks every page update.</Text>}
+      emptyView={<Text>No damaging edits recorded in this space yet.</Text>}
       rows={(rows ?? []).map((r) => ({
         key: r.id,
         cells: [
           { key: 'page', content: <PageCell r={r} /> },
-          { key: 'editor', content: r.editorId ? <User accountId={r.editorId} /> : <Text>Unknown</Text> },
+          { key: 'editor', content: <EditorCell r={r} /> },
           { key: 'time', content: <Text>{when(r.at)}</Text> },
           { key: 'lost', content: <LostCell r={r} /> },
-          { key: 'status', content: <StatusLozenge status={r.status} /> },
+          { key: 'status', content: <StatusCell r={r} /> },
           { key: 'actions', content: <Actions r={r} busy={busy} act={act} /> },
         ],
       }))}
@@ -214,7 +250,10 @@ function Settings() {
     return message ? <SectionMessage appearance="error">{message.text}</SectionMessage> : <Spinner label="Loading" />;
   }
 
-  const dirty = draft.autoRestore !== view.settings.autoRestore || draft.sensitivity !== view.settings.sensitivity;
+  const dirty =
+    draft.autoRestore !== view.settings.autoRestore ||
+    draft.sensitivity !== view.settings.sensitivity ||
+    draft.notify !== view.settings.notify;
   const save = async () => {
     setSaving(true);
     setMessage(undefined);
@@ -233,53 +272,108 @@ function Settings() {
   };
 
   return (
-    <Box xcss={panel}>
-      <Stack space="space.250">
-        <Heading size="small">Settings for this space</Heading>
-        {!view.canEdit ? (
-          <SectionMessage appearance="information">Only space admins can change these settings.</SectionMessage>
-        ) : null}
-        <Stack space="space.050">
-          <Inline space="space.100" alignBlock="center">
-            <Toggle
-              id="auto-restore"
-              isChecked={draft.autoRestore}
+    <Stack space="space.400">
+      <Box xcss={panel}>
+        <Stack space="space.250">
+          <Heading size="small">Settings for this space</Heading>
+          {!view.canEdit ? (
+            <SectionMessage appearance="information">Only space admins can change these settings.</SectionMessage>
+          ) : null}
+          <Stack space="space.050">
+            <Inline space="space.100" alignBlock="center">
+              <Toggle
+                id="auto-restore"
+                isChecked={draft.autoRestore}
+                isDisabled={!view.canEdit || saving}
+                onChange={() => setDraft({ ...draft, autoRestore: !draft.autoRestore })}
+              />
+              <Label labelFor="auto-restore">Restore wiped pages automatically</Label>
+            </Inline>
+            <Text size="small" color="color.text.subtle">
+              When an edit empties a page or removes almost all of it, Edit Guard puts the previous version back at
+              once. Anyone who can edit the page can keep the edit instead.
+            </Text>
+          </Stack>
+          <Stack space="space.050">
+            <Inline space="space.100" alignBlock="center">
+              <Toggle
+                id="notify"
+                isChecked={draft.notify}
+                isDisabled={!view.canEdit || saving}
+                onChange={() => setDraft({ ...draft, notify: !draft.notify })}
+              />
+              <Label labelFor="notify">Comment on the page and mention the editor</Label>
+            </Inline>
+            <Text size="small" color="color.text.subtle">
+              When Edit Guard restores or flags an edit, it adds a page comment that mentions the person who made the
+              edit, so Confluence tells them. The comment says what was removed in counts only, never the text.
+            </Text>
+          </Stack>
+          <Stack space="space.050">
+            <Label labelFor="sensitivity">Sensitivity</Label>
+            <RadioGroup
+              name="sensitivity"
+              options={SENSITIVITY}
+              value={draft.sensitivity}
               isDisabled={!view.canEdit || saving}
-              onChange={() => setDraft({ ...draft, autoRestore: !draft.autoRestore })}
+              onChange={(e) =>
+                setDraft({ ...draft, sensitivity: e.target.value === 'strict' ? 'strict' : 'normal' })
+              }
             />
-            <Label labelFor="auto-restore">Restore wiped pages automatically</Label>
+            <Text size="small" color="color.text.subtle">
+              At both levels, an edit that removes every image or every table on a page is flagged too.
+            </Text>
+          </Stack>
+          {message ? (
+            <SectionMessage appearance={message.ok ? 'success' : 'error'}>{message.text}</SectionMessage>
+          ) : null}
+          <Inline>
+            <LoadingButton
+              appearance="primary"
+              isLoading={saving}
+              isDisabled={!view.canEdit || !dirty}
+              onClick={() => void save()}
+            >
+              Save settings
+            </LoadingButton>
           </Inline>
-          <Text size="small" color="color.text.subtle">
-            When an edit empties a page or removes almost all of it, Edit Guard puts the previous version back at
-            once. Anyone who can edit the page can keep the edit instead.
-          </Text>
         </Stack>
-        <Stack space="space.050">
-          <Label labelFor="sensitivity">Sensitivity</Label>
-          <RadioGroup
-            name="sensitivity"
-            options={SENSITIVITY}
-            value={draft.sensitivity}
-            isDisabled={!view.canEdit || saving}
-            onChange={(e) =>
-              setDraft({ ...draft, sensitivity: e.target.value === 'strict' ? 'strict' : 'normal' })
-            }
-          />
-          <Text size="small" color="color.text.subtle">
-            At both levels, an edit that removes every image or every table on a page is flagged too.
-          </Text>
-        </Stack>
-        {message ? (
-          <SectionMessage appearance={message.ok ? 'success' : 'error'}>{message.text}</SectionMessage>
-        ) : null}
+      </Box>
+      {view.canEdit ? <DemoPages /> : null}
+    </Stack>
+  );
+}
+
+const DEMO_APPEARANCE = { done: 'success', partial: 'warning', 'not-permitted': 'error', error: 'error' } as const;
+
+/** Space admins only: adds the four demo pages to this space, as the admin. */
+function DemoPages() {
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState<DemoResult | undefined>();
+  const add = async () => {
+    setRunning(true);
+    setResult(undefined);
+    try {
+      setResult(await call<DemoResult>('addDemoPages'));
+    } catch {
+      setResult({ status: 'error', message: failed().message, created: [], skipped: [], failed: [] });
+    } finally {
+      setRunning(false);
+    }
+  };
+  return (
+    <Box xcss={panel}>
+      <Stack space="space.150">
+        <Heading size="small">Demo pages</Heading>
+        <Text>
+          Adds four sample pages to this space, created as you: a payments runbook, an API reference, an onboarding
+          guide and release notes. Wipe or cut one to see Edit Guard at work. A page whose title is already in the
+          space is left as it is.
+        </Text>
+        {result ? <SectionMessage appearance={DEMO_APPEARANCE[result.status]}>{result.message}</SectionMessage> : null}
         <Inline>
-          <LoadingButton
-            appearance="primary"
-            isLoading={saving}
-            isDisabled={!view.canEdit || !dirty}
-            onClick={() => void save()}
-          >
-            Save settings
+          <LoadingButton isLoading={running} onClick={() => void add()}>
+            Add demo pages to this space
           </LoadingButton>
         </Inline>
       </Stack>

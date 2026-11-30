@@ -31,6 +31,13 @@ describe('commentBody', () => {
     );
   });
 
+  it('names the version put back and the version that holds it, when known (B4)', () => {
+    expect(commentBody('restored', incident({ restoredVersion: 13 }))).toBe(
+      `<p>Edit Guard put back version 11 as version 13. Edit 12 by ${mention} removed 92% of text, 2 tables, 1 heading. ` +
+        'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.</p>',
+    );
+  });
+
   it('says an edit was flagged and where to review it', () => {
     expect(commentBody('flagged', incident({ status: 'open' }))).toBe(
       `<p>Edit Guard flagged edit 12 by ${mention}: it removed 92% of text, 2 tables, 1 heading. ` +

@@ -21,9 +21,11 @@ import {
   NotPermitted,
   canView,
   createFooterComment,
+  createPage,
   getCurrent,
   getPageVersion,
   pageOperations,
+  pageTitleTaken,
   restoreVersion,
   spaceIdByKey,
   spaceOperations,
@@ -160,6 +162,49 @@ describe('restoreVersion', () => {
   it('rejects a response without a version number', async () => {
     requestConfluence.mockResolvedValue(res(200, {}));
     await expect(restoreVersion('1', 1, 'm', 'app')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+});
+
+describe('createPage (demo pages, B5)', () => {
+  it('posts a v2 page in storage format as the user and returns its id', async () => {
+    requestConfluence.mockResolvedValue(res(200, { id: '6000001', title: 'Release notes 2.4' }));
+    expect(await createPage('4292621', 'Release notes 2.4', '<p>Notes</p>')).toEqual({ id: '6000001' });
+    const [as, path, init] = requestConfluence.mock.calls[0];
+    expect(as).toBe('user');
+    expect(String(path)).toBe('/wiki/api/v2/pages');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body)).toEqual({
+      spaceId: '4292621',
+      status: 'current',
+      title: 'Release notes 2.4',
+      body: { representation: 'storage', value: '<p>Notes</p>' },
+    });
+  });
+
+  it('maps 403 and surfaces other failures with their status', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    await expect(createPage('1', 't', '<p/>')).rejects.toBeInstanceOf(NotPermitted);
+    requestConfluence.mockResolvedValueOnce(res(400));
+    await expect(createPage('1', 't', '<p/>')).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe('pageTitleTaken (demo pages, B5)', () => {
+  it('looks the title up in the space as the user and matches it exactly', async () => {
+    requestConfluence.mockResolvedValueOnce(res(200, { results: [{ id: '1', title: 'Release notes 2.4' }] }));
+    expect(await pageTitleTaken('4292621', 'Release notes 2.4')).toBe(true);
+    const [as, path] = requestConfluence.mock.calls[0];
+    expect(as).toBe('user');
+    expect(String(path)).toBe('/wiki/api/v2/spaces/4292621/pages?title=Release notes 2.4&limit=5');
+    requestConfluence.mockResolvedValueOnce(res(200, { results: [{ id: '2', title: 'release notes 2.4' }] }));
+    expect(await pageTitleTaken('4292621', 'Release notes 2.4')).toBe(false);
+    requestConfluence.mockResolvedValueOnce(res(200, { results: [] }));
+    expect(await pageTitleTaken('4292621', 'Release notes 2.4')).toBe(false);
+  });
+
+  it('throws on a failed lookup instead of guessing', async () => {
+    requestConfluence.mockResolvedValueOnce(res(503));
+    await expect(pageTitleTaken('1', 't')).rejects.toMatchObject({ status: 503 });
   });
 });
 

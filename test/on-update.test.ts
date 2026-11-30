@@ -331,7 +331,7 @@ describe('onPageUpdate', () => {
       const [c, ...rest] = comments(client);
       expect(rest).toEqual([]);
       expect(c).toMatchObject({ pageId: PAGE, as: 'app' });
-      expect(c.storage).toMatch(/^<p>Edit Guard put this page back\. Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> removed /);
+      expect(c.storage).toMatch(/^<p>Edit Guard put back version 1 as version 3\. Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> removed /);
       const [i] = await incidents();
       expect(i.status).toBe('auto-restored');
       expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored', notify: 'posted' }]);
@@ -534,7 +534,7 @@ describe('onPageUpdate', () => {
       const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
       await onPageUpdate(event(2), deps(client)); // flagged
       const i = (await store.get(`${PAGE}:2`))!;
-      expect(await restoreIfLatest(i, 'user', 'manual', { client, store, sleep }, PERSON)).toBe('restored');
+      expect(await restoreIfLatest(i, 'user', 'manual', { client, store, sleep }, PERSON)).toEqual({ status: 'restored', restoredVersion: 3 });
       expect(await store.getWriteMarker(PAGE, 3)).toMatchObject({ writer: 'user', accountId: PERSON });
       log.mockClear();
       await onPageUpdate(event(3), deps(client));
@@ -1082,7 +1082,7 @@ describe('restoreIfLatest', () => {
   it('restores as the given identity and marks a manual restore as restored', async () => {
     await store.put(incident());
     const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
-    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('restored');
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toMatchObject({ status: 'restored' });
     expect(client.restoreVersion.mock.calls[0][3]).toBe('user');
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'restored', restoredVersion: 3 });
   });
@@ -1113,7 +1113,7 @@ describe('restoreIfLatest', () => {
       addVersion('<p>newer</p>');
       return real(...a);
     });
-    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('changed-since');
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toEqual({ status: 'changed-since' });
     expect(client.restoreVersion.mock.calls[1].slice(1)).toEqual([3, undoMessage(4), 'user']);
     expect(versions.at(-1)!.storage).toBe('<p>newer</p>');
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
@@ -1126,7 +1126,7 @@ describe('restoreIfLatest', () => {
     await store.put(incident());
     const { client, addVersion } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
     addVersion('<p>newer</p>');
-    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('changed-since');
+    expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toEqual({ status: 'changed-since' });
     expect(client.restoreVersion).not.toHaveBeenCalled();
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
   });

@@ -79,6 +79,13 @@ function fakeConfluence() {
     pageOperations: vi.fn(async (_id: string) => []),
     spaceOperations: vi.fn(async (_id: string) => []),
     spaceIdByKey: vi.fn(async (key: string) => (key === 'EGSPIKE' ? SPACE : undefined)),
+    // The demo pages button is not an MCP tool; these are never called here.
+    pageTitleTaken: vi.fn(async (_spaceId: string, _title: string): Promise<boolean> => {
+      throw new Error('not used by MCP');
+    }),
+    createPage: vi.fn(async (_spaceId: string, _title: string, _storage: string): Promise<{ id: string }> => {
+      throw new Error('not used by MCP');
+    }),
     createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
   } satisfies McpClient & { getPageVersion: unknown; createFooterComment: unknown };
   const addPage = (id: string, storages: string[], over: Partial<FakePage> = {}) =>

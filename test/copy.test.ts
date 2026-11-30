@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { autoRestoredTail, when } from '../src/ui/copy';
+import { agentReasonText, autoRestoredTail, decidedBy, removedSectionsText, restoredAsText, when } from '../src/ui/copy';
 
 const NOW = Date.parse('2026-11-30T06:40:00.000Z');
 const report = {
@@ -16,6 +16,41 @@ describe('auto-restore sentence', () => {
       ', 16 min ago, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12, so nothing was lost.',
     );
     expect(tail).not.toMatch(/\d+ \d+/);
+  });
+
+  it('names the version the restore created, so history readers can match it (B4)', () => {
+    const tail = autoRestoredTail({ prevVersion: 12, restoredVersion: 14, at: new Date(NOW).toISOString(), report }, NOW);
+    expect(tail).toBe(', just now, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12 as version 14, so nothing was lost.');
+  });
+});
+
+describe('restoredAsText (B4)', () => {
+  it('names both versions, or nothing when the new one is unknown', () => {
+    expect(restoredAsText({ prevVersion: 12, restoredVersion: 15 })).toBe('Put back version 12 as version 15.');
+    expect(restoredAsText({ prevVersion: 12 })).toBe('');
+  });
+});
+
+describe('decidedBy (B1)', () => {
+  it('names the decision a person made, and nothing for the rest', () => {
+    expect(decidedBy('restored')).toBe('Restored by');
+    expect(decidedBy('kept')).toBe('Kept by');
+    expect(decidedBy('dismissed')).toBe('Dismissed by');
+    for (const s of ['open', 'changed-since', 'auto-restored'] as const) expect(decidedBy(s)).toBeUndefined();
+  });
+});
+
+describe('removedSectionsText (B1)', () => {
+  it('lists the removed section titles, or nothing', () => {
+    expect(removedSectionsText(['Mitigation', 'Escalation'])).toBe('Removed sections: Mitigation, Escalation');
+    expect(removedSectionsText([])).toBe('');
+    expect(removedSectionsText(undefined)).toBe('');
+  });
+});
+
+describe('agentReasonText (B2)', () => {
+  it('frames the reason as the agent claim it is', () => {
+    expect(agentReasonText('Retiring the old runbook')).toBe('The agent gave this reason (not checked): Retiring the old runbook');
   });
 });
 

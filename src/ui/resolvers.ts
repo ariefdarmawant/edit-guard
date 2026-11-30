@@ -1,8 +1,8 @@
 import Resolver from '@forge/resolver';
 import * as confluence from '../confluence/client';
-import { ConfluenceError, isRefusal, type Operation } from '../confluence/client';
+import { ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
-import { realSleep, retrier, type Sleep } from '../guard/retry';
+import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
 import type { Level } from '../score/damage';
 import {
   createKvsStore,
@@ -11,6 +11,8 @@ import {
   type IncidentStore,
   type SpaceSettings,
 } from '../store/incidents';
+// Bundled into the function: the same four pages scripts/seed-demo.ts creates.
+import demoData from '../../scripts/demo-pages.json';
 
 export { keepMessage };
 
@@ -22,14 +24,24 @@ export { keepMessage };
 
 export type UiClient = Pick<
   typeof confluence,
-  'getCurrent' | 'restoreVersion' | 'viewPage' | 'pageOperations' | 'spaceOperations'
+  | 'getCurrent'
+  | 'restoreVersion'
+  | 'viewPage'
+  | 'pageOperations'
+  | 'spaceOperations'
+  | 'pageTitleTaken'
+  | 'createPage'
 >;
+
+export type DemoPage = { title: string; body: string };
 
 export type UiDeps = {
   client: UiClient;
   store: IncidentStore;
   now?: () => number;
   sleep?: Sleep;
+  /** The demo pages to add; the bundled scripts/demo-pages.json by default. */
+  demoPages?: readonly DemoPage[];
 };
 
 /** Where the call comes from: the byline of one page, or the space page of one space. */
@@ -43,6 +55,8 @@ export type PageStatus = {
   open: Incident[];
   /** The page's latest incident, when Edit Guard restored it automatically less than a day ago. */
   lastAuto?: Incident;
+  /** What people restored, kept or dismissed on this page in the last day, newest decision first (at most 3). */
+  recent?: Incident[];
 };
 
 export type ActionStatus =
@@ -76,6 +90,8 @@ export type SpaceRow = {
   at: string;
   version: number;
   prevVersion: number;
+  /** The version a restore created, for "Put back version 4 as version 6". */
+  restoredVersion?: number;
   level: Level;
   lost: string;
   status: IncidentStatus;
@@ -90,12 +106,23 @@ export type SpaceRow = {
 export type SettingsView = { settings: SpaceSettings; canEdit: boolean };
 export type SaveResult = { ok: true; settings: SpaceSettings; message: string } | { ok: false; message: string };
 
+/** What "Add demo pages to this space" did. Titles are the demo pages' own, never page content. */
+export type DemoResult = {
+  status: 'done' | 'partial' | 'not-permitted' | 'error';
+  message: string;
+  created: string[];
+  skipped: string[];
+  failed: string[];
+};
+
 const AUTO_WINDOW_MS = 24 * 3_600_000;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 /** Parallel view checks per space list, so one list does not burst the user's rate limit. */
 const VIEW_CHECKS_IN_PARALLEL = 10;
+const RECENT_DECISIONS = 3;
 const NEEDS_DECISION: ReadonlySet<IncidentStatus> = new Set(['open', 'changed-since']);
+const DECIDED: ReadonlySet<IncidentStatus> = new Set(['restored', 'kept', 'dismissed']);
 const RESTORED: ReadonlySet<IncidentStatus> = new Set(['restored', 'auto-restored']);
 
 export const MESSAGES = {
@@ -104,15 +131,16 @@ export const MESSAGES = {
   noEditRight: 'You need permission to edit this page to do that.',
   conflict: 'Someone else handled this edit a moment ago. Refresh to see what they chose.',
   error: 'Edit Guard could not reach Confluence. Try again in a moment.',
-  restored: (i: Incident) =>
-    `Restored. The page is back to how it was before edit ${i.version}. Reload the page to see it.`,
+  restored: (i: Incident, restoredVersion: number) =>
+    `Put back version ${i.prevVersion} as version ${restoredVersion}, so the page is as it was before edit ${i.version}. Reload the page to see it.`,
   restoreChanged:
     'The page has changed since this edit, so Edit Guard did not restore it. Compare the versions in the page history and restore by hand if needed.',
   restoreNotAllowed: 'This edit was already handled, so there is nothing to restore.',
   /** Same words as restoreChanged: Restore is never offered for such an edit, but a stale view may send it. */
   restoreChangedSince:
     'The page has changed since this edit, so Edit Guard cannot restore it. Compare the versions in the page history and restore by hand if needed.',
-  kept: (i: Incident) => `Edit ${i.version} is back on the page. Reload the page to see it.`,
+  kept: (i: Incident, keptVersion: number) =>
+    `Edit ${i.version} is back on the page as version ${keptVersion}. Reload the page to see it.`,
   keepChanged:
     'The page has changed since Edit Guard restored it, so the edit was not put back. Use the page history if you still want it.',
   keepRaced:
@@ -124,6 +152,11 @@ export const MESSAGES = {
   permissionCheckFailed: 'Edit Guard could not check your permissions. Try again in a moment.',
   badSettings: 'Choose auto-restore on or off, page comments on or off, and a sensitivity of normal or strict.',
   saved: 'Settings saved.',
+  demoNotAdmin: 'Only space admins can add the demo pages.',
+  demoAdded: (titles: string[]) => `Added ${plural(titles.length, 'demo page')} to this space: ${titles.join(', ')}.`,
+  demoAllThere: (n: number) => `The ${n} demo pages are already in this space, so nothing was added.`,
+  demoSkipped: (titles: string[]) => `Already here, left as they are: ${titles.join(', ')}.`,
+  demoFailed: (titles: string[]) => `Could not add: ${titles.join(', ')}. Try again in a moment.`,
 } as const;
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -226,7 +259,73 @@ export function createUiHandlers(deps: UiDeps) {
     const latest = all[0];
     const recentAuto =
       latest?.status === 'auto-restored' && now() - Date.parse(latest.at) < AUTO_WINDOW_MS ? latest : undefined;
-    return recentAuto ? { open, lastAuto: recentAuto } : { open };
+    const recent = all
+      .filter((i) => DECIDED.has(i.status) && i.resolvedAt && now() - Date.parse(i.resolvedAt) < AUTO_WINDOW_MS)
+      .sort((a, b) => Date.parse(b.resolvedAt!) - Date.parse(a.resolvedAt!))
+      .slice(0, RECENT_DECISIONS);
+    return { open, ...(recentAuto ? { lastAuto: recentAuto } : {}), ...(recent.length ? { recent } : {}) };
+  }
+
+  /**
+   * Whether the user administers the space, checked as the user with the space's permitted operations.
+   * Undefined when the check itself failed (logged as `action`), so the caller can say so.
+   */
+  async function spaceAdmin(spaceId: string, action: string): Promise<boolean | undefined> {
+    let ops: Operation[];
+    try {
+      ops = await client.spaceOperations(spaceId);
+    } catch (e) {
+      console.error(
+        JSON.stringify({
+          action,
+          spaceId,
+          result: 'error',
+          errorKind: e instanceof Error ? e.name : typeof e,
+          status: e instanceof ConfluenceError ? e.status : undefined,
+        }),
+      );
+      return undefined;
+    }
+    if (can(ops, 'administer', 'space')) return true;
+    // Operation names only, to check live which ones a non-admin gets.
+    logAction({ action, spaceId, result: 'not-permitted', operations: ops.map((o) => `${o.operation}:${o.targetType}`) });
+    return false;
+  }
+
+  /**
+   * Adds one demo page unless its title is taken. A failed lookup fails the page rather than risk a
+   * duplicate. Transient failures are retried; a create that may have landed (5xx, timeout) and is then
+   * refused counts as created when the title is there afterwards. A 4xx wrote nothing: a title that is
+   * there afterwards was created by someone else meanwhile (Confluence keeps titles unique in a space).
+   */
+  async function addDemoPage(spaceId: string, page: DemoPage, retry: Retry): Promise<'created' | 'skipped' | 'failed'> {
+    const taken = () => retry(() => client.pageTitleTaken(spaceId, page.title));
+    try {
+      if (await taken()) return 'skipped';
+    } catch (e) {
+      logError('demo-pages-lookup', undefined, e);
+      return 'failed';
+    }
+    let mayHaveLanded = false;
+    try {
+      await retry(async () => {
+        try {
+          return await client.createPage(spaceId, page.title, page.body);
+        } catch (e) {
+          if (!isNotWritten(e)) mayHaveLanded = true;
+          throw e;
+        }
+      });
+      return 'created';
+    } catch (e) {
+      try {
+        if (await taken()) return mayHaveLanded ? 'created' : 'skipped';
+      } catch {
+        // Unknown either way: report it as not added, so the person tries again and it is skipped then.
+      }
+      logError('demo-pages-create', undefined, e);
+      return 'failed';
+    }
   }
 
   return {
@@ -247,7 +346,7 @@ export function createUiHandlers(deps: UiDeps) {
         ? 'Edits that removed a lot of this page. Open to restore or dismiss.'
         : status.lastAuto
           ? 'Edit Guard put this page back after an edit emptied it. Open to keep the edit instead.'
-          : 'Edit Guard checks every edit to this page.';
+          : 'No risky edits recorded on this page.';
       return { title: bylineTitle(status), tooltip };
     },
 
@@ -262,8 +361,8 @@ export function createUiHandlers(deps: UiDeps) {
       return underClaim('manual-restore', i, async () => {
         const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep }, actor.accountId);
         // Here the user's restore went through Confluence as them, so they can view the page.
-        return out === 'restored'
-          ? { status: 'restored', message: MESSAGES.restored(i) }
+        return out.status === 'restored'
+          ? { status: 'restored', message: MESSAGES.restored(i, out.restoredVersion) }
           : { status: 'changed-since', message: (await noteOf(i)) ?? MESSAGES.restoreChanged };
       });
     },
@@ -283,7 +382,7 @@ export function createUiHandlers(deps: UiDeps) {
             if (!out.recorded) {
               logAction({ action: 'keep-not-recorded', pageId: i.pageId, version: i.version, keptVersion: out.keptVersion });
             }
-            return { status: 'kept', message: MESSAGES.kept(i) };
+            return { status: 'kept', message: MESSAGES.kept(i, out.keptVersion) };
           case 'changed-since':
             return { status: 'changed-since', message: MESSAGES.keepChanged };
           case 'raced':
@@ -368,6 +467,7 @@ export function createUiHandlers(deps: UiDeps) {
             at: i.at,
             version: i.version,
             prevVersion: i.prevVersion,
+            restoredVersion: i.restoredVersion,
             level: i.report.level,
             lost: lossSummary(i.report),
             status: i.status,
@@ -399,26 +499,9 @@ export function createUiHandlers(deps: UiDeps) {
       { spaceId, settings }: { spaceId: string; settings: SpaceSettings },
       actor: Actor = {},
     ): Promise<SaveResult> {
-      let ops: Operation[];
-      try {
-        ops = await client.spaceOperations(spaceId);
-      } catch (e) {
-        console.error(
-          JSON.stringify({
-            action: 'settings',
-            spaceId,
-            result: 'error',
-            errorKind: e instanceof Error ? e.name : typeof e,
-            status: e instanceof ConfluenceError ? e.status : undefined,
-          }),
-        );
-        return { ok: false, message: MESSAGES.permissionCheckFailed };
-      }
-      if (!can(ops, 'administer', 'space')) {
-        // Operation names only, to check live which ones a non-admin gets.
-        logAction({ action: 'settings', spaceId, result: 'not-permitted', operations: ops.map((o) => `${o.operation}:${o.targetType}`) });
-        return { ok: false, message: MESSAGES.notAdmin };
-      }
+      const admin = await spaceAdmin(spaceId, 'settings');
+      if (admin === undefined) return { ok: false, message: MESSAGES.permissionCheckFailed };
+      if (!admin) return { ok: false, message: MESSAGES.notAdmin };
       try {
         await store.setSettings(spaceId, settings, actor.accountId);
       } catch (e) {
@@ -429,6 +512,38 @@ export function createUiHandlers(deps: UiDeps) {
       const { autoRestore, sensitivity, notify } = saved;
       logAction({ action: 'settings', spaceId, result: 'saved', autoRestore, sensitivity, notify });
       return { ok: true, settings: saved, message: MESSAGES.saved };
+    },
+
+    /**
+     * "Add demo pages to this space": space admins only (the settings check). Creates the bundled demo
+     * pages in this space as the user, one after another in the file's order, and skips any title that
+     * is already there. Safe to click twice. One log line with counts.
+     */
+    async addDemoPages({ spaceId }: { spaceId: string }): Promise<DemoResult> {
+      const none = { created: [], skipped: [], failed: [] };
+      const admin = await spaceAdmin(spaceId, 'demo-pages');
+      if (admin === undefined) return { status: 'error', message: MESSAGES.permissionCheckFailed, ...none };
+      if (!admin) return { status: 'not-permitted', message: MESSAGES.demoNotAdmin, ...none };
+
+      const pages = deps.demoPages ?? demoData.pages;
+      const retry = retrier(deps.sleep ?? realSleep);
+      const out: Pick<DemoResult, 'created' | 'skipped' | 'failed'> = { created: [], skipped: [], failed: [] };
+      for (const page of pages) out[await addDemoPage(spaceId, page, retry)].push(page.title);
+
+      const { created, skipped, failed } = out;
+      const status = failed.length ? 'partial' : 'done';
+      const message =
+        !created.length && !failed.length
+          ? MESSAGES.demoAllThere(skipped.length)
+          : [
+              created.length ? MESSAGES.demoAdded(created) : '',
+              skipped.length ? MESSAGES.demoSkipped(skipped) : '',
+              failed.length ? MESSAGES.demoFailed(failed) : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+      logAction({ action: 'demo-pages', spaceId, result: status, created: created.length, skipped: skipped.length, failed: failed.length });
+      return { status, message, ...out };
     },
   };
 }
@@ -482,6 +597,7 @@ define('getSettings', async (_p, s) => live().getSettings({ spaceId: need(s.spac
 define('setSettings', async (p, s, a) =>
   live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }, a),
 );
+define('addDemoPages', async (_p, s) => live().addDemoPages({ spaceId: need(s.spaceId, 'a space') }));
 
 export const uiResolver = resolver.getDefinitions();
 

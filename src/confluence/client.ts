@@ -12,6 +12,9 @@ import api, { route, type Route } from '@forge/api';
  *  - v2 POST /wiki/api/v2/footer-comments: body CreateFooterCommentModel `{ pageId, body { representation,
  *    value } }`, responds 201 with FooterCommentModel (`id`, ...). Scope `write:comment:confluence`
  *    (`x-atlassian-oauth2-scopes` in openapi-v2.v3.json). Needs permission to view the page and to comment.
+ *  - v2 POST /wiki/api/v2/pages: body `{ spaceId, status, title, body { representation, value } }`, scope
+ *    `write:page:confluence`; v2 GET /wiki/api/v2/spaces/{id}/pages?title=, scope `read:page:confluence`.
+ *    Used by the demo pages button, as the user (scripts/seed-demo.ts makes the same two calls).
  */
 
 export type PageVersion = {
@@ -223,6 +226,31 @@ export async function createFooterComment(pageId: string, storage: string, as: '
     throw new ConfluenceError(`comment on page ${pageId}: response has no comment id`);
   }
   return { id: String(id) };
+}
+
+/** Creates a page at the top of a space, as the invoking user. */
+export async function createPage(spaceId: string, title: string, storage: string): Promise<{ id: string }> {
+  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ spaceId, status: 'current', title, body: { representation: 'storage', value: storage } }),
+  });
+  check(res, `create page in space ${spaceId}`);
+  const id = ((await res.json()) as { id?: unknown })?.id;
+  if (typeof id !== 'string' && typeof id !== 'number') {
+    throw new ConfluenceError(`create page in space ${spaceId}: response has no page id`);
+  }
+  return { id: String(id) };
+}
+
+/** Whether the space holds a page with exactly this title that the invoking user can see. */
+export async function pageTitleTaken(spaceId: string, title: string): Promise<boolean> {
+  const res = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces/${spaceId}/pages?title=${title}&limit=5`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, `pages of space ${spaceId}`);
+  const results = ((await res.json()) as { results?: Array<{ title?: unknown }> })?.results;
+  return Array.isArray(results) && results.some((p) => p?.title === title);
 }
 
 /** Title and web link of a page as the invoking user sees it. Undefined when they cannot see it. */

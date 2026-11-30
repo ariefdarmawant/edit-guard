@@ -12,6 +12,12 @@ const escapeXml = (s: string): string =>
 const byEditor = (accountId: string): string =>
   accountId ? ` by <ac:link><ri:user ri:account-id="${escapeXml(accountId)}" /></ac:link>` : '';
 
+/** Names both versions when the restore's version is known, so history readers can match them. */
+const putBack = (i: Incident): string =>
+  i.restoredVersion === undefined
+    ? 'Edit Guard put this page back.'
+    : `Edit Guard put back version ${i.prevVersion} as version ${i.restoredVersion}.`;
+
 /**
  * The comment body in storage format. It names the edit, mentions its editor and says what was removed in
  * counts only (lossSummary): never the removed text or section titles, which only page viewers may see in
@@ -22,7 +28,7 @@ export function commentBody(kind: CommentKind, i: Incident): string {
   const by = byEditor(i.editorId);
   const text =
     kind === 'restored'
-      ? `Edit Guard put this page back. Edit ${i.version}${by} removed ${lost}. ` +
+      ? `${putBack(i)} Edit ${i.version}${by} removed ${lost}. ` +
         'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.'
       : `Edit Guard flagged edit ${i.version}${by}: it removed ${lost}. Review it from Edit Guard on this page.`;
   return `<p>${text}</p>`;

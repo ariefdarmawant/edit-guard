@@ -234,7 +234,7 @@ export async function restoreIfLatest(
   how: 'auto' | 'manual',
   deps: RestoreDeps = defaults(),
   by?: string,
-): Promise<'restored' | 'changed-since'> {
+): Promise<{ status: 'restored'; restoredVersion: number } | { status: 'changed-since' }> {
   const out = await restoreIncident(incident, as, how, deps, by);
   const base = { pageId: incident.pageId, version: incident.version };
   if (out.kind === 'raced') {
@@ -243,7 +243,7 @@ export async function restoreIfLatest(
   } else if (out.kind === 'restored' && !out.recorded) {
     console.log(JSON.stringify({ ...base, action: 'restored-not-recorded', restoredVersion: out.restoredVersion }));
   }
-  return out.kind === 'restored' ? 'restored' : 'changed-since';
+  return out.kind === 'restored' ? { status: 'restored', restoredVersion: out.restoredVersion } : { status: 'changed-since' };
 }
 
 /** Message of the restore that puts a damaging edit back on request ("Keep the edit instead"). */

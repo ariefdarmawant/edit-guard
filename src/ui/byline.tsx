@@ -19,7 +19,7 @@ import { router } from '@forge/bridge';
 import type { Incident } from '../store/incidents';
 import type { ActionResult, PageStatus } from './resolvers';
 import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
-import { autoRestoredTail } from './copy';
+import { agentReasonText, autoRestoredTail, decidedBy, removedSectionsText, restoredAsText } from './copy';
 import { lossSummary } from '../score/summary';
 
 const card = xcss({
@@ -40,17 +40,25 @@ const quote = xcss({
 type Action = 'restore' | 'keepEdit' | 'dismiss';
 type Busy = { id: string; action: Action } | undefined;
 
-const Removed = ({ excerpt }: { excerpt: string }) =>
-  excerpt ? (
-    <Stack space="space.050">
-      <Text size="small" color="color.text.subtle">
-        Removed text
-      </Text>
-      <Box xcss={quote}>
-        <Text>{excerpt}</Text>
-      </Box>
-    </Stack>
-  ) : null;
+/** Removed section titles and the removed text, while the record keeps them (cleared once resolved). */
+const Removed = ({ i }: { i: Incident }) => {
+  const sections = removedSectionsText(i.report.removedHeadings);
+  return (
+    <>
+      {sections ? <Text>{sections}</Text> : null}
+      {i.report.excerpt ? (
+        <Stack space="space.050">
+          <Text size="small" color="color.text.subtle">
+            Removed text
+          </Text>
+          <Box xcss={quote}>
+            <Text>{i.report.excerpt}</Text>
+          </Box>
+        </Stack>
+      ) : null}
+    </>
+  );
+};
 
 /** The editor, or plain words when the record has no account id (the space list does the same). */
 const Editor = ({ i }: { i: Incident }) => (i.editorId ? <User accountId={i.editorId} /> : <>an unknown editor</>);
@@ -74,8 +82,15 @@ function OpenCard({ i, busy, act }: CardProps) {
           <StatusLozenge status={i.status} />
         </Inline>
         <EditedBy i={i} />
-        {i.agentReason ? <Text>An AI agent made this change on purpose: {i.agentReason}</Text> : null}
-        <Removed excerpt={i.report.excerpt} />
+        {i.agentReason ? (
+          <Stack space="space.050">
+            <Text>
+              An AI agent made this edit through Edit Guard, signed in as <Editor i={i} />.
+            </Text>
+            <Text>{agentReasonText(i.agentReason)}</Text>
+          </Stack>
+        ) : null}
+        <Removed i={i} />
         {changed ? (
           <SectionMessage appearance="warning">
             {i.note ??
@@ -118,7 +133,7 @@ function AutoCard({ i, busy, act }: CardProps) {
           Edit {i.version} by <Editor i={i} />
           {autoRestoredTail(i)}
         </Text>
-        <Removed excerpt={i.report.excerpt} />
+        <Removed i={i} />
         <Text>If the edit was meant, keep it instead.</Text>
         <ButtonGroup label="Decide on the restore">
           <LoadingButton
@@ -134,6 +149,18 @@ function AutoCard({ i, busy, act }: CardProps) {
         </ButtonGroup>
       </Stack>
     </SectionMessage>
+  );
+}
+
+/** A decision a person made on this page in the last day: who, when, and which versions a restore used. */
+function Decided({ i }: { i: Incident }) {
+  const by = decidedBy(i.status);
+  const versions = i.status === 'restored' ? restoredAsText(i) : '';
+  return (
+    <Text>
+      Edit {i.version}: {by ?? 'Handled'} {i.resolvedBy ? <User accountId={i.resolvedBy} /> : 'someone'}
+      {i.resolvedAt ? `, ${when(i.resolvedAt)}` : ''}.{versions ? ` ${versions}` : ''}
+    </Text>
   );
 }
 
@@ -180,7 +207,7 @@ function App() {
   if (!status) return <Spinner label="Loading" />;
 
   const pageChanged = result?.status === 'restored' || result?.status === 'kept';
-  const nothing = !status.open.length && !status.lastAuto;
+  const nothing = !status.open.length && !status.lastAuto && !status.recent?.length;
   return (
     <Stack space="space.200">
       {result ? <ResultMessage result={result} /> : null}
@@ -193,9 +220,15 @@ function App() {
       {status.open.map((i) => (
         <OpenCard key={i.id} i={i} busy={busy} act={act} />
       ))}
-      {nothing && !result ? (
-        <Text>No risky edits on this page. Edit Guard checks every edit and flags the ones that remove a lot.</Text>
+      {status.recent?.length ? (
+        <Stack space="space.100">
+          <Heading size="xxsmall">Recent decisions</Heading>
+          {status.recent.map((i) => (
+            <Decided key={i.id} i={i} />
+          ))}
+        </Stack>
       ) : null}
+      {nothing && !result ? <Text>No risky edits recorded on this page.</Text> : null}
     </Stack>
   );
 }

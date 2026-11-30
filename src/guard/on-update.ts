@@ -316,7 +316,8 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
     }
     await release();
     const kind = commentFor(outcome);
-    const notified = kind ? await notifyEditor(kind, incident, settings, deps, retry) : {};
+    const told = outcome.kind === 'restored' ? { ...incident, restoredVersion: outcome.restoredVersion } : incident;
+    const notified = kind ? await notifyEditor(kind, told, settings, deps, retry) : {};
     info({ pageId, version, level, ...outcomeLine(outcome), ...notified });
   } catch (err) {
     // Not rethrown: transient errors were already retried, and a rethrow would only add a second,

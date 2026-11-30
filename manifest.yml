@@ -100,7 +100,7 @@ modules:
     # byline-properties from Edit Guard's records: "Edit Guard: 1 risky edit", "Restored automatically".
     - key: edit-guard-byline
       title: Edit Guard
-      tooltip: Edit Guard checks every edit to this page.
+      tooltip: Risky edits Edit Guard recorded on this page.
       resource: byline
       render: native
       resolver:
