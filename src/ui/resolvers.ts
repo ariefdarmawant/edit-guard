@@ -50,7 +50,12 @@ export type UiDeps = {
   sleep?: Sleep;
   /** The demo pages to add; the bundled scripts/demo-pages.json by default. */
   demoPages?: readonly DemoPage[];
+  /** How long a button waits for the comment update after its action (FOLLOW_UP_TIMEOUT_MS by default). */
+  followUpTimeoutMs?: number;
 };
+
+/** The comment update after an action is a courtesy: the button never waits longer than this for it. */
+export const FOLLOW_UP_TIMEOUT_MS = 3_000;
 
 /**
  * Where the call comes from: the byline of one page, the space page of one space, or the all-spaces page,
@@ -113,6 +118,8 @@ export type SpaceRow = {
   agentReason?: string;
   /** The edit replaced the page with a short note (src/score/damage.ts). */
   stub?: true;
+  /** The edit replaced the page with a macro that shows content from elsewhere (src/score/damage.ts). */
+  elsewhere?: true;
   /** Account id of who restored, kept or dismissed the edit, and when. */
   resolvedBy?: string;
   resolvedAt?: string;
@@ -222,6 +229,7 @@ function toRow(i: Incident, view: PageView): SpaceRow {
     resolvedBy: i.resolvedBy,
     resolvedAt: i.resolvedAt,
     ...(i.report.stub ? { stub: true as const } : {}),
+    ...(i.report.elsewhere ? { elsewhere: true as const } : {}),
   };
 }
 
@@ -280,19 +288,30 @@ export function createUiHandlers(deps: UiDeps) {
 
   /**
    * Adds how the incident ended to the comment Edit Guard posted about it, as the app, in one line. Only
-   * after a decision was recorded, and only when there is such a comment. Never throws: a failed update
-   * must not fail the action, so it only shows in the log line.
+   * after a decision was recorded and its claim given back, and only when there is such a comment. Never
+   * throws and never waits longer than the timeout: a slow or failed update must not hold up or fail the
+   * action, so it only shows in the log line.
    */
-  async function followUp(i: Incident, f: FollowUp): Promise<void> {
-    try {
+  async function followUp(i: Incident, f: FollowUp | undefined): Promise<void> {
+    if (!f) return;
+    const update = async () => {
       const ref = await store.getComment(i.id);
       if (!ref) return;
       const body = ref.body + followUpLine(f);
       const out = await client.updateFooterComment(ref.id, body, ref.version + 1, 'app');
       await store.putComment(i.id, { id: ref.id, version: out.version, body });
       logAction({ action: 'comment-update', pageId: i.pageId, version: i.version, result: 'ok' });
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('timeout')), deps.followUpTimeoutMs ?? FOLLOW_UP_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([update(), timeout]);
     } catch (e) {
       logError('comment-update', i, e);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -452,16 +471,19 @@ export function createUiHandlers(deps: UiDeps) {
         const message = i.status === 'changed-since' ? MESSAGES.restoreChangedSince : MESSAGES.restoreNotAllowed;
         return { status: 'not-allowed', message };
       }
-      return underClaim('manual-restore', i, async () => {
+      let decided: FollowUp | undefined;
+      const result = await underClaim('manual-restore', i, async () => {
         const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep }, actor.accountId);
         // Here the user's restore went through Confluence as them, so they can view the page.
         if (out.status !== 'restored') {
           return { status: 'changed-since', message: (await noteOf(i)) ?? MESSAGES.restoreChanged };
         }
         const by = actor.accountId!;
-        await followUp(i, { kind: 'restored', version: i.version, by, restoredVersion: out.restoredVersion });
+        decided = { kind: 'restored', version: i.version, by, restoredVersion: out.restoredVersion };
         return { status: 'restored', message: MESSAGES.restored(i, out.restoredVersion) };
       });
+      await followUp(i, decided);
+      return result;
     },
 
     /**
@@ -475,7 +497,8 @@ export function createUiHandlers(deps: UiDeps) {
       if (!RESTORED.has(i.status) || i.restoredVersion === undefined) {
         return { status: 'not-allowed', message: MESSAGES.keepNotAllowed };
       }
-      return underClaim('keep-edit', i, async () => {
+      let decided: FollowUp | undefined;
+      const result = await underClaim('keep-edit', i, async () => {
         const retry = retrier(deps.sleep ?? realSleep);
         const out = await keepIncident(i, 'user', { client, store, retry }, actor.accountId);
         switch (out.kind) {
@@ -483,7 +506,7 @@ export function createUiHandlers(deps: UiDeps) {
             if (!out.recorded) {
               logAction({ action: 'keep-not-recorded', pageId: i.pageId, version: i.version, keptVersion: out.keptVersion });
             }
-            await followUp(i, { kind: 'kept', version: i.version, by: actor.accountId! });
+            decided = { kind: 'kept', version: i.version, by: actor.accountId! };
             return { status: 'kept', message: MESSAGES.kept(i, out.keptVersion) };
           case 'changed-since':
             return { status: 'changed-since', message: MESSAGES.keepChanged };
@@ -499,6 +522,8 @@ export function createUiHandlers(deps: UiDeps) {
             return { status: 'changed-since', message: MESSAGES.keepRaced };
         }
       });
+      await followUp(i, decided);
+      return result;
     },
 
     /**
@@ -514,7 +539,8 @@ export function createUiHandlers(deps: UiDeps) {
       }
       // Under the claim, so a dismiss never lands while an auto-restore of the same edit is in flight.
       // It writes no page, so the claim goes back whatever happens, a failed status write included.
-      return underClaim(
+      let decided: FollowUp | undefined;
+      const result = await underClaim(
         'dismiss',
         i,
         async () => {
@@ -532,11 +558,13 @@ export function createUiHandlers(deps: UiDeps) {
             { expect: i.status },
           );
           if (!updated) return { status: 'conflict', message: MESSAGES.conflict };
-          await followUp(i, { kind: 'dismissed', version: i.version, by: actor.accountId! });
+          decided = { kind: 'dismissed', version: i.version, by: actor.accountId! };
           return { status: 'dismissed', message: MESSAGES.dismissed };
         },
         { writesPage: false },
       );
+      await followUp(i, decided);
+      return result;
     },
 
     /**

@@ -26,6 +26,7 @@ import {
   decidedBy,
   keepLabel,
   removedSectionsText,
+  ELSEWHERE_TEXT,
   restoredAsText,
   STUB_TEXT,
 } from './copy';
@@ -92,6 +93,7 @@ function OpenCard({ i, busy, act }: CardProps) {
         </Inline>
         <EditedBy i={i} />
         {i.report.stub ? <Text>{STUB_TEXT}</Text> : null}
+        {i.report.elsewhere ? <Text>{ELSEWHERE_TEXT}</Text> : null}
         {i.agentReason !== undefined ? (
           <Stack space="space.050">
             <Text>

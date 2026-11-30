@@ -361,3 +361,24 @@ describe('editSection: macros the new body does not keep (C8)', () => {
     expect(out).not.toHaveProperty('droppedMacros');
   });
 });
+
+describe('editSection: an emptied body macro counts as dropped (C8, fix round 1)', () => {
+  const m = (name: string, body = '<p>x</p>') =>
+    `<ac:structured-macro ac:name="${name}"><ac:rich-text-body>${body}</ac:rich-text-body></ac:structured-macro>`;
+
+  it('drops a filled expand replaced by an empty one', () => {
+    expect(editSection(`<h2>A</h2>${m('expand')}`, { heading: 'A' }, m('expand', '<p />'))).toMatchObject({
+      droppedMacros: ['expand'],
+    });
+  });
+
+  it('keeps an empty expand that stays empty, and a filled one whose text changed', () => {
+    expect(editSection(`<h2>A</h2>${m('expand', '<p />')}`, { heading: 'A' }, m('expand', '<p />'))).not.toHaveProperty('droppedMacros');
+    expect(editSection(`<h2>A</h2>${m('expand')}`, { heading: 'A' }, m('expand', '<p>new text</p>'))).not.toHaveProperty('droppedMacros');
+  });
+
+  it('counts a code block emptied of its CDATA as dropped', () => {
+    const code = (body: string) => `<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[${body}]]></ac:plain-text-body></ac:structured-macro>`;
+    expect(editSection(`<h2>A</h2>${code('make')}`, { heading: 'A' }, code(''))).toMatchObject({ droppedMacros: ['code'] });
+  });
+});

@@ -292,28 +292,71 @@ function prepare(page: string, piece?: string): Doc | EditProblem {
 
 const isProblem = (v: object): v is EditProblem => 'status' in v;
 
-/** Names of the structured macros in `storage`, nested ones included, in order; decorative ones left out. */
-function macroNames(storage: string): string[] {
-  const names: string[] = [];
+/**
+ * The structured macros in `storage`, nested ones included, in order (decorative ones left out), each with
+ * whether it holds anything: text or CDATA outside parameters, an image, or a macro that does.
+ */
+function macrosOf(storage: string): Array<{ name: string; filled: boolean }> {
+  const out: Array<{ name: string; filled: boolean }> = [];
+  const open: Array<{ name: string; filled: boolean }> = [];
+  let nonContent = 0;
+  const fill = () => {
+    for (const o of open) o.filled = true;
+  };
   for (const t of tokens(storage)) {
-    if (t.kind !== 'tag' || t.closing || t.name !== 'ac:structured-macro') continue;
+    if (t.kind === 'text' || t.kind === 'cdata') {
+      const raw = t.kind === 'cdata' ? storage.slice(t.bodyStart, t.bodyEnd) : decodeEntities(storage.slice(t.start, t.end));
+      if (nonContent === 0 && raw.replace(INVISIBLE, '').trim() !== '') fill();
+      continue;
+    }
+    if (t.kind !== 'tag') continue;
+    if (EDIT_NON_CONTENT.has(t.name)) {
+      if (t.closing) nonContent = Math.max(0, nonContent - 1);
+      else if (!t.selfClosing) nonContent++;
+      continue;
+    }
+    if (t.name === 'ac:image' && !t.closing) fill();
+    if (t.name !== 'ac:structured-macro') continue;
+    if (t.closing) {
+      const done = open.pop();
+      if (done) {
+        if (done.filled) fill();
+        if (!DECORATIVE_MACROS.has(done.name)) out.push(done);
+      }
+      continue;
+    }
     const attrs = storage.slice(t.nameEnd, t.end - 1);
-    const name = /\sac:name\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
-    const macro = (name?.[1] ?? name?.[2] ?? '').trim().toLowerCase();
-    if (!DECORATIVE_MACROS.has(macro)) names.push(macro);
+    const m = /\sac:name\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    const macro = { name: (m?.[1] ?? m?.[2] ?? '').trim().toLowerCase(), filled: false };
+    if (t.selfClosing) {
+      if (!DECORATIVE_MACROS.has(macro.name)) out.push(macro);
+    } else open.push(macro);
   }
-  return names;
+  return out;
 }
 
-/** Macros of `before` with no counterpart left in `after` (a multiset: moving one within the body is fine). */
+/**
+ * Macros of `before` with no counterpart left in `after`, by name, in page order. A filled macro needs a
+ * filled counterpart: emptying an expand drops what it held. Moving one within the body is fine.
+ */
 function dropped(before: string, after: string): string[] {
-  const left = new Map<string, number>();
-  for (const n of macroNames(after)) left.set(n, (left.get(n) ?? 0) + 1);
-  return macroNames(before).filter((n) => {
-    const k = left.get(n) ?? 0;
-    if (k > 0) left.set(n, k - 1);
-    return k === 0;
+  const left = macrosOf(after);
+  const take = (name: string, filled: boolean): boolean => {
+    const k = left.findIndex((m) => m.name === name && (m.filled || !filled));
+    if (k === -1) return false;
+    left.splice(k, 1);
+    return true;
+  };
+  const had = macrosOf(before);
+  // Filled ones first, so an empty one in `before` cannot take the filled counterpart a filled one needs.
+  const missing = new Set<number>();
+  had.forEach((m, k) => {
+    if (m.filled && !take(m.name, true)) missing.add(k);
   });
+  had.forEach((m, k) => {
+    if (!m.filled && !take(m.name, false)) missing.add(k);
+  });
+  return had.filter((_, k) => missing.has(k)).map((m) => m.name);
 }
 
 /**

@@ -1027,6 +1027,57 @@ describe('onPageUpdate', () => {
     });
   });
 
+  describe("an agent's confirmed change is never lowered (fix round 1, controller ruling)", () => {
+    const runbook = fixture('ninety-five-percent-removed', 'before');
+    const intent = { reason: 'Moved', accountId: EDITOR, baseVersion: 1, report: scoreEdit(runbook, '<p />', 'normal'), at: WHEN };
+
+    it.each([
+      ['a short note', '<p>Retired, ask the payments team.</p>'],
+      ['a children macro (content from elsewhere)', '<ac:structured-macro ac:name="children" />'],
+    ])('holds a confirmed wipe that leaves %s: restored like a wipe', async (_name, after) => {
+      await store.putIntent(`${PAGE}:2`, intent);
+      const { client } = fakeClient([{ storage: runbook }, { storage: after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', agentReason: 'Moved', report: { level: 'wipe' } });
+    });
+
+    it('a person\'s short note is still only flagged', async () => {
+      const { client } = fakeClient([{ storage: runbook }, { storage: '<p>Retired, ask the payments team.</p>' }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+    });
+
+    it('holds a confirmed wipe at the restore cap, trigger first or tool first', async () => {
+      for (const v of [10, 12, 14]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
+      await store.putIntent(`${PAGE}:2`, intent);
+      const first = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(first.client));
+      expect(first.client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect((await store.get(`${PAGE}:2`))?.restoreCapped).toBeUndefined();
+
+      // Tool first: the tool recorded it and dropped the intent, so the trigger sees only the record.
+      const report = { ...scoreEdit(emptied.before, emptied.after, 'normal') };
+      await store.put({
+        id: `${PAGE}:4`, pageId: PAGE, spaceId: String(SPACE), version: 4, prevVersion: 3, editorId: EDITOR,
+        at: WHEN, report, status: 'open', agentReason: 'Moved',
+      });
+      first.addVersion(emptied.after, '', EDITOR); // v4
+      await onPageUpdate(event(4), deps(first.client));
+      expect(first.client.restoreVersion).toHaveBeenCalledTimes(2);
+      expect(await store.get(`${PAGE}:4`)).toMatchObject({ status: 'auto-restored' });
+      expect((await store.get(`${PAGE}:4`))?.restoreCapped).toBeUndefined();
+    });
+  });
+
+  it('logs a failed comment reference with ids and status only, and still restores', async () => {
+    vi.spyOn(store, 'putComment').mockRejectedValue(new Error('kvs down'));
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+    expect(lines()).toContainEqual({ action: 'comment-ref', pageId: PAGE, version: 2, result: 'error', errorKind: 'Error' });
+  });
+
   describe('a short note in place of the page (C3)', () => {
     const runbook = fixture('ninety-five-percent-removed', 'before');
 

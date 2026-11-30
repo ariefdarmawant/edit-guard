@@ -1,8 +1,7 @@
 import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
 import { lossSummary } from '../score/summary';
-import { scoreEdit, type DamageReport } from '../score/damage';
-import { restoreCapReached } from '../guard/cap';
+import { scoreEdit, wipeShaped, type DamageReport } from '../score/damage';
 import { notifyEditor } from '../guard/on-update';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
@@ -43,6 +42,12 @@ export type McpDeps = {
 
 /** Who called the tool, from the action's context. */
 export type Caller = { accountId?: string };
+
+/**
+ * An agent's change put back by Edit Guard waits for a person this long at most: there is no button to
+ * decline it (leaving the page as it is is the decline), so it stops blocking new confirmed changes then.
+ */
+export const AGENT_REVIEW_WINDOW_MS = 24 * 3_600_000;
 
 /** get-page returns at most this many characters of storage, flagged `truncated`, instead of failing. */
 export const MAX_STORAGE_CHARS = 200_000;
@@ -100,6 +105,8 @@ type NotWritten =
   | { status: 'held-for-review'; version: number; message: string }
   /** The call carried no account id, so nothing was read or written (like restore-page). */
   | { status: 'unknown-user'; message: string }
+  /** An agent's confirmed change to this page still waits for a person, so a new one is not written. */
+  | { status: 'review-pending'; message: string }
   | Failure;
 
 /** `message` is there when a confirmed change was written and recorded for a person to review. */
@@ -195,6 +202,9 @@ export const MESSAGES = {
     `Written as version ${version}, but Edit Guard puts the page back until a person keeps your change. ` +
     'Your reason is shown to them.',
   forReview: 'Edit Guard recorded it for a person to review, with your reason.',
+  reviewPending:
+    "An agent's change to this page is already waiting for a person to decide, so nothing was written. " +
+    'Ask them to review it in Edit Guard on this page.',
   writtenForReview: (version: number) =>
     `Written as version ${version}. Edit Guard recorded it for a person to review, with your reason.`,
   writtenOverNewerEdit: (version: number, expected: number) =>
@@ -509,8 +519,13 @@ export function createMcpActions(deps: McpDeps) {
     }
     const scored = scoreEdit(cur.storage, storage, settings.sensitivity);
     const dropsMacros = (edited.droppedMacros?.length ?? 0) > 0;
-    // Macros an edit-section body drops make the change destructive even where the scorer saw little.
-    const report: DamageReport = scored.level === 'ignore' && dropsMacros ? { ...scored, level: 'flag' } : scored;
+    // An agent's change is never lowered: a wipe that leaves a short note or a content-from-elsewhere macro
+    // is a wipe here. Macros an edit-section body drops make the change destructive where the scorer saw little.
+    const report: DamageReport = wipeShaped(scored)
+      ? { ...scored, level: 'wipe' }
+      : scored.level === 'ignore' && dropsMacros
+        ? { ...scored, level: 'flag' }
+        : scored;
     const destructive = report.level !== 'ignore';
     // What a confirmed change would get: put back until a person keeps it, or left for review.
     const wouldHold = report.level === 'wipe' && settings.autoRestore;
@@ -531,6 +546,26 @@ export function createMcpActions(deps: McpDeps) {
           tool,
         }),
       };
+    }
+
+    // One agent change at a time per page: a new confirmed one waits until a person decided on the last.
+    if (destructive) {
+      let pending: boolean;
+      try {
+        pending = (await store.forPage(pageId)).some(
+          (i) =>
+            i.agentReason !== undefined &&
+            (i.status === 'open' ||
+              (i.status === 'auto-restored' && now() - Date.parse(i.at) < AGENT_REVIEW_WINDOW_MS)),
+        );
+      } catch (e) {
+        logError(`${action}-pending`, pageId, e);
+        return { status: 'error', message: MESSAGES.error };
+      }
+      if (pending) {
+        line('review-pending');
+        return { status: 'review-pending', message: MESSAGES.reviewPending };
+      }
     }
 
     const id = `${pageId}:${baseVersion + 1}`;
@@ -613,6 +648,7 @@ export function createMcpActions(deps: McpDeps) {
         agentReason: reason,
       };
       let recorded: Incident = incident;
+      let recordOk = false;
       try {
         if (!(await store.put(incident))) {
           // The trigger recorded it first. It had the intent, so the reason is normally there already.
@@ -625,21 +661,19 @@ export function createMcpActions(deps: McpDeps) {
             }
           }
         }
+        recordOk = true;
         await store.deleteIntent(realId).catch(() => undefined);
       } catch (e) {
         // The page is written; the intent stays, so the trigger still records the reason.
         logError(`${action}-record`, pageId, e);
       }
-      // The trigger restores the wipe (or has): unless the page hit the restore cap, which it marks.
+      // The trigger restores the wipe (or has). The restore cap never applies to an agent's change; a record
+      // the trigger made without the reason (intent expired) may carry it.
       held =
-        recorded.status === 'auto-restored' ||
-        (recorded.status === 'open' &&
-          wouldHold &&
-          !recorded.restoreCapped &&
-          !(recorded === incident && (await restoreCapReached(store, pageId).catch(() => false))));
+        recorded.status === 'auto-restored' || (recorded.status === 'open' && wouldHold && !recorded.restoreCapped);
       // The trigger never records a change the scorer ignores (edit-section dropped macros only), so the
-      // editor's comment is posted here.
-      if (scored.level === 'ignore' && recorded === incident) {
+      // editor's comment is posted here, once the record exists.
+      if (scored.level === 'ignore' && recordOk && recorded === incident) {
         await notifyEditor('flagged', incident, settings, { client, store }, read());
       }
     }

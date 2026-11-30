@@ -61,6 +61,9 @@ export const AGENT_HELD_TEXT =
 /** An edit that replaced the page with a few words (scored a flag, src/score/damage.ts `stub`). */
 export const STUB_TEXT = 'The page was replaced by a short note.';
 
+/** An edit that replaced the page with an include, a Jira list or the like (src/score/damage.ts `elsewhere`). */
+export const ELSEWHERE_TEXT = 'The page was replaced by a macro that shows content from elsewhere.';
+
 type Option<T extends string> = { name: string; value: T; label: string };
 
 /** The space page's choices for page comments, the default first. Values match COMMENTS_SETTINGS. */

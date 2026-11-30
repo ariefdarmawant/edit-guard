@@ -2,7 +2,7 @@ import { InvocationError, InvocationErrorCode } from '@forge/events';
 import { ForgeKvsAPIError, ForgeKvsError } from '@forge/kvs';
 import * as confluence from '../confluence/client';
 import { ConfluenceError, isRefusal } from '../confluence/client';
-import { scoreEdit, type Level } from '../score/damage';
+import { scoreEdit, wipeShaped, type Level } from '../score/damage';
 import {
   createKvsStore,
   type Incident,
@@ -11,7 +11,7 @@ import {
 } from '../store/incidents';
 import { CAP_COMMENT_TTL_SECONDS, CAP_NOTE, capClaimId, restoreCapReached } from './cap';
 import { isOwnWrite } from './markers';
-import { commentBody, shouldComment, type CommentKind } from './notify';
+import { commentBody, sharesCapComment, shouldComment, type CommentKind } from './notify';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
 import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
 
@@ -198,7 +198,7 @@ export async function notifyEditor(
   if (!shouldComment(settings.comments, kind, incident)) return {};
   try {
     if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };
-    if (incident.restoreCapped) {
+    if (sharesCapComment(incident)) {
       const first = await retry(() => store.claimNotification(capClaimId(incident.pageId), CAP_COMMENT_TTL_SECONDS));
       if (!first) return { notify: 'duplicate' };
     }
@@ -207,7 +207,18 @@ export async function notifyEditor(
     const body = commentBody(kind, incident);
     const posted = await retry(() => client.createFooterComment(incident.pageId, body, 'app'), rateLimited);
     // Best effort: without the reference the comment only misses its follow-up line.
-    await store.putComment(incident.id, { id: posted.id, version: posted.version ?? 1, body }).catch(() => undefined);
+    await store.putComment(incident.id, { id: posted.id, version: posted.version ?? 1, body }).catch((e) =>
+      console.error(
+        JSON.stringify({
+          action: 'comment-ref',
+          pageId: incident.pageId,
+          version: incident.version,
+          result: 'error',
+          errorKind: e instanceof Error ? e.name : typeof e,
+          status: statusOf(e),
+        }),
+      ),
+    );
     return { notify: 'posted' };
   } catch (err) {
     return { notify: 'failed', notifyStatus: statusOf(err) };
@@ -288,12 +299,20 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
     const intent = await retry(() => store.getIntent(incident.id));
     if (intent && (intent.accountId === undefined || intent.accountId === incident.editorId)) {
       incident = { ...incident, agentReason: intent.reason };
+      // An agent's confirmed change is never lowered: a wipe left as a short note or a content-from-
+      // elsewhere macro is held as a wipe (the marks stay, so the card still says what it was).
+      if (wipeShaped(report) && report.level !== 'wipe') {
+        incident = { ...incident, report: { ...report, level: 'wipe' } };
+        level = 'wipe';
+      }
     }
     // The restore cap: a page put back RESTORE_CAP times within the hour is in a restore war, so this
-    // wipe goes to a person. A failed count must not leave a wipe in place, so it reads as not reached.
+    // wipe goes to a person. Never for an agent's confirmed change: capping it would leave the agent's
+    // wipe in place. A failed count must not leave a wipe in place, so it reads as not reached.
     const capped =
       level === 'wipe' &&
       settings.autoRestore &&
+      incident.agentReason === undefined &&
       (await retry(() => restoreCapReached(store, pageId)).catch(() => false));
     if (capped) incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
     // put() is idempotent by id (FAIL_IF_EXISTS, then a re-read), so retrying it is safe.
@@ -310,8 +329,9 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
         return;
       }
       incident = existing;
-      // Recorded by the agent's tool (or a crashed copy) before the cap was reached: mark it now.
-      if (capped && (await retry(() => store.update(incident.id, { restoreCapped: true, note: CAP_NOTE }, { expect: 'open' })))) {
+      // Recorded by a crashed copy before the cap was reached: mark it now. Not an agent's change, which the
+      // tool recorded (and then dropped the intent, so `capped` did not see the reason).
+      if (capped && existing.agentReason === undefined && (await retry(() => store.update(incident.id, { restoreCapped: true, note: CAP_NOTE }, { expect: 'open' })))) {
         incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
       }
     }

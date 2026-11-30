@@ -1039,3 +1039,39 @@ describe('rows say when a page was replaced by a short note (C3)', () => {
     expect(byVersion.get(6)).not.toHaveProperty('stub');
   });
 });
+
+describe('the comment update runs after the action, bounded (C7, fix round 1)', () => {
+  beforeEach(async () => {
+    fake.addPage(PAGE, 5);
+    await store.putComment(`${PAGE}:5`, { id: 'c77', version: 1, body: '<p>x</p>' });
+    await store.put(incident({ version: 5 }));
+  });
+
+  it('gives the claim back before the comment update starts', async () => {
+    let claimFree: boolean | undefined;
+    fake.client.updateFooterComment.mockImplementation(async (_id, _b, version) => {
+      claimFree = await store.claimRestore(`${PAGE}:5`);
+      return { version };
+    });
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect(claimFree).toBe(true);
+  });
+
+  it('a comment update that never answers does not hold up a Restore', async () => {
+    ui = createUiHandlers({ client: fake.client, store, now: () => NOW, sleep: async () => {}, followUpTimeoutMs: 20 });
+    fake.client.updateFooterComment.mockImplementation(() => new Promise(() => {}));
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('restored');
+    expect(logged()).toContain('"comment-update"');
+  });
+});
+
+describe('rows say when a page was replaced by content from elsewhere (fix round 1)', () => {
+  it('marks that row, and only that one', async () => {
+    fake.addPage(PAGE, 6);
+    await store.put(incident({ version: 5, report: { ...report, elsewhere: true } }));
+    await store.put(incident({ version: 6 }));
+    const byVersion = new Map((await ui.spaceList({ spaceId: SPACE })).map((r) => [r.version, r]));
+    expect(byVersion.get(5)?.elsewhere).toBe(true);
+    expect(byVersion.get(6)).not.toHaveProperty('elsewhere');
+  });
+});

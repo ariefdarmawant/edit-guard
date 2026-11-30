@@ -322,14 +322,14 @@ describe('safe_update_page', () => {
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: 'Archiving' });
   });
 
-  it('does not promise a restore when the page has reached the restore cap', async () => {
+  it('holds a confirmed wipe even when the page has reached the restore cap (fix round 1 ruling)', async () => {
     for (const v of [3, 5, 7]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
     fake.addPage(PAGE, [emptied.before]);
     const out = await actions.safe_update_page(
       { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
       caller,
     );
-    expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
+    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
   });
 
   it('moves the intent and records the incident under the version Confluence actually wrote', async () => {
@@ -427,6 +427,74 @@ describe('safe_update_page', () => {
       humanEvent.content.version.by.accountId = 'acct-human';
       await onPageUpdate(humanEvent, { client: fake.client, store, sleep: async () => {} });
       expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("an agent's confirmed change is never lowered, and one waits at a time (fix round 1 ruling)", () => {
+    const runbook = fixture('ninety-five-percent-removed', 'before');
+    const trigger = (version: number) =>
+      onPageUpdate(
+        {
+          eventType: 'avi:confluence:updated:page',
+          eventCreatedDate: new Date(NOW + version * 1000).toISOString(),
+          content: { id: PAGE, space: { id: Number(SPACE) }, version: { number: version, by: { accountId: USER } } },
+        },
+        { client: fake.client, store, sleep: async () => {} },
+      );
+    const confirmed = (storage: string, baseVersion: number) => ({
+      pageId: PAGE,
+      storage,
+      baseVersion,
+      confirm_destructive: true,
+      reason: 'Tidying up',
+    });
+
+    it.each([
+      ['a short note', '<p>Retired, ask the payments team.</p>'],
+      ['one bare macro that shows content from elsewhere', '<ac:structured-macro ac:name="children" />'],
+    ])('holds a confirmed wipe that leaves %s, and the trigger puts the page back', async (_name, after) => {
+      fake.addPage(PAGE, [runbook]);
+      expect(await actions.safe_update_page(confirmed(after, 1), caller)).toMatchObject({ status: 'held-for-review', version: 2 });
+      await trigger(2);
+      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(fake.page(PAGE).versions.at(-1)?.storage).toBe(runbook);
+    });
+
+    it('4 confirmed wipes within an hour: the first is held, the next three wait for a person and write nothing', async () => {
+      fake.addPage(PAGE, [emptied.before]);
+      expect(await actions.safe_update_page(confirmed(emptied.after, 1), caller)).toMatchObject({ status: 'held-for-review' });
+      await trigger(2); // put back as v3
+      for (let k = 0; k < 3; k++) {
+        const out = await actions.safe_update_page(confirmed(emptied.after, 3), caller);
+        expect(out).toEqual({
+          status: 'review-pending',
+          message:
+            "An agent's change to this page is already waiting for a person to decide, so nothing was written. " +
+            'Ask them to review it in Edit Guard on this page.',
+        });
+      }
+      expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
+      expect(fake.page(PAGE).versions.at(-1)?.storage).toBe(emptied.before);
+    });
+
+    it('waits on an open agent change too (auto-restore off), and only for confirmed writes', async () => {
+      await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+      fake.addPage(PAGE, [emptied.before]);
+      expect(await actions.safe_update_page(confirmed(emptied.after, 1), caller)).toMatchObject({ status: 'written' });
+      fake.page(PAGE).versions.push({ storage: emptied.before, message: '', authorId: 'acct-human' }); // v3 by hand
+      expect(await actions.safe_update_page(confirmed(emptied.after, 3), caller)).toMatchObject({ status: 'review-pending' });
+      // An ordinary edit is not held up, and an unconfirmed destructive one is refused as usual.
+      const added = emptied.before + '<p>One more line.</p>';
+      expect(await actions.safe_update_page({ pageId: PAGE, storage: added, baseVersion: 3 }, caller)).toMatchObject({ status: 'written' });
+      expect(await actions.safe_update_page({ pageId: PAGE, storage: emptied.after, baseVersion: 4 }, caller)).toMatchObject({ status: 'refused' });
+    });
+
+    it('lets a new confirmed change through once a person decided, or a restored one is a day old', async () => {
+      fake.addPage(PAGE, [emptied.before, emptied.after, emptied.before]);
+      await store.put(incident({ version: 2, agentReason: 'x', status: 'dismissed' }));
+      await store.put(incident({ version: 1 + 1000, agentReason: 'y', status: 'kept' }));
+      await store.put(incident({ version: 3000, agentReason: 'z', status: 'auto-restored', at: new Date(NOW - 25 * 3_600_000).toISOString() }));
+      expect(await actions.safe_update_page(confirmed(emptied.after, 3), caller)).toMatchObject({ status: 'held-for-review' });
     });
   });
 
@@ -869,7 +937,8 @@ describe('edit_section', () => {
     expect(fake.client.updatePage).not.toHaveBeenCalled();
 
     const out = await actions.edit_section({ ...edit, confirm_destructive: true, reason: 'Replaced by the new runbook' }, caller);
-    expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
+    // It leaves a short note in place of the page: an agent's change is never lowered, so it is held (ruling).
+    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
     expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
     expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
       [`${PAGE}:2`, 'open', 'Replaced by the new runbook'],
@@ -920,6 +989,28 @@ describe('edit_section', () => {
       expect(i).toMatchObject({ id: `${PAGE}:2`, status: 'open', agentReason: 'Old steps', report: { level: 'flag' } });
       expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
       expect(String(fake.client.createFooterComment.mock.calls[0][1])).toMatch(/made by an AI agent through Edit Guard/);
+    });
+
+    it('posts no comment when the incident could not be recorded', async () => {
+      fake.addPage(PAGE, [page]);
+      vi.spyOn(store, 'put').mockRejectedValue(new Error('kvs down'));
+      const out = await actions.edit_section(
+        { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>', confirm_destructive: true, reason: 'Old steps' },
+        caller,
+      );
+      expect(out).toMatchObject({ status: 'written', version: 2 });
+      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('treats a filled expand replaced by an empty one as dropped', async () => {
+      fake.addPage(PAGE, [page]);
+      const empty = '<ac:structured-macro ac:name="expand"><ac:rich-text-body><p /></ac:rich-text-body></ac:structured-macro>';
+      const out = await actions.edit_section(
+        { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: `<p>Run the deploy.</p>${empty}${info}` },
+        caller,
+      );
+      expect(out).toMatchObject({ status: 'refused' });
+      expect((out as { hint: string }).hint).toMatch(/^This section holds 1 expand that your new content does not keep/);
     });
 
     it('writes an edit that keeps them, or moves them within the section', async () => {

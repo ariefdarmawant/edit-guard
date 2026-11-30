@@ -8,13 +8,22 @@ export type CommentKind = 'restored' | 'flagged';
 
 type Told = Pick<Incident, 'agentReason' | 'report' | 'restoreCapped'>;
 
+/** An agent's confirmed change, or a wipe lowered to a flag (short note, content from elsewhere). */
+const lowered = (i: Told): boolean =>
+  i.agentReason !== undefined || i.report.stub === true || i.report.elsewhere === true;
+
 /**
  * Edits Edit Guard always tells the editor about, whatever the comments setting short of off: an agent's
- * confirmed change (a person decides on it), a short note (scored a flag where it would be a wipe), and a
- * wipe left in place because the page hit the restore cap.
+ * confirmed change (a person decides on it), a wipe lowered to a flag (a short note, or a macro that shows
+ * content from elsewhere), and a wipe left in place because the page hit the restore cap.
  */
-const mustTell = (i: Told): boolean =>
-  i.agentReason !== undefined || i.report.stub === true || i.restoreCapped === true;
+const mustTell = (i: Told): boolean => lowered(i) || i.restoreCapped === true;
+
+/**
+ * Whether the comment shares the page's one cap comment per hour: only a plain wipe left at the restore
+ * cap does. A lowered wipe or an agent's change is told on its own, so a war of plain wipes cannot hide it.
+ */
+export const sharesCapComment = (i: Told): boolean => i.restoreCapped === true && !lowered(i);
 
 /**
  * Whether a space's comments setting allows this comment: after an auto-restore, on a flag, or never. An
@@ -61,7 +70,11 @@ export function commentBody(kind: CommentKind, i: Incident): string {
       : `${putBack(i)} Edit ${i.version}${by} removed ${lost}. ` +
         'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.';
   } else {
-    const what = i.report.stub ? `replaced the page with a short note, removing ${lost}` : `removed ${lost}`;
+    const what = i.report.stub
+      ? `replaced the page with a short note, removing ${lost}`
+      : i.report.elsewhere
+        ? `replaced the page with a macro that shows content from elsewhere, removing ${lost}`
+        : `removed ${lost}`;
     text =
       `Edit Guard flagged edit ${i.version}${by}${agent ? AGENT : ''}: it ${what}.` +
       (i.restoreCapped ? ` ${CAP_NOTE}` : '') +

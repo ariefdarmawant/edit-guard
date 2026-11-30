@@ -9,6 +9,7 @@ import {
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
+  ELSEWHERE_TEXT,
   STUB_TEXT,
   when,
 } from '../src/ui/copy';
@@ -111,5 +112,11 @@ describe('round 2 copy (C1, C3)', () => {
 
   it('names a short note in place of the page', () => {
     expect(STUB_TEXT).toBe('The page was replaced by a short note.');
+  });
+});
+
+describe('fix round 1 copy', () => {
+  it('names a page replaced by content shown from elsewhere', () => {
+    expect(ELSEWHERE_TEXT).toBe('The page was replaced by a macro that shows content from elsewhere.');
   });
 });

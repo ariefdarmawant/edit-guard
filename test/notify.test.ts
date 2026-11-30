@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commentBody, followUpLine, shouldComment } from '../src/guard/notify';
+import { commentBody, followUpLine, sharesCapComment, shouldComment } from '../src/guard/notify';
 import type { Incident } from '../src/store/incidents';
 
 const incident = (over: Partial<Incident> = {}): Incident => ({
@@ -149,5 +149,28 @@ describe('round 2 comments (C1, C3, C6, C7)', () => {
     for (const i of [agent, stub, incident({ restoreCapped: true })]) {
       for (const kind of ['restored', 'flagged'] as const) expect(commentBody(kind, i)).not.toMatch(/[\u2014!]/);
     }
+  });
+});
+
+describe('fix round 1 comments', () => {
+  const elsewhere = incident({ status: 'open', report: { ...incident().report, level: 'flag', elsewhere: true } });
+
+  it('always comments on a wipe lowered by a macro that shows content from elsewhere, unless off', () => {
+    expect(shouldComment('auto-restores', 'flagged', elsewhere)).toBe(true);
+    expect(shouldComment('off', 'flagged', elsewhere)).toBe(false);
+  });
+
+  it('says the page was replaced by a macro that shows content from elsewhere', () => {
+    expect(commentBody('flagged', elsewhere)).toBe(
+      `<p>Edit Guard flagged edit 12 by ${mention}: it replaced the page with a macro that shows content from ` +
+        'elsewhere, removing 92% of text, 2 tables, 1 heading. Review it from Edit Guard on this page.</p>',
+    );
+  });
+
+  it('only a plain capped wipe shares the per-page cap comment; a must-tell one does not', () => {
+    expect(sharesCapComment(incident({ restoreCapped: true }))).toBe(true);
+    expect(sharesCapComment(incident({ restoreCapped: true, agentReason: 'x' }))).toBe(false);
+    expect(sharesCapComment({ ...elsewhere, restoreCapped: true })).toBe(false);
+    expect(sharesCapComment(incident())).toBe(false);
   });
 });
