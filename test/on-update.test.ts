@@ -15,6 +15,8 @@ import { onPageUpdate, type GuardDeps } from '../src/guard/on-update';
 import {
   RESTORE_PREFIX,
   UNDO_MESSAGE,
+  keepIncident,
+  keepMessage,
   lossSummary,
   restoreIfLatest,
   restoreMessage,
@@ -302,13 +304,113 @@ describe('onPageUpdate', () => {
   it.each([
     'Restored by Edit Guard (edit 4 removed 100% of text)',
     'Restored by Edit Guard (spike)',
-  ])('records nothing for a version whose message is an Edit Guard restore: %s (Review Focus 3)', async (msg) => {
+  ])('records nothing for a version whose message is an Edit Guard restore it marked: %s (Review Focus 3)', async (msg) => {
     // The worst case: the app restored an empty version, which on its own would score as a wipe.
+    await store.putWriteMarker(PAGE, msg);
     const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: msg }]);
     await onPageUpdate(event(2, { updateTrigger: 'revert' }), deps(client));
     expect(await incidents()).toEqual([]);
     expect(client.restoreVersion).not.toHaveBeenCalled();
     expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'ignore', action: 'own-restore' }]);
+  });
+
+  describe('loop guard markers (A1)', () => {
+    const SPOOF = 'Restored by Edit Guard (edit 4 removed 100% of text)';
+
+    it('scores and restores a wipe whose message only claims to be an Edit Guard restore', async () => {
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(versions[2]).toMatchObject({ version: 3, storage: emptied.before });
+      expect(await incidents()).toEqual([expect.objectContaining({ id: `${PAGE}:2`, status: 'auto-restored' })]);
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, action: 'prefix-without-marker' },
+        expect.objectContaining({ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }),
+      ]);
+    });
+
+    it("skips Edit Guard's own auto-restore, also when its event comes twice", async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      log.mockClear();
+      await onPageUpdate(event(3), deps(client));
+      await onPageUpdate(event(3), deps(client));
+      expect(await incidents()).toHaveLength(1);
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 3, level: 'ignore', action: 'own-restore' },
+        { pageId: PAGE, version: 3, level: 'ignore', action: 'own-restore' },
+      ]);
+    });
+
+    it('consumes a marker once: a later version that copies the message is scored', async () => {
+      const { client, versions, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate(event(3), deps(client));
+      addVersion(emptied.after, versions[2].message); // v4: a wipe that copies Edit Guard's message
+      await onPageUpdate(event(4), deps(client));
+      expect((await store.get(`${PAGE}:4`))?.status).toBe('auto-restored');
+      expect(lines().filter((l) => l.action === 'prefix-without-marker')).toEqual([
+        { pageId: PAGE, version: 4, action: 'prefix-without-marker' },
+      ]);
+    });
+
+    it('skips the raced restore and its undo, which both carry markers', async () => {
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        addVersion('<p>Fresh text written right after the wipe.</p>');
+        return real(...a);
+      });
+      await onPageUpdate(event(2), deps(client));
+      log.mockClear();
+      await onPageUpdate(event(4), deps(client)); // the raced restore
+      await onPageUpdate(event(5), deps(client)); // its undo
+      expect(lines().map((l) => l.action)).toEqual(['own-restore', 'own-restore']);
+    });
+
+    it("skips Keep's write, so a kept wipe is not restored again", async () => {
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      const i = (await store.get(`${PAGE}:2`))!;
+      const out = await keepIncident(i, 'user', { client, store, sleep }, 'acct-keeper');
+      expect(out).toMatchObject({ kind: 'kept', keptVersion: 4 });
+      expect(versions[3]).toMatchObject({ storage: emptied.after, message: keepMessage(2) });
+      log.mockClear();
+      await onPageUpdate(event(4), deps(client));
+      expect(lines()).toEqual([{ pageId: PAGE, version: 4, level: 'ignore', action: 'own-restore' }]);
+      expect(client.restoreVersion).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops the marker when Confluence refused the restore (403), since nothing was written', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.restoreVersion.mockRejectedValue(new NotPermitted('restore'));
+      await onPageUpdate(event(2), deps(client));
+      const msg = restoreMessage((await store.get(`${PAGE}:2`))!);
+      expect(await store.consumeWriteMarker(PAGE, 3, msg)).toBe(false);
+    });
+
+    it('keeps the marker after a failure that may still land (504)', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 504', 504));
+      await onPageUpdate(event(2), deps(client));
+      const msg = restoreMessage((await store.get(`${PAGE}:2`))!);
+      expect(await store.consumeWriteMarker(PAGE, 3, msg)).toBe(true);
+    });
+
+    it('writes no marker when the page changed since, and nothing to the page', async () => {
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      addVersion('<p>Someone started writing again.</p>');
+      const put = vi.spyOn(store, 'putWriteMarker');
+      await onPageUpdate(event(2), deps(client));
+      expect(put).not.toHaveBeenCalled();
+    });
+
+    it('does not write to the page when the marker cannot be stored', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      vi.spyOn(store, 'putWriteMarker').mockRejectedValue(new Error('kvs down'));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open' });
+    });
   });
 
   it('records nothing for version 1 and makes no calls', async () => {
@@ -697,6 +799,24 @@ describe('restoreIfLatest', () => {
     expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('restored');
     expect(client.restoreVersion.mock.calls[0][3]).toBe('user');
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'restored', restoredVersion: 3 });
+  });
+
+  it('records who restored and when (A5)', async () => {
+    await store.put(incident());
+    const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    const t0 = Date.now();
+    await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep }, 'acct-person');
+    const i = (await store.get(`${PAGE}:2`))!;
+    expect(i.resolvedBy).toBe('acct-person');
+    expect(Date.parse(i.resolvedAt ?? '')).toBeGreaterThanOrEqual(t0 - 1000);
+  });
+
+  it('records no resolver on a changed-since outcome or an auto-restore', async () => {
+    await store.put(incident());
+    const { client, addVersion } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+    addVersion('<p>newer</p>');
+    await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep }, 'acct-person');
+    expect((await store.get(`${PAGE}:2`))?.resolvedBy).toBeUndefined();
   });
 
   it('undoes a manual restore that raced a newer edit and logs restore-raced', async () => {

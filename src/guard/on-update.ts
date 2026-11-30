@@ -88,6 +88,7 @@ type Action =
   | 'invalid-event'
   | 'first-version'
   | 'own-restore'
+  | 'prefix-without-marker'
   | 'ignored'
   | 'flagged'
   | 'agent-confirmed'
@@ -185,10 +186,15 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       retry(() => client.getPageVersion(pageId, version - 1, 'app')),
     ]);
     if (cur.status === 'rejected') throw cur.reason;
-    // Loop guard: the event carries no message, so it is read from the version itself (S3).
+    // Loop guard: the event carries no message, so it is read from the version itself (S3). The prefix
+    // alone proves nothing (anyone can type it): only a version Edit Guard marked before writing is skipped.
     if (cur.value.message.startsWith(RESTORE_PREFIX)) {
-      info({ pageId, version, level: 'ignore', action: 'own-restore' });
-      return;
+      const message = cur.value.message;
+      if (await retry(() => store.consumeWriteMarker(pageId, version, message))) {
+        info({ pageId, version, level: 'ignore', action: 'own-restore' });
+        return;
+      }
+      info({ pageId, version, action: 'prefix-without-marker' });
     }
     if (prev.status === 'rejected') throw prev.reason;
 

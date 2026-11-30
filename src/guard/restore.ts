@@ -1,11 +1,16 @@
 import * as confluence from '../confluence/client';
+import { isNotWritten } from '../confluence/client';
 import { lossSummary } from '../score/summary';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
 import { realSleep, retrier, type Retry, type Sleep } from './retry';
 
 export { lossSummary };
 
-/** Every restore the app makes carries this prefix; the update handler skips versions that do. */
+/**
+ * Every restore the app makes carries this prefix. The update handler skips a version that does only when
+ * it also finds the write marker stored before that write (IncidentStore.putWriteMarker): anyone can type
+ * the prefix.
+ */
 export const RESTORE_PREFIX = 'Restored by Edit Guard';
 /** Message of the restore that puts a newer edit back after Edit Guard's restore overwrote it. */
 export const UNDO_MESSAGE = `${RESTORE_PREFIX} (undo: a newer edit landed during restore)`;
@@ -49,9 +54,13 @@ export const restoreMessage = (i: Pick<Incident, 'version' | 'report'>): string 
  * Restores `target` only while `latest` is the page's latest version, retried as one step. If an
  * earlier attempt landed but its response was lost (5xx, timeout), the next attempt finds `message` on
  * a newer latest version and returns that instead of restoring twice. Undefined: `latest` is stale.
+ *
+ * Before the first write it stores a write marker for `message`, so the trigger knows the version as
+ * Edit Guard's own; no marker, no write. The marker is dropped again when no write can have landed (none
+ * was sent, or every one was answered 4xx); otherwise it stays for its short TTL.
  */
 async function restoreOverLatest(
-  client: RestoreClient,
+  { client, store }: Pick<RestoreDeps, 'client' | 'store'>,
   retry: Retry,
   pageId: string,
   latest: number,
@@ -59,13 +68,38 @@ async function restoreOverLatest(
   message: string,
   as: 'app' | 'user',
 ): Promise<number | undefined> {
-  return retry(async () => {
-    const cur = await client.getCurrent(pageId, as);
-    if (cur.version > latest && cur.message === message) return cur.version;
-    if (cur.version !== latest) return undefined;
-    return (await client.restoreVersion(pageId, target, message, as)).newVersion;
-  });
+  let marked = false;
+  let mayHaveLanded = false;
+  const dropMarker = async () => {
+    if (marked && !mayHaveLanded) await store.deleteWriteMarker(pageId, message).catch(() => undefined);
+  };
+  let out: number | undefined;
+  try {
+    out = await retry(async () => {
+      const cur = await client.getCurrent(pageId, as);
+      if (cur.version > latest && cur.message === message) return cur.version;
+      if (cur.version !== latest) return undefined;
+      if (!marked) {
+        await store.putWriteMarker(pageId, message);
+        marked = true;
+      }
+      try {
+        return (await client.restoreVersion(pageId, target, message, as)).newVersion;
+      } catch (e) {
+        if (!isNotWritten(e)) mayHaveLanded = true;
+        throw e;
+      }
+    });
+  } catch (e) {
+    await dropMarker();
+    throw e;
+  }
+  if (out === undefined) await dropMarker();
+  return out;
 }
+
+/** Who resolved an incident and when, for a person's or agent's decision; nothing for Edit Guard's own. */
+const resolution = (by: string | undefined) => ({ resolvedBy: by, resolvedAt: new Date().toISOString() });
 
 let defaultStore: IncidentStore | undefined;
 const defaults = (): RestoreDeps => ({ client: confluence, store: (defaultStore ??= createKvsStore()) });
@@ -82,14 +116,16 @@ export async function restoreIncident(
   as: 'app' | 'user',
   how: 'auto' | 'manual',
   deps: RestoreDeps = defaults(),
+  /** Account id of the person (or agent's user) who asked for a manual restore. */
+  by?: string,
 ): Promise<RestoreOutcome> {
-  const { client, store } = deps;
+  const { store } = deps;
   const retry = deps.retry ?? retrier(deps.sleep ?? realSleep);
   const write = async (patch: Partial<Incident>) =>
     Boolean(await store.update(incident.id, patch, { expect: incident.status }));
 
   const restoredVersion = await restoreOverLatest(
-    client,
+    deps,
     retry,
     incident.pageId,
     incident.version,
@@ -101,14 +137,17 @@ export async function restoreIncident(
     return { kind: 'changed-since', recorded: await write({ status: 'changed-since' }) };
   }
   if (restoredVersion === incident.version + 1) {
-    const status = how === 'auto' ? 'auto-restored' : 'restored';
-    return { kind: 'restored', restoredVersion, recorded: await write({ status, restoredVersion }) };
+    const patch: Partial<Incident> =
+      how === 'auto'
+        ? { status: 'auto-restored', restoredVersion }
+        : { status: 'restored', restoredVersion, ...resolution(by) };
+    return { kind: 'restored', restoredVersion, recorded: await write(patch) };
   }
 
   // Versions landed between the check and the restore; the newest of them is the one just before ours.
   const newerVersion = restoredVersion - 1;
   const undoVersion = await restoreOverLatest(
-    client,
+    deps,
     retry,
     incident.pageId,
     restoredVersion,
@@ -133,8 +172,9 @@ export async function restoreIfLatest(
   as: 'app' | 'user',
   how: 'auto' | 'manual',
   deps: RestoreDeps = defaults(),
+  by?: string,
 ): Promise<'restored' | 'changed-since'> {
-  const out = await restoreIncident(incident, as, how, deps);
+  const out = await restoreIncident(incident, as, how, deps, by);
   const base = { pageId: incident.pageId, version: incident.version };
   if (out.kind === 'raced') {
     const { restoredVersion, newerVersion, undoVersion } = out;
@@ -162,14 +202,20 @@ export type KeepOutcome =
  * as `restoreIncident`; on a race the incident keeps its status, since Edit Guard's restore (with a
  * newer edit on top) is what the page shows again.
  */
-export async function keepIncident(incident: Incident, as: 'app' | 'user', deps: RestoreDeps): Promise<KeepOutcome> {
-  const { client, store } = deps;
+export async function keepIncident(
+  incident: Incident,
+  as: 'app' | 'user',
+  deps: RestoreDeps,
+  /** Account id of the person who chose Keep. */
+  by?: string,
+): Promise<KeepOutcome> {
+  const { store } = deps;
   const latest = incident.restoredVersion;
   if (latest === undefined) throw new Error(`incident ${incident.id} has no restore to undo`);
   const retry = deps.retry ?? retrier(deps.sleep ?? realSleep);
 
   const keptVersion = await restoreOverLatest(
-    client,
+    deps,
     retry,
     incident.pageId,
     latest,
@@ -179,12 +225,14 @@ export async function keepIncident(incident: Incident, as: 'app' | 'user', deps:
   );
   if (keptVersion === undefined) return { kind: 'changed-since' };
   if (keptVersion === latest + 1) {
-    const recorded = Boolean(await store.update(incident.id, { status: 'kept' }, { expect: incident.status }));
+    const recorded = Boolean(
+      await store.update(incident.id, { status: 'kept', ...resolution(by) }, { expect: incident.status }),
+    );
     return { kind: 'kept', keptVersion, recorded };
   }
   const newerVersion = keptVersion - 1;
   const undoVersion = await restoreOverLatest(
-    client,
+    deps,
     retry,
     incident.pageId,
     keptVersion,

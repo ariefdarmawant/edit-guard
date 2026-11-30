@@ -1,5 +1,5 @@
 import * as confluence from '../confluence/client';
-import { Conflict, ConfluenceError, isRefusal } from '../confluence/client';
+import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
 import { lossSummary } from '../score/summary';
 import { scoreEdit, type DamageReport } from '../score/damage';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
@@ -174,12 +174,7 @@ function failureOf(e: unknown, otherwise: string): Failure {
   return { status: 'error', message: otherwise };
 }
 
-/**
- * Confluence answered 4xx, so the write did not land. After anything else it may still land, a 408 included:
- * the request timed out, so whether Confluence applied it is unknown, as after a 5xx.
- */
-const notWritten = (e: unknown) =>
-  e instanceof ConfluenceError && e.status !== undefined && e.status >= 400 && e.status < 500 && e.status !== 408;
+const notWritten = isNotWritten;
 
 function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
   return {

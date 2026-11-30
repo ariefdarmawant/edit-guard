@@ -64,6 +64,13 @@ export class Conflict extends ConfluenceError {
  */
 export const isRefusal = (e: unknown): boolean => e instanceof NotPermitted || e instanceof NotFound;
 
+/**
+ * Confluence answered 4xx, so a write did not land. After anything else it may still land, a 408 included:
+ * the request timed out, so whether Confluence applied it is unknown, as after a 5xx.
+ */
+export const isNotWritten = (e: unknown): boolean =>
+  e instanceof ConfluenceError && e.status !== undefined && e.status >= 400 && e.status < 500 && e.status !== 408;
+
 type Res = {
   status: number;
   ok: boolean;
