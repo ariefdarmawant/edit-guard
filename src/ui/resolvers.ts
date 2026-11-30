@@ -69,6 +69,8 @@ export type ActionStatus =
   | 'not-permitted'
   | 'not-allowed'
   | 'conflict'
+  /** The call carried no account id, so a write could not be bound to its author (src/guard/markers.ts). */
+  | 'unknown-user'
   | 'error';
 
 /**
@@ -131,6 +133,7 @@ export const MESSAGES = {
   noEditRight: 'You need permission to edit this page to do that.',
   conflict: 'Someone else handled this edit a moment ago. Refresh to see what they chose.',
   error: 'Edit Guard could not reach Confluence. Try again in a moment.',
+  noUser: 'Edit Guard could not tell who you are, so nothing was changed. Reload the page and try again.',
   restored: (i: Incident, restoredVersion: number) =>
     `Put back version ${i.prevVersion} as version ${restoredVersion}, so the page is as it was before edit ${i.version}. Reload the page to see it.`,
   restoreChanged:
@@ -252,6 +255,11 @@ export function createUiHandlers(deps: UiDeps) {
 
   const noteOf = async (i: Incident) => (await store.get(i.id))?.note;
 
+  const unknownUser = (action: string): ActionResult => {
+    logAction({ action, result: 'unknown-user' });
+    return { status: 'unknown-user', message: MESSAGES.noUser };
+  };
+
   /** Incidents of a page for the panel, and the byline title, from Edit Guard's records only. */
   async function statusOf(pageId: string): Promise<PageStatus> {
     const all = await store.forPage(pageId);
@@ -350,8 +358,13 @@ export function createUiHandlers(deps: UiDeps) {
       return { title: bylineTitle(status), tooltip };
     },
 
-    /** Restore from the panel or the list: the version before the edit, as the user. */
+    /**
+     * Restore from the panel or the list: the version before the edit, as the user. Refused without the
+     * user's account id: the write marker needs it, and a marker without one matches no author, so the
+     * restore would be scored as anyone's edit.
+     */
     async restore({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
+      if (!actor.accountId) return unknownUser('manual-restore');
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (i.status !== 'open') {
@@ -367,8 +380,12 @@ export function createUiHandlers(deps: UiDeps) {
       });
     },
 
-    /** "Keep the edit instead": put the damaging edit back over Edit Guard's restore, as the user. */
+    /**
+     * "Keep the edit instead": put the damaging edit back over Edit Guard's restore, as the user. Refused
+     * without the user's account id, like restore: an unbound Keep would be scored and restored again.
+     */
     async keepEdit({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
+      if (!actor.accountId) return unknownUser('keep-edit');
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (!RESTORED.has(i.status) || i.restoredVersion === undefined) {

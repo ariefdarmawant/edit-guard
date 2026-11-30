@@ -35,6 +35,7 @@ const APPEARANCE: Record<ActionStatus, NonNullable<SectionMessageProps['appearan
   'not-permitted': 'error',
   'not-allowed': 'warning',
   conflict: 'warning',
+  'unknown-user': 'warning',
   error: 'error',
 };
 

@@ -616,7 +616,7 @@ describe('restore_page', () => {
   it('restores an open incident as the user and says which version it wrote', async () => {
     fake.addPage(PAGE, ['<p>full</p>', '<p/>']);
     await store.put(incident({ version: 2, agentReason: 'Archiving' }));
-    const out = await actions.restore_page({ incidentId: `${PAGE}:2` });
+    const out = await actions.restore_page({ incidentId: `${PAGE}:2` }, caller);
     expect(out).toMatchObject({ status: 'restored', restoredVersion: 3 });
     expect(fake.client.restoreVersion).toHaveBeenCalledWith(PAGE, 1, expect.stringMatching(/^Restored by Edit Guard/), 'user');
     expect(fake.page(PAGE).versions[2].storage).toBe('<p>full</p>');
@@ -626,40 +626,51 @@ describe('restore_page', () => {
   it('answers changed-since and writes nothing when the page moved on', async () => {
     fake.addPage(PAGE, ['<p>full</p>', '<p/>', '<p>newer</p>']);
     await store.put(incident({ version: 2 }));
-    expect(await actions.restore_page({ incidentId: `${PAGE}:2` })).toMatchObject({ status: 'changed-since' });
+    expect(await actions.restore_page({ incidentId: `${PAGE}:2` }, caller)).toMatchObject({ status: 'changed-since' });
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
 
   it('answers not-found, with no title, excerpt or note, for a page the user cannot view', async () => {
     fake.addPage(HIDDEN, ['<p>a</p>', '<p/>'], { canView: false, title: 'Secret plans' });
     await store.put(incident({ version: 2, pageId: HIDDEN, note: 'secret note' }));
-    const out = await actions.restore_page({ incidentId: `${HIDDEN}:2` });
+    const out = await actions.restore_page({ incidentId: `${HIDDEN}:2` }, caller);
     expect(out).toEqual({ status: 'not-found', message: expect.any(String) });
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
     expect(JSON.stringify(out)).not.toMatch(/Secret|secret|Escalation/);
   });
 
   it('answers not-found for an unknown or malformed id', async () => {
-    expect(await actions.restore_page({ incidentId: 'nope:1' })).toMatchObject({ status: 'not-found' });
-    expect(await actions.restore_page({ incidentId: 42 as never })).toMatchObject({ status: 'not-found' });
+    expect(await actions.restore_page({ incidentId: 'nope:1' }, caller)).toMatchObject({ status: 'not-found' });
+    expect(await actions.restore_page({ incidentId: 42 as never }, caller)).toMatchObject({ status: 'not-found' });
   });
 
   it('refuses an incident that was already handled', async () => {
     fake.addPage(PAGE, ['<p>full</p>', '<p/>', '<p>full</p>']);
     await store.put(incident({ version: 2, status: 'auto-restored', restoredVersion: 3 }));
-    expect(await actions.restore_page({ incidentId: `${PAGE}:2` })).toMatchObject({ status: 'not-allowed' });
+    expect(await actions.restore_page({ incidentId: `${PAGE}:2` }, caller)).toMatchObject({ status: 'not-allowed' });
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
 
   it('answers error, not a thrown failure, when Edit Guard storage fails', async () => {
     vi.spyOn(store, 'get').mockRejectedValueOnce(new Error('kvs down'));
-    expect(await actions.restore_page({ incidentId: `${PAGE}:2` })).toMatchObject({ status: 'error' });
+    expect(await actions.restore_page({ incidentId: `${PAGE}:2` }, caller)).toMatchObject({ status: 'error' });
+  });
+
+  it('refuses and writes nothing when the call names no user', async () => {
+    fake.addPage(PAGE, ['<p>full</p>', '<p/>']);
+    await store.put(incident({ version: 2 }));
+    expect(await actions.restore_page({ incidentId: `${PAGE}:2` })).toEqual({
+      status: 'unknown-user',
+      message: 'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
+    });
+    expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+    expect((await store.get(`${PAGE}:2`))?.status).toBe('open');
   });
 
   it('answers busy while the incident is being restored elsewhere', async () => {
     fake.addPage(PAGE, ['<p>full</p>', '<p/>']);
     await store.put(incident({ version: 2 }));
     await store.claimRestore(`${PAGE}:2`);
-    expect(await actions.restore_page({ incidentId: `${PAGE}:2` })).toMatchObject({ status: 'busy' });
+    expect(await actions.restore_page({ incidentId: `${PAGE}:2` }, caller)).toMatchObject({ status: 'busy' });
   });
 });

@@ -104,7 +104,15 @@ export type ListResult = { edits: FlaggedEdit[]; more?: true } | Failure;
 export type RestoreResult =
   | { status: 'restored'; message: string; restoredVersion?: number }
   | {
-      status: 'changed-since' | 'busy' | 'not-allowed' | 'not-found' | 'not-permitted' | 'conflict' | 'error';
+      status:
+        | 'changed-since'
+        | 'busy'
+        | 'not-allowed'
+        | 'not-found'
+        | 'not-permitted'
+        | 'conflict'
+        | 'unknown-user'
+        | 'error';
       message: string;
     };
 
@@ -134,6 +142,8 @@ export const MESSAGES = {
     'to check nothing from that edit was lost.',
   noSpace: 'No such space, or you cannot view it.',
   noIncident: 'Edit Guard has no record of that edit, or you cannot view its page.',
+  noUser:
+    'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
   hint: (summary: string) =>
     `This change would remove ${summary}, so it was not written. If that is intended, call safe-update-page again ` +
     'with confirm_destructive: true and a reason saying why; the reason is recorded in the space review list for ' +
@@ -518,6 +528,7 @@ export function createMcpActions(deps: McpDeps) {
       return { status: 'error', message: MESSAGES.error };
     }
     if (out.status === 'kept' || out.status === 'dismissed') return { status: 'error', message: MESSAGES.error };
+    if (out.status === 'unknown-user') return { status: out.status, message: MESSAGES.noUser };
     return { status: out.status, message: out.message };
   }
 

@@ -113,6 +113,8 @@ let fake: ReturnType<typeof fakeConfluence>;
 let store: IncidentStore;
 let ui: ReturnType<typeof createUiHandlers>;
 const onPage = { pageId: PAGE };
+/** The signed-in user behind a button press; Restore and Keep refuse without one. */
+const ME = { accountId: 'acct-me' };
 const onSpace = { spaceId: SPACE };
 
 let logged: () => string;
@@ -133,7 +135,7 @@ describe('logging', () => {
     fake.addPage(PAGE, 5, { title: 'Payroll runbook' });
     await store.put(incident({ version: 5 }));
     await ui.spaceList({ spaceId: SPACE, limit: 50 });
-    await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(JSON.parse(logged())).toEqual({ action: 'manual-restore', pageId: PAGE, version: 5, result: 'restored' });
     expect(logged()).not.toContain('Payroll');
     expect(logged()).not.toContain(report.excerpt);
@@ -247,7 +249,7 @@ describe('restore', () => {
   it('restores the previous version as the user while the damaged version is still the latest', async () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('restored');
     expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
     const [, target, message, as] = fake.client.restoreVersion.mock.calls[0];
@@ -262,7 +264,7 @@ describe('restore', () => {
     fake.addPage(PAGE, 5);
     fake.edit(PAGE); // v6, a later edit by someone
     await store.put(incident({ version: 5 }));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('changed-since');
     expect(r.message).toMatch(/changed since/i);
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
@@ -278,7 +280,7 @@ describe('restore', () => {
       if (once) fake.edit(id); // lands between the latest-version check and the restore
       once = false;
     };
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('changed-since');
     expect(r.message).toMatch(/newer edit/i);
   });
@@ -287,7 +289,7 @@ describe('restore', () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
     await store.claimRestore(`${PAGE}:5`); // the trigger's auto-restore is in flight
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r).toMatchObject({
       status: 'busy',
       message: 'Edit Guard is restoring this page right now. Try again in a moment.',
@@ -299,14 +301,14 @@ describe('restore', () => {
   it('releases the claim afterwards, so a following Keep is not refused as busy', async () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
-    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('restored');
-    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('kept');
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('restored');
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('kept');
   });
 
   it('reports not-permitted when Confluence refuses the user, and leaves the incident open', async () => {
     fake.addPage(PAGE, 5, { canEdit: false });
     await store.put(incident({ version: 5 }));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('not-permitted');
     expect((await store.get(`${PAGE}:5`))?.status).toBe('open');
     // and the claim is released, so someone who may edit can restore at once
@@ -316,21 +318,21 @@ describe('restore', () => {
   it('refuses an incident outside the caller scope (another page, another space)', async () => {
     fake.addPage(OTHER_PAGE, 3);
     await store.put(incident({ version: 3, pageId: OTHER_PAGE }));
-    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, onPage)).status).toBe('not-found');
-    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, { spaceId: '999' })).status).toBe('not-found');
+    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, onPage, ME)).status).toBe('not-found');
+    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, { spaceId: '999' }, ME)).status).toBe('not-found');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
 
   it('restores from the space page for an incident in that space', async () => {
     fake.addPage(OTHER_PAGE, 3);
     await store.put(incident({ version: 3, pageId: OTHER_PAGE }));
-    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, onSpace)).status).toBe('restored');
+    expect((await ui.restore({ incidentId: `${OTHER_PAGE}:3` }, onSpace, ME)).status).toBe('restored');
   });
 
   it('explains a changed-since incident without calling it handled', async () => {
     fake.addPage(PAGE, 7);
     await store.put(incident({ version: 5, status: 'changed-since' }));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('not-allowed');
     expect(r.message).toMatch(/changed since/i);
     expect(r.message).not.toMatch(/already handled/i);
@@ -340,17 +342,40 @@ describe('restore', () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
     fake.client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 504', 504));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('error');
     expect(await store.claimRestore(`${PAGE}:5`)).toBe(false);
-    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('busy');
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('busy');
   });
 
   it('refuses an incident that no longer needs a restore', async () => {
     fake.addPage(PAGE, 6);
     await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
-    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('not-allowed');
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('not-allowed');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+  });
+});
+
+describe('restore and keepEdit without a known user', () => {
+  const NO_USER = 'Edit Guard could not tell who you are, so nothing was changed. Reload the page and try again.';
+
+  it('restore refuses and writes nothing when the call carries no account id', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5 }));
+    for (const actor of [undefined, {}, { accountId: '' }]) {
+      expect(await ui.restore({ incidentId: `${PAGE}:5` }, onPage, actor)).toEqual({ status: 'unknown-user', message: NO_USER });
+    }
+    expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+    expect((await store.get(`${PAGE}:5`))?.status).toBe('open');
+    expect(await store.claimRestore(`${PAGE}:5`)).toBe(true); // no claim was taken
+  });
+
+  it('keepEdit refuses and writes nothing, so its write is never scored and restored again', async () => {
+    fake.addPage(PAGE, 6);
+    await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
+    expect(await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).toEqual({ status: 'unknown-user', message: NO_USER });
+    expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+    expect((await store.get(`${PAGE}:5`))?.status).toBe('auto-restored');
   });
 });
 
@@ -358,7 +383,7 @@ describe('keepEdit', () => {
   it('after an auto-restore, puts the edit back as the user and marks the incident kept', async () => {
     fake.addPage(PAGE, 6); // v5 the wipe, v6 Edit Guard's restore
     await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
-    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('kept');
     expect(fake.client.restoreVersion).toHaveBeenCalledWith(PAGE, 5, 'Restored by Edit Guard (kept edit 5 on request)', 'user');
     expect(keepMessage(5).startsWith(RESTORE_PREFIX)).toBe(true); // the trigger must skip it
@@ -370,7 +395,7 @@ describe('keepEdit', () => {
   it('works after a manual restore too', async () => {
     fake.addPage(PAGE, 6);
     await store.put(incident({ version: 5, status: 'restored', restoredVersion: 6 }));
-    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('kept');
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('kept');
     expect((await store.get(`${PAGE}:5`))?.status).toBe('kept');
   });
 
@@ -378,7 +403,7 @@ describe('keepEdit', () => {
     fake.addPage(PAGE, 6);
     fake.edit(PAGE); // v7
     await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
-    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('changed-since');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
     expect((await store.get(`${PAGE}:5`))?.status).toBe('auto-restored');
@@ -392,7 +417,7 @@ describe('keepEdit', () => {
       if (once) fake.edit(id, '<p>newer edit</p>'); // v7 lands, the keep becomes v8
       once = false;
     };
-    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('changed-since');
     expect(fake.latest(PAGE)).toBe(9);
     expect(fake.page(PAGE).versions[8].storage).toBe('<p>newer edit</p>');
@@ -403,7 +428,7 @@ describe('keepEdit', () => {
   it('is not offered for an open incident', async () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
-    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('not-allowed');
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('not-allowed');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
 
@@ -411,7 +436,7 @@ describe('keepEdit', () => {
     fake.addPage(PAGE, 6);
     await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
     fake.client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 500', 500));
-    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('error');
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('error');
     expect(await store.claimRestore(`${PAGE}:5`)).toBe(false);
   });
 
@@ -419,7 +444,7 @@ describe('keepEdit', () => {
     fake.addPage(PAGE, 6);
     await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
     await store.claimRestore(`${PAGE}:5`);
-    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('busy');
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('busy');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
 });
@@ -759,7 +784,7 @@ describe('no content reaches people who cannot view the page (Critical, fix roun
       }),
     );
     for (const action of ['restore', 'keepEdit', 'dismiss'] as const) {
-      const r = await ui[action]({ incidentId: `${OTHER_PAGE}:3` }, onSpace);
+      const r = await ui[action]({ incidentId: `${OTHER_PAGE}:3` }, onSpace, ME);
       const json = JSON.stringify(r);
       expect(json).not.toContain(report.excerpt);
       expect(json).not.toContain('Salaries');
@@ -771,7 +796,7 @@ describe('no content reaches people who cannot view the page (Critical, fix roun
   it('successful actions return only status and message too', async () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
-    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage);
+    const r = await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(r.status).toBe('restored');
     expect(Object.keys(r).sort()).toEqual(['message', 'status']);
   });
