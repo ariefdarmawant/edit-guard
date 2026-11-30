@@ -106,7 +106,7 @@ Find the page id in the page URL (the number after `/pages/`). Then ask:
 - **The MCP tools need an org admin** to switch on "Expose tools to MCP-compatible apps", and Rovo active on the organization. `rovo:mcp` is a Preview module.
 - **Confluence pages only.** No Jira issues, blog posts, whiteboards, databases or comments.
 - **Moving content counts as removing it.** Moving half a page to a child page is flagged, because Edit Guard sees one page at a time. The restore is one click and the edit can be dismissed.
-- **How tables are judged.** A table counts as removed only when the page has fewer tables after the edit, and then only a missing table whose words are mostly (at least half) not found anywhere on the page, or that had no words at all (only symbols, images or macros). Editing the cells of a table that stays never counts as removing it; text it loses still counts toward the share of text removed.
+- **How tables are judged.** A table counts as removed only when the page has fewer tables after the edit, and then only a missing table whose words are mostly (at least half) not found anywhere on the page, or that had no words at all (only symbols, images or macros). Editing the cells of a table that stays never counts as removing it; text it loses still counts toward the share of text removed. Replacing one table with another in the same edit keeps the count the same, so it is judged by the text alone.
 
 Support: `<SUPPORT_EMAIL>`
 
