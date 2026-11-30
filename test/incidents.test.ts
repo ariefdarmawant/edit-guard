@@ -478,6 +478,27 @@ describe('KVS store specifics', () => {
     expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', notify: true });
   });
 
+  // KVS deletes expired keys lazily (up to 48 h later, developer.atlassian.com storage reference), so a
+  // read can still return them: the store checks the expiry itself.
+  it('ignores a write marker past its expiry that KVS has not deleted yet', async () => {
+    const store = createKvsStore();
+    await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
+    const [key] = [...data.keys()];
+    data.set(key, { at: '2026-01-01T00:00:00.000Z', expiresAt: Date.now() - 1000 });
+    expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
+  });
+
+  it('does not return an incident past its 90 days that KVS has not deleted yet', async () => {
+    const store = createKvsStore();
+    const old = inc({ version: 2, at: new Date(Date.now() - (INCIDENT_TTL_SECONDS + 3600) * 1000).toISOString() });
+    await store.put(old);
+    expect(data.has('inc:p1:2')).toBe(true);
+    expect(await store.get('p1:2')).toBeUndefined();
+    expect(await store.listBySpace('s1', 10)).toEqual([]);
+    expect(await store.forPage('p1')).toEqual([]);
+    expect(await store.update('p1:2', { status: 'dismissed' })).toBeUndefined();
+  });
+
   it('claimNotification writes notified:<id> with FAIL_IF_EXISTS', async () => {
     await createKvsStore().claimNotification('p1:2');
     expect(setOptions.get('notified:p1:2')).toMatchObject({ keyPolicy: 'FAIL_IF_EXISTS' });

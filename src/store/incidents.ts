@@ -173,10 +173,19 @@ function applyPatch(cur: Incident, patch: Partial<Incident>, opts?: UpdateOption
   return next;
 }
 
-/** Seconds until an incident expires: INCIDENT_TTL_SECONDS after its time, never more, at least a minute. */
+/** When an incident expires: INCIDENT_TTL_SECONDS after its time (or after now, for a time in the future). */
+const expiresAt = (i: Incident, now = Date.now()): number =>
+  Math.min(epochOf(i), now) + INCIDENT_TTL_SECONDS * 1000;
+
+/**
+ * KVS deletes an expired key lazily, up to 48 hours later, and a read can still return it
+ * (developer.atlassian.com, Forge storage reference: KVS TTL). Every read checks the expiry itself.
+ */
+const isExpired = (i: Incident, now = Date.now()): boolean => expiresAt(i, now) <= now;
+
+/** Seconds until an incident expires, for the KVS TTL: at least a minute, so the write is valid. */
 function incidentTtl(i: Incident, now = Date.now()): number {
-  const left = Math.ceil((epochOf(i) + INCIDENT_TTL_SECONDS * 1000 - now) / 1000);
-  return Math.min(INCIDENT_TTL_SECONDS, Math.max(MIN_TTL_SECONDS, left));
+  return Math.max(MIN_TTL_SECONDS, Math.ceil((expiresAt(i, now) - now) / 1000));
 }
 
 /** The stored form of settings: the three values and the audit fields, nothing a caller added. */
@@ -215,7 +224,7 @@ function epochOf(i: Incident): number {
 const newestFirst = (a: Incident, b: Incident) => epochOf(b) - epochOf(a) || (a.id < b.id ? -1 : 1);
 
 export function createMemoryStore(): IncidentStore {
-  const records = new Map<string, { incident: Incident; until: number }>();
+  const records = new Map<string, { incident: Incident }>();
   const settings = new Map<string, SpaceSettings>();
   const claims = new Map<string, number>();
   const notified = new Set<string>();
@@ -224,10 +233,10 @@ export function createMemoryStore(): IncidentStore {
   const ownWrites = new Map<string, { message: string; until: number }>();
   /** Incidents that have not expired, like KVS keys past their TTL. */
   const live = (): Incident[] =>
-    [...records.values()].filter((r) => r.until > Date.now()).map((r) => r.incident);
+    [...records.values()].filter((r) => !isExpired(r.incident)).map((r) => r.incident);
   const find = (id: string) => {
     const r = records.get(id);
-    return r && r.until > Date.now() ? r : undefined;
+    return r && !isExpired(r.incident) ? r : undefined;
   };
   const markerKey = (pageId: string, message: string) => `${pageId}\u0000${message}`;
   const newest = (keep: (i: Incident) => boolean, limit: number, from = 0) =>
@@ -238,9 +247,9 @@ export function createMemoryStore(): IncidentStore {
       .map((i) => structuredClone(i));
   return {
     async put(i) {
-      const ttl = incidentTtl(i);
+      epochOf(i);
       if (find(i.id)) return false;
-      records.set(i.id, { incident: structuredClone(i), until: Date.now() + ttl * 1000 });
+      records.set(i.id, { incident: structuredClone(i) });
       return true;
     },
     async get(id) {
@@ -371,6 +380,9 @@ const markerKey = (pageId: string, hash: string) => `write-marker:${pageId}:${ha
 const ownWriteKey = (pageId: string, version: number) => `own-write:${pageId}:${version}`;
 const notifyKey = (id: string) => `notified:${id}`;
 const seconds = (value: number) => ({ value, unit: 'SECONDS' as const });
+/** Values carry their own expiry (epoch ms): KVS may return a key past its TTL (see isExpired). */
+type Marker = { at: string; expiresAt: number };
+type OwnWrite = { hash: string; expiresAt: number };
 const spacePrefix = (spaceId: string) => `space:${spaceId}:`;
 const RECENT_PREFIX = 'recent:';
 const MAX_EPOCH = 9_999_999_999_999;
@@ -389,14 +401,17 @@ async function scanPage(pageId: string): Promise<Incident[]> {
       .limit(QUERY_PAGE);
     if (cursor) q = q.cursor(cursor);
     const page = await q.getMany<Incident>();
-    for (const r of page.results) out.push(r.value);
+    for (const r of page.results) if (!isExpired(r.value)) out.push(r.value);
     cursor = page.nextCursor;
   } while (cursor);
   return out;
 }
 
 export function createKvsStore(): IncidentStore {
-  const get = (id: string) => kvs.get<Incident>(incKey(id));
+  const get = async (id: string) => {
+    const i = await kvs.get<Incident>(incKey(id));
+    return i && !isExpired(i) ? i : undefined;
+  };
   /**
    * Incidents named by an index whose keys sort newest first, up to `limit` keys from `start`. The
    * returned cursor continues at the next key, since each query asks for exactly the keys still needed.
@@ -490,18 +505,19 @@ export function createKvsStore(): IncidentStore {
       await kvs.delete(intentKey(id));
     },
     async putWriteMarker(pageId, message) {
-      await kvs.set(markerKey(pageId, messageHash(message)), { at: new Date().toISOString() }, {
-        ttl: seconds(WRITE_MARKER_TTL_SECONDS),
-      });
+      const marker: Marker = { at: new Date().toISOString(), expiresAt: Date.now() + WRITE_MARKER_TTL_SECONDS * 1000 };
+      await kvs.set(markerKey(pageId, messageHash(message)), marker, { ttl: seconds(WRITE_MARKER_TTL_SECONDS) });
     },
     async consumeWriteMarker(pageId, version, message) {
       const hash = messageHash(message);
-      const own = await kvs.get<{ hash: string }>(ownWriteKey(pageId, version));
-      if (own) return own.hash === hash;
-      if ((await kvs.get(markerKey(pageId, hash))) === undefined) return false;
+      const live = (m: { expiresAt?: unknown } | undefined) => typeof m?.expiresAt === 'number' && m.expiresAt > Date.now();
+      const own = await kvs.get<OwnWrite>(ownWriteKey(pageId, version));
+      if (live(own)) return own!.hash === hash;
+      if (!live(await kvs.get<Marker>(markerKey(pageId, hash)))) return false;
       // Not atomic: two copies of one event may both get here, which is harmless (same version). A crash
       // between the two writes leaves the marker until its TTL ends.
-      await kvs.set(ownWriteKey(pageId, version), { hash }, { ttl: seconds(OWN_WRITE_TTL_SECONDS) });
+      const record: OwnWrite = { hash, expiresAt: Date.now() + OWN_WRITE_TTL_SECONDS * 1000 };
+      await kvs.set(ownWriteKey(pageId, version), record, { ttl: seconds(OWN_WRITE_TTL_SECONDS) });
       await kvs.delete(markerKey(pageId, hash));
       return true;
     },
