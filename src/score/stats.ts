@@ -29,22 +29,28 @@ export type StorageAnalysis = {
   outboundLinks: number;
   /** What on the page carries content besides its text (see ContentStructure). */
   content: ContentStructure;
+  /** Characters of `stats.textChars` inside ac:adf-attribute: node settings, not text a reader sees. */
+  attributeChars: number;
 };
 
 /**
- * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts). Every image
- * counts. A table counts when it holds text, an image or a content-bearing macro. A macro counts when its
- * body holds any of those, or when it has no body, is not a body macro (BODY_MACROS) and has parameters
- * or needs none (PARAMETERLESS_CONTENT_MACROS): a Jira, include or children macro shows content from
- * elsewhere. An empty panel, an empty code block, an empty table and a bare macro with no body and no
- * parameters do not count. Decorative macros never count.
+ * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts), as signatures,
+ * so an item counts as kept only when the same one is still there: a new image, table or panel never
+ * stands in for an old one. Every image counts (signature: its file name or URL). A table counts when it
+ * holds text, an image or a content-bearing macro (signature: its text and images). A macro counts when its
+ * body holds any of those (signature: name, parameters and text), or when it has no body and has parameters.
+ * Only the macros in FROM_ELSEWHERE_MACROS can count as kept without a body: an unknown body-less macro
+ * was content the page had, but proves nothing about what is left. An empty panel, an empty code block, an
+ * empty table and a bare macro with no body and no parameters do not count. Decorative macros never count.
  */
 export type ContentStructure = {
-  images: number;
-  tables: number;
-  /** Signature (name and parameters) of each content-bearing macro, nested ones included. */
+  images: string[];
+  tables: string[];
+  /** Every content-bearing macro, nested ones included: what the page had. */
   macros: string[];
-  /** Signatures of the content-bearing macros with no body: their content comes from elsewhere. */
+  /** The content-bearing macros that count as kept when they are still there: body macros with content, and FROM_ELSEWHERE_MACROS. */
+  retainable: string[];
+  /** The FROM_ELSEWHERE_MACROS among them: they show content kept somewhere else (a page, a Jira project). */
   fromElsewhere: string[];
   /** Code and noformat macros whose body has text. */
   codeBlocks: number;
@@ -60,10 +66,17 @@ const BODY_MACROS = new Set([
   'info', 'note', 'warning', 'tip', 'panel', 'expand', 'code', 'noformat', 'section', 'column', 'excerpt', 'details',
 ]);
 const CODE_MACROS = new Set(['code', 'noformat']);
-/** Macros that show content from elsewhere with no parameters at all (lists of pages or files). */
-const PARAMETERLESS_CONTENT_MACROS = new Set([
-  'children', 'attachments', 'pagetree', 'recently-updated', 'blog-posts', 'contributors',
+/**
+ * Body-less macros known to show content kept elsewhere: another page, a Jira project, a label, the page
+ * tree. Replacing a page with one of them may be a move, so it can lower a wipe to a flag (marked
+ * `elsewhere`). Any other body-less macro proves nothing about where the content went.
+ */
+const FROM_ELSEWHERE_MACROS = new Set([
+  'include', 'excerpt-include', 'jira', 'children', 'pagetree', 'contentbylabel', 'recently-updated',
+  'detailssummary', 'attachments', 'blog-posts',
 ]);
+/** Those of them that show something with no parameters at all (lists of pages or files). */
+const PARAMETERLESS_CONTENT_MACROS = new Set(['children', 'pagetree', 'recently-updated', 'attachments', 'blog-posts']);
 
 /** A table or macro still open during the scan, with what has been seen inside it so far. */
 type OpenStructure = {
@@ -80,6 +93,8 @@ type OpenStructure = {
   paramStart: number;
   /** Index in `blocks` of the first block inside it. */
   blockStart: number;
+  /** Index in `content.images` of the first image inside it. */
+  imageStart: number;
 };
 
 // Targets of an ac:link that lead to other content. ri:user (a mention) and ri:attachment do not.
@@ -134,7 +149,11 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
   let outboundLinks = 0;
-  const content: ContentStructure = { images: 0, tables: 0, macros: [], fromElsewhere: [], codeBlocks: 0 };
+  const content: ContentStructure = { images: [], tables: [], macros: [], retainable: [], fromElsewhere: [], codeBlocks: 0 };
+  let attributeChars = 0;
+  // Depth of open ac:adf-attribute elements, and the index in content.images of the open ac:image, or -1.
+  let attributeDepth = 0;
+  let openImage = -1;
   const open: OpenStructure[] = [];
   const top = (): OpenStructure | undefined => open[open.length - 1];
   const fill = (): void => {
@@ -143,7 +162,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   const finish = (o: OpenStructure): void => {
     if (o.kind === 'table') {
       if (o.filled) {
-        content.tables++;
+        content.tables.push(`${blocks.slice(o.blockStart).join(' ')}|${content.images.slice(o.imageStart).join(',')}`);
         fill();
       }
       return;
@@ -151,12 +170,14 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     if (DECORATIVE_MACROS.has(o.name)) return;
     const bodyMacro = o.hasBody || BODY_MACROS.has(o.name);
     if (bodyMacro && !o.filled) return;
-    if (!bodyMacro && o.params === '' && !PARAMETERLESS_CONTENT_MACROS.has(o.name)) return;
+    const elsewhere = !bodyMacro && FROM_ELSEWHERE_MACROS.has(o.name);
+    if (!bodyMacro && o.params === '' && !(elsewhere && PARAMETERLESS_CONTENT_MACROS.has(o.name))) return;
     // A body macro is the same one only with the same text: a new panel does not stand in for an old one.
     const body = bodyMacro ? blocks.slice(o.blockStart).join(' ') : '';
     const signature = `${o.name}|${o.params.replace(/\s+/g, ' ').trim()}|${body}`;
     content.macros.push(signature);
-    if (!bodyMacro) content.fromElsewhere.push(signature);
+    if (bodyMacro || elsewhere) content.retainable.push(signature);
+    if (elsewhere) content.fromElsewhere.push(signature);
     if (CODE_MACROS.has(o.name)) content.codeBlocks++;
     fill();
   };
@@ -176,6 +197,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     params: '',
     paramStart: -1,
     blockStart: blocks.length,
+    imageStart: content.images.length,
   });
   // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
   let headingStart = -1;
@@ -193,7 +215,9 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     for (const t of openTables) tableBlocks[t].push(blocks.length);
     fill();
     blocks.push(block);
-    stats.textChars += block.replace(/ /g, '').length;
+    const chars = block.replace(/ /g, '').length;
+    stats.textChars += chars;
+    if (attributeDepth > 0) attributeChars += chars;
   };
 
   for (const t of tokens(storage)) {
@@ -223,6 +247,8 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
       }
       if (name === 'table') close('table');
       if (name === 'ac:structured-macro') close('macro');
+      if (name === 'ac:adf-attribute' && attributeDepth > 0) attributeDepth--;
+      if (name === 'ac:image') openImage = -1;
       if (NON_CONTENT.has(name)) skipping.pop();
       if (name === 'ac:link') linkTargetPending = false;
       if (name === 'table') openTables.pop();
@@ -239,8 +265,25 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     switch (name) {
       case 'ac:image':
         stats.images++;
-        content.images++;
+        content.images.push('');
+        if (!selfClosing) openImage = content.images.length - 1;
         fill();
+        break;
+      case 'ri:attachment':
+      case 'ri:url': {
+        // What the open image shows: the same file or URL is the same image.
+        if (openImage !== -1 && content.images[openImage] === '') {
+          const target = name === 'ri:url' ? attribute(tag, 'ri:value') : attribute(tag, 'ri:filename');
+          content.images[openImage] = `${name}|${decodeEntities(target ?? '').trim()}`;
+        }
+        if (linkTargetPending && name === 'ri:url') {
+          if (leadsElsewhere(attribute(tag, 'ri:value'))) outboundLinks++;
+          linkTargetPending = false;
+        }
+        break;
+      }
+      case 'ac:adf-attribute':
+        if (!selfClosing) attributeDepth++;
         break;
       case 'table':
         stats.tables++;
@@ -292,7 +335,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   flush();
   // Tables and macros never closed end with the input.
   for (let o = open.pop(); o; o = open.pop()) finish(o);
-  return { analysis: { stats, blocks, headings, tableBlocks, outboundLinks, content }, unclosed: skipping };
+  return { analysis: { stats, blocks, headings, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

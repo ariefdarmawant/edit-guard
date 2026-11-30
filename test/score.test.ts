@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { scoreEdit } from '../src/score/damage';
+import { scoreEdit, wipeShaped } from '../src/score/damage';
 import { analyzeStorage, storageStats } from '../src/score/stats';
 import demo from '../scripts/demo-pages.json';
 
@@ -723,5 +723,72 @@ describe('round 2: the wipe rule (C2), short notes (C3), placeholders (C4), code
 
   it('does not count placeholder text as page text', () => {
     expect(storageStats('<p><ac:placeholder>Type your notes here</ac:placeholder></p>').textChars).toBe(0);
+  });
+});
+
+describe('round 2 fix round 1: stand-ins, the named exemption list, attribute text', () => {
+  const run = (demo as { pages: Array<{ body: string }> }).pages[0].body;
+  const text = '<p>' + 'Runbook step text that matters a lot. '.repeat(30) + '</p>';
+  const levels = ['normal', 'strict'] as const;
+
+  describe.each(levels)('%s', (s) => {
+    it('matches images by file or URL: a different tiny image does not keep a wipe at flag (I1)', () => {
+      const before = text + '<ac:image><ri:attachment ri:filename="arch.png" /></ac:image>';
+      expect(scoreEdit(before, '<ac:image><ri:url ri:value="https://x/1.png" /></ac:image>', s).level).toBe('wipe');
+      // The same image kept is still kept.
+      expect(scoreEdit(before, '<ac:image><ri:attachment ri:filename="arch.png" /></ac:image>', s).level).toBe('flag');
+    });
+
+    it('matches tables by their text: new "x" tables do not stand in for old ones (T1, T2)', () => {
+      const one = text + '<table><tbody><tr><td>Owner</td><td>Payments</td></tr><tr><td>On call</td><td>Rota</td></tr></tbody></table>';
+      expect(scoreEdit(one, '<table><tbody><tr><td>x</td></tr></tbody></table>', s).level).toBe('wipe');
+      const many = text + Array.from({ length: 10 }, (_, i) => `<table><tbody><tr><td>row ${i} data</td></tr></tbody></table>`).join('');
+      const twoNew = '<table><tbody><tr><td>x</td></tr></tbody></table><table><tbody><tr><td>y</td></tr></tbody></table>';
+      expect(scoreEdit(many, twoNew, s).level).toBe('wipe');
+    });
+
+    it('lowers a wipe to flag only for a named macro that shows content from elsewhere, and marks it (E1, E3, E4)', () => {
+      for (const after of [
+        '<ac:structured-macro ac:name="children" />',
+        '<ac:structured-macro ac:name="include"><ac:parameter ac:name=""><ac:link><ri:page ri:content-title="nope" /></ac:link></ac:parameter></ac:structured-macro>',
+        '<ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">X-1</ac:parameter></ac:structured-macro>',
+      ]) {
+        const report = scoreEdit(run, after, s);
+        expect(report).toMatchObject({ level: 'flag', elsewhere: true });
+        expect(report.stub).toBeUndefined();
+      }
+    });
+
+    it('counts an unknown macro, or an empty body macro with a parameter, as nothing kept (E2, E5, E6)', () => {
+      for (const after of [
+        '<ac:structured-macro ac:name="zz"><ac:parameter ac:name="a">b</ac:parameter></ac:structured-macro>',
+        '<ac:structured-macro ac:name="info"><ac:parameter ac:name="title">x</ac:parameter></ac:structured-macro>',
+        '<ac:structured-macro ac:name="zz"><ac:parameter ac:name="a">b</ac:parameter><ac:rich-text-body></ac:rich-text-body></ac:structured-macro>',
+      ]) {
+        const report = scoreEdit(run, after, s);
+        expect(report.level).toBe('wipe');
+        expect(report.elsewhere).toBeUndefined();
+      }
+    });
+
+    it('does not count text inside ac:adf-attribute as visible for the short-note minimum (S2)', () => {
+      const after =
+        '<ac:adf-extension><ac:adf-node type="x"><ac:adf-attribute key="k">abcde</ac:adf-attribute></ac:adf-node></ac:adf-extension>';
+      const report = scoreEdit(run, after, s);
+      expect(report.level).toBe('wipe');
+      expect(report.stub).toBeUndefined();
+    });
+
+    it('does not mark an ordinary flag or wipe as elsewhere', () => {
+      expect(score('half-deleted', s).elsewhere).toBeUndefined();
+      expect(scoreEdit(run, '<p />', s).elsewhere).toBeUndefined();
+    });
+  });
+
+  it('wipeShaped is true for a wipe and for a wipe lowered by a short note or the exemption', () => {
+    expect(wipeShaped(scoreEdit(run, '<p />', 'normal'))).toBe(true);
+    expect(wipeShaped(scoreEdit(run, '<p>Retired, see the new page.</p>', 'normal'))).toBe(true);
+    expect(wipeShaped(scoreEdit(run, '<ac:structured-macro ac:name="children" />', 'normal'))).toBe(true);
+    expect(wipeShaped(score('half-deleted'))).toBe(false);
   });
 });

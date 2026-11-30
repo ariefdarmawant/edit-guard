@@ -23,7 +23,17 @@ export type DamageReport = {
    * characters): scored `flag` instead, never restored automatically, and always commented on.
    */
   stub?: true;
+  /**
+   * Set when the edit would be a wipe but put in a macro that shows content kept elsewhere (an include, a
+   * Jira list, the child pages): scored `flag` instead, since the page may have moved, and always
+   * commented on.
+   */
+  elsewhere?: true;
 };
+
+/** A wipe, or a wipe lowered to a flag by the short-note rule or the content-from-elsewhere exemption. */
+export const wipeShaped = (r: Pick<DamageReport, 'level' | 'stub' | 'elsewhere'>): boolean =>
+  r.level === 'wipe' || r.stub === true || r.elsewhere === true;
 
 type Sensitivity = 'normal' | 'strict';
 
@@ -186,12 +196,15 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
 
   const ca = a.content;
   const cb = b.content;
-  const structureBefore = ca.images + ca.tables + ca.macros.length;
-  const structureAfter = cb.images + cb.tables + cb.macros.length;
-  const retained = Math.min(ca.images, cb.images) + Math.min(ca.tables, cb.tables) + kept(ca.macros, cb.macros);
-  // A macro that shows content from elsewhere and was not on the page before (an include, a Jira macro):
-  // the page may have moved there, so it can flag but is never a wipe. A new panel's text is page text.
+  const structureBefore = ca.images.length + ca.tables.length + ca.macros.length;
+  const structureAfter = cb.images.length + cb.tables.length + cb.retainable.length;
+  // Matched, not counted: only the same image, table or macro still there is kept.
+  const retained = kept(ca.images, cb.images) + kept(ca.tables, cb.tables) + kept(ca.retainable, cb.retainable);
+  // A named macro that shows content kept elsewhere and was not on the page before (an include, a Jira
+  // list): the page may have moved there, so it lowers a wipe to a flag, marked. A new panel's text is page text.
   const addedFromElsewhere = removed(cb.fromElsewhere, ca.fromElsewhere).length > 0;
+  // What a reader sees of the after-version: settings inside ac:adf-attribute are not a note.
+  const visibleAfter = b.stats.textChars - b.attributeChars;
   // Nothing left that carries content, after a page that had text or structure.
   const emptiedAfter = b.stats.textChars === 0 && structureAfter === 0;
   // Headings and links alone do not count: emptying a "<h2>TBD</h2>" stub is not a wipe.
@@ -205,19 +218,19 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   );
   const lostCode = cb.codeBlocks < ca.codeBlocks;
 
-  const wipeShaped =
+  const wipeLike =
     hadContent &&
     (emptiedAfter ||
       (substantialText &&
         textRemovedRatio >= WIPE_RATIO &&
-        retained <= WIPE_RETAINED_STRUCTURE * structureBefore &&
-        !addedFromElsewhere));
+        retained <= WIPE_RETAINED_STRUCTURE * structureBefore));
   // A short note left in place of the page: a person may well mean it, so it is flagged, not restored.
-  const stub = wipeShaped && b.stats.textChars >= STUB_MIN_CHARS && b.stats.textChars <= STUB_MAX_CHARS;
+  const stub = wipeLike && visibleAfter >= STUB_MIN_CHARS && visibleAfter <= STUB_MAX_CHARS;
+  const elsewhere = wipeLike && addedFromElsewhere;
 
   let level: Level = 'ignore';
-  if (wipeShaped) {
-    level = stub ? 'flag' : 'wipe';
+  if (wipeLike) {
+    level = stub || elsewhere ? 'flag' : 'wipe';
   } else if (
     lostCode ||
     lostAllImages ||
@@ -239,5 +252,6 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
       .slice(0, REMOVED_HEADINGS_MAX)
       .map((h) => h.slice(0, HEADING_MAX)),
     ...(stub ? { stub: true as const } : {}),
+    ...(elsewhere ? { elsewhere: true as const } : {}),
   };
 }
