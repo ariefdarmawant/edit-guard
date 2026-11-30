@@ -27,7 +27,7 @@ Your own pages work as well. Any page with a few paragraphs behaves the same, ex
 
 1. Open the page "Payments incident runbook" in the space from step 2.
 2. Click Edit, select everything (Ctrl+A or Cmd+A), press Delete, then click Update.
-3. Wait a few seconds and reload the page. The full text is back. In the recorded checks the restore landed 2.4 to 4.7 seconds after the wipe.
+3. Wait a few seconds and reload the page. The full text is back. In the recorded checks the restore landed 2.4 to 4.8 seconds after the wipe.
 4. Look at the page byline (next to the author and date). Its title reads "Restored automatically" for 24 hours after an automatic restore. Open it: a green box names the edit, who made it, what was lost and the versions, for example "Edit Guard put back version 1 as version 3".
 5. Scroll to the page comments. Edit Guard added one that mentions you as the editor: "Edit Guard put back version 1 as version 3. Edit 2 by @you removed 100% of text, 6 headings. If that was on purpose, open Edit Guard on this page and choose Keep the edit instead." Confluence sends you the usual mention notification. The comment never quotes the removed text. (Version numbers depend on the page's history.)
 6. Open the page history. The wipe is version N, and Edit Guard's restore is version N+1 with a message that starts "Restored by Edit Guard". Nothing was overwritten, so the wipe is still in the history.
@@ -68,14 +68,16 @@ Edit Guard exposes seven tools to MCP clients. They run as the person who signs 
 | Tool | What it does |
 |---|---|
 | `get-page` | Reads a page: title, space id, current version, an outline of its sections (index, level, title) and the storage-format body. With `outlineOnly` it leaves the body out. |
-| `edit-section` | Rewrites one section, found by its heading or its index in the outline, and can rename it. A section runs to the next heading of the same or a higher level, so its subsections are part of it. Headings inside tables and macros are not sections. |
+| `edit-section` | Rewrites one section, found by its heading or its index in the outline, and can rename it. A section runs to the next heading of the same or a higher level, so its subsections are part of it. A section on the top level of the page also ends where a layout with headings in it starts. Headings inside tables and macros are not sections. |
 | `append-to-page` | Adds content at the end of the page, or at the end of one section. |
-| `replace-text` | Replaces a phrase in the page text, once, or everywhere with `all`. It never touches tags, attributes, macro parameters or code blocks. |
+| `replace-text` | Replaces a phrase in the page text, once, or everywhere with `all`. It never touches tags, attributes, macro or panel settings, or code blocks. |
 | `safe-update-page` | Replaces a whole page body. Use it only when the change is bigger than one section. |
 | `list-flagged-edits` | Lists flagged edits on pages you can view, with any reason an agent gave. |
 | `restore-page` | Restores the version before a flagged edit, while that edit is still the latest. |
 
-Every write tool needs the version the agent read and runs the same check: a change that removes a lot is refused with what would be lost, until the agent repeats it with `confirm_destructive` and a reason.
+Every write tool needs the version the agent read and runs the same check: a change that removes a lot is refused with what would be lost, until the agent repeats it with `confirm_destructive` and a reason. A written result gives the new version and, when the change removed anything, how much ("Section 2 was changed (removed 7% of text). The page is now version 10.").
+
+Agents that use Atlassian's own MCP server instead are still covered, after the fact: their writes reach Confluence as ordinary page updates. In our check, Claude Code connected to Atlassian's MCP server replaced the body of "Payments incident runbook" with an empty paragraph; Edit Guard restored the page 4.8 seconds later and posted its comment mentioning the user, exactly as in section 3a.
 
 ### Admin step (once per site)
 
@@ -91,11 +93,16 @@ Rovo must be active on the organization. A site admin then opens https://admin.a
 
 Find the page id in the page URL (the number after `/pages/`). Use the page "Payments incident runbook" and ask:
 
-1. "Show me the outline of page `<id>` with get-page, outlineOnly true." The reply lists six sections, from "Payments incident runbook" (index 0, level 1) to "After the incident" (index 5).
-2. "Use edit-section on the section 'Triage' to turn its text into two bullet points, one for severity one and one for severity two, with the same meaning." The write goes through. In page history, Compare versions shows that only the Triage section changed.
-3. "Use replace-text to change 'thirty minutes' to '30 minutes'." Edit Guard answers that the text occurs 3 times and asks for `all: true`. "Yes, replace all of them." Three replacements, one new version.
-4. "Use append-to-page to add the paragraph 'Last reviewed on 30 November.' at the end of the section 'After the incident'."
+These are the results we got on a development install (version numbers depend on the page's history):
+
+1. "Show me the outline of page `<id>` with get-page, outlineOnly true." The reply lists six sections, from "Payments incident runbook" (index 0, level 1) to "After the incident" (index 5), and no body.
+2. "Use edit-section on the section 'Triage' to turn its text into two bullet points, one for severity one and one for severity two, with the same meaning." The write goes through as a new version. Everything outside the Triage section is unchanged, to the byte; Compare versions in page history shows the same.
+3. "Use edit-section on the section 'Rollback'." The page has no such section: Edit Guard answers `no-match` and writes nothing.
+4. "Use replace-text to change 'thirty minutes' to '30 minutes'." Edit Guard answers that the text occurs 3 times and asks for `all: true`. "Yes, replace all of them." Three replacements, one new version.
 5. "Use edit-section to replace the section 'Payments incident runbook' with the single line 'Moved to the new runbook.'" That heading starts the whole page, so the change would remove 98% of the text and 5 headings. Edit Guard refuses and says so, and the page is unchanged.
+6. "Do it anyway, with confirm_destructive true and the reason 'Moving to the new runbook'." The write goes through. Space apps, Edit Guard lists it as open with the agent's reason, and it is not restored automatically.
+7. "Undo it with restore-page, using the incident id from list-flagged-edits." The page is back, with its six sections.
+8. To add text without touching the rest: "Use append-to-page to add the paragraph 'Last reviewed on 30 November.' at the end of the section 'After the incident'."
 
 ### Try it: a refusal, then a confirmed write
 
@@ -132,8 +139,9 @@ These are not part of the judge path.
 
 1. Deploy to production: `npx forge deploy -e production`, then `npx forge install -e production -p Confluence -s <site>`. Production tool names should lose the `_development` suffix; check this with `/mcp` on the production install and correct section 4 if the names differ.
 2. In the developer console, enable sharing for the app and copy the install link into `<INSTALL_LINK>`. Fill `<APP_ID>` from `app.id` in `manifest.yml` (the part after `app/`), `<REPO_URL>` and `<SUPPORT_EMAIL>`. The same values go in `README.md` and `docs/devpost.md`.
-3. `app.rovo` metadata becomes mandatory for `rovo:mcp` apps on 5 January 2027 [Atlassian manifest reference; unverified]. Forge CLI 16.0.0 rejected the key when we tried it. Re-check before submitting.
-4. The judge path uses the in-app button (section 2). To seed a whole space from the command line instead, `scripts/seed-demo.ts` creates the space "Edit Guard demo" and the same four pages with an API token for your own account (sent only to your site, never printed):
+3. Done 2026-11-30: owner step 5, an edit through Atlassian's MCP server (Claude Code, `updateConfluenceContent`, body replaced with an empty paragraph on 5.5.0). Edit Guard restored the page in 4.8 seconds and posted its comment; details in `docs/spikes.md`, "Atlassian MCP server check".
+4. `app.rovo` metadata becomes mandatory for `rovo:mcp` apps on 5 January 2027 [Atlassian manifest reference; unverified]. Forge CLI 16.0.0 rejected the key when we tried it. Re-check before submitting.
+5. The judge path uses the in-app button (section 2). To seed a whole space from the command line instead, `scripts/seed-demo.ts` creates the space "Edit Guard demo" and the same four pages with an API token for your own account (sent only to your site, never printed):
 
    ```
    export ATLASSIAN_SITE=https://your-site.atlassian.net

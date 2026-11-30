@@ -28,7 +28,7 @@ A report in Atlassian Community describes a title-only update through the MCP co
 
 ## What it does
 
-- Scores every page update against the previous version, whatever made it. Edits in the editor and writes through the REST API were checked live. Edit Guard's own MCP tools were called from Claude Code. An edit through another client, Atlassian's MCP server included, should arrive as an ordinary page update that the trigger checks; we infer that from the event payloads and have not yet shown it.
+- Scores every page update against the previous version, whatever made it. Edits in the editor and writes through the REST API were checked live. Edit Guard's own MCP tools were called from Claude Code. So was Atlassian's own MCP server: Claude Code replaced a test page's body with an empty paragraph through `updateConfluenceContent`, and Edit Guard put the page back 4.8 seconds later and mentioned the user in a page comment.
 - Flags damaging edits with a byline item on the page ("Edit Guard: 1 risky edit"), a review list for the space and one list for all spaces. Each shows what was lost, with the titles of removed sections and a short excerpt, and offers Restore, Compare versions and Dismiss. The lists show only pages the viewer can open.
 - Flags real losses, not tidying. On Normal: half of the text, two sections with a quarter of the text, every table, every image of a page that had two or more, or three headings, tables, images or macros, with two links counting as one. Strict is tighter (30% of the text, one section with 15%, or two items). A table turned into a list, a few dead links pruned or a page's one screenshot dropped is not flagged.
 - Restores a wiped page automatically, within seconds, as a new version, and offers "Keep the edit instead" if the empty page was intended. Nothing is overwritten. Messages name both versions ("Put back version 11 as version 13") so they match the page history. A page replaced by a short "Moved to" note with a link is flagged, never restored automatically.
@@ -49,7 +49,7 @@ Edit Guard runs on Atlassian: no external egress, no remote. Confluence keeps th
 
 ## Challenges we ran into
 
-- **There is no marker for agent writes.** In our checks, the page-update event for an API write had the same fields as a person's publish in the editor; only the account differed. An agent writing as a user should therefore look like that user. We designed around that: Edit Guard judges the damage, not the author, and the docs say so.
+- **There is no marker for agent writes.** In our checks, the page-update event for an API write had the same fields as a person's publish in the editor; only the account differed. An agent writing as a user should therefore look like that user, and the write through Atlassian's MCP server did: a version by the user's account with an empty version message. We designed around that: Edit Guard judges the damage, not the author, and the docs say so.
 - **The app's own restores come back as events.** The self-generated flag was false even for the app's own writes, so it could not be used to prevent a loop. A version message alone is not enough either, since anyone can type it. Before each of its writes Edit Guard stores a short-lived marker for the version it is about to create, with the message and the expected author, and skips a version only when the marker matches. A wipe published with a copied "Restored by Edit Guard" message was scored and restored in a live check.
 - **Restores race with later edits.** A restore only happens while the damaged version is still the latest, and a claim in storage makes sure two deliveries of the same event restore once. If someone edited in between, the flag stays and the panel offers Compare instead.
 - **Live docs arrive late.** An editor edit to a live doc produces an autosave version about 30 seconds later, and the event for it reached the app about 10 minutes after that. We subscribe to the snapshot event and say plainly that live-doc damage from the editor is caught late.
@@ -62,7 +62,9 @@ Edit Guard runs on Atlassian: no external egress, no remote. Confluence keeps th
 
 ## Accomplishments that we are proud of
 
-- In recorded checks on a live site, a wiped page was restored 2.4 to 4.7 seconds after the damaging write, and the restored body was byte-identical to the version it came from.
+- In recorded checks on a live site, a wiped page was restored 2.4 to 4.8 seconds after the damaging write, and the restored body was byte-identical to the version it came from.
+- The failure from the community report, reproduced: Claude Code, connected to Atlassian's MCP server, emptied the runbook page; Edit Guard restored it in 4.8 seconds and told the user in a page comment.
+- An agent using Edit Guard's own tools changed one section of the runbook and left every byte outside that section as it was.
 - The restore never triggers the guard again, tested live with a restore to an empty version.
 - An agent calling Edit Guard from Claude Code was refused on a wipe with a plain explanation (on our test page: 100% of text, 1 table, 1 heading), and its confirmed write with a reason showed in the review list.
 - The install needs no setup for the safety net, and the demo pages are one button on the space page. The MCP part is optional and documented step by step.

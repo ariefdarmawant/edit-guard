@@ -4,7 +4,7 @@ Record of what the Forge platform actually did on a development Confluence Cloud
 
 App: Edit Guard, id `ari:cloud:ecosystem::app/a95af27b-5167-48a3-ad26-367b4a3f5107`, environment `development`, one site install (Confluence). App user account `712020:484b5e3c-28ba-4b6b-bbca-db2832c1e2e6` (accountType `app`, display name "Edit Guard").
 
-Status: all spikes done. S1-S3 and the Task 3 checks were made through the app's own calls; the steps that need a person (editor edit, live-doc editor edit, as-user restore, restricted page, S4) were made in a signed-in browser as the site owner, and matched here against `npx forge logs -e development` (05:20-05:40 UTC). Step 5 (edit through Atlassian's MCP server) was skipped. Raw spike data: `test/fixtures/live/` (scrubbed: context tokens and e-mails removed, site host replaced with `example.atlassian.net`).
+Status: all spikes done. S1-S3 and the Task 3 checks were made through the app's own calls; the steps that need a person (editor edit, live-doc editor edit, as-user restore, restricted page, S4) were made in a signed-in browser as the site owner, and matched here against `npx forge logs -e development` (05:20-05:40 UTC). Step 5 (edit through Atlassian's MCP server) was skipped then and done on 5.5.0 (see "Atlassian MCP server check"). Raw spike data: `test/fixtures/live/` (scrubbed: context tokens and e-mails removed, site host replaced with `example.atlassian.net`).
 
 ## Setup facts
 
@@ -33,7 +33,7 @@ Spike pages: `EG Spike page` 4423681, `EG Spike auto-restore page` 4456449, `EG 
 
 ## S1 events
 
-Tried: through the (now removed) web trigger, as the app: created 3 pages, REST `PUT /wiki/api/v2/pages/{id}` edits (small append, half the body, wipe to `<p></p>`, refill), v1 restores, a round trip on a page the owner created (`Getting started in Confluence from Jira`, 4260003, owner's personal space), and a live doc. Owner: editor edits on a page, a live doc and a restricted page. Not tried: an edit through Atlassian's MCP server (owner step 5 skipped).
+Tried: through the (now removed) web trigger, as the app: created 3 pages, REST `PUT /wiki/api/v2/pages/{id}` edits (small append, half the body, wipe to `<p></p>`, refill), v1 restores, a round trip on a page the owner created (`Getting started in Confluence from Jira`, 4260003, owner's personal space), and a live doc. Owner: editor edits on a page, a live doc and a restricted page. Not tried in the spike: an edit through Atlassian's MCP server (owner step 5, done later on 5.5.0, see "Atlassian MCP server check").
 
 Result (15 app-driven events, 4 owner-driven events; samples in `test/fixtures/live/event-*.json`):
 
@@ -48,7 +48,7 @@ Result (15 app-driven events, 4 owner-driven events; samples in `test/fixtures/l
 | Version message | not in the payload | `content.version` has `by`, `collaborators`, `number`, `when` only. The message must be read from v2 |
 | Body | not in the payload | fetched separately (S1 bodies) |
 | Self marker | `event.selfGenerated` | **`false` even for the app's own REST writes and restores** (all 15 events). Not usable to recognise the app's writes |
-| Agent marker | none observed, but **no agent write was ever recorded** (the MCP tool is read-only and owner step 5 was skipped) | an editor publish by the owner (v7, v8 of 4423681) has the same `updateTrigger: "edit_page"` and the same payload keys as the app's REST PUT; only the account differs. So an agent writing as a user through REST would presumably look like that user in the editor [inferred; not observed] |
+| Agent marker | **none**. In the spike no agent write was recorded; the write through Atlassian's MCP server on 5.5.0 ("Atlassian MCP server check") was a version by the user's account with an empty version message | an editor publish by the owner (v7, v8 of 4423681) has the same `updateTrigger: "edit_page"` and the same payload keys as the app's REST PUT; only the account differs. An agent writing as a user looks like that user |
 | Delivery delay | `eventCreatedDate` vs write time | 1-3 s once running |
 
 Owner editor edits on 4423681 (the owner's account, accountType `atlassian`):
@@ -129,7 +129,7 @@ Security note: the action payload contains `contextToken` next to the inputs. Th
 
 ## Owner steps
 
-Done 2026-11-30, 05:22-05:39 UTC (results file above). Step 5 (edit through Atlassian's MCP server) skipped as optional.
+Done 2026-11-30, 05:22-05:39 UTC (results file above). Step 5 (edit through Atlassian's MCP server) was skipped then and done on 5.5.0 the same day ("Atlassian MCP server check").
 
 ## Decisions
 
@@ -286,30 +286,52 @@ Deployed to development as **5.5.0** (minor, no scope change). Unit-tested; not 
 - Tests: the reviewer's case at both levels, a kept table with every cell rewritten, one table deleted while another is kept with new cells (1 lost), deleted tables of symbols, an image or a macro (lost, flag at both levels), a kept word-less table (not lost). The brief's cases still pass (table to a bullet list: ignore; table deleted with its text: flag).
 - Known edge: a drop in the count is matched to tables by their words, so if a table with words is turned into a list on a page that also has a word-less table that stays, the word-less table is counted as lost.
 
+## Atlassian MCP server check (5.5.0, 2026-11-30)
+
+Owner step 5, run by the controller on development 5.5.0. Claude Code connected to Atlassian's official MCP server (`https://mcp.atlassian.com/v2/mcp`) called `mcp__atlassian__updateConfluenceContent` and replaced the body of "Payments incident runbook" (a test page in a spike space) with an empty paragraph.
+
+| Time (UTC) | Version | By | What |
+|---|---|---|---|
+| 10:17:53.108 | 8 | the user's account | the empty body; version message empty |
+| 10:17:57.932 | 9 | the app's account | "Restored by Edit Guard (edit 8 removed 100% of text, 6 headings)", 4.8 s after the wipe |
+
+Edit Guard then posted the page comment "Edit Guard put back version 7 as version 9. Edit 8 by @user removed 100% of text, 6 headings. If that was on purpose, open Edit Guard on this page and choose Keep the edit instead."
+
+What this settles: an edit through Atlassian's MCP server reaches Edit Guard as an ordinary page update by the user's account, with no marker that an agent made it, and is checked and restored like any other. Restore times recorded so far: 2.4 to 4.8 s.
+
 ## Edit tools (2026-11-30)
 
-Deployed to development as **5.6.0** (minor: new actions and functions, no scope change; `npx forge install list` shows the site install Up-to-date on 5, so no approval). Unit-tested (`test/storage-edit.test.ts`, `test/actions.test.ts`); **not yet checked live**. The controller runs the live checks from Claude Code and fills the table below.
+Deployed to development as **5.6.0** (minor: new actions and functions, no scope change; the site install stayed Up-to-date on 5, no approval), then fix round 1 as **5.7.0** (minor, no scope change, Up-to-date on 5).
 
-- New actions in `rovo:mcp` module `edit-guard-mcp`: `edit-section`, `append-to-page`, `replace-text` (all `UPDATE`). `get-page` gains `sections` (index, level, title cut to 120 characters) and the input `outlineOnly`. Expected names in Claude Code on development, by the S4 pattern: `mcp__edit-guard__edit-section_development`, `mcp__edit-guard__append-to-page_development`, `mcp__edit-guard__replace-text_development` [unverified].
-- The three edit tools build the new body on the server from the version read, then write through the write path `safe-update-page` now shares (`guardedWrite` in `src/mcp/actions.ts`): version check, whole-page score, refusal unless confirmed with a reason, intent record, agent edit message. Log action names: `mcp-edit-section`, `mcp-append-to-page`, `mcp-replace-text` (`mcp-safe-update` unchanged).
+- Actions in `rovo:mcp` module `edit-guard-mcp`: `edit-section`, `append-to-page`, `replace-text` (all `UPDATE`). `get-page` gains `sections` (index, level, title cut to 120 characters) and the input `outlineOnly`.
+- The three edit tools build the new body on the server from the version read, then write through the write path `safe-update-page` shares (`guardedWrite` in `src/mcp/actions.ts`): version check, whole-page score, refusal unless confirmed with a reason, intent record, agent edit message. Log action names: `mcp-edit-section`, `mcp-append-to-page`, `mcp-replace-text` (`mcp-safe-update` unchanged).
 - Storage is read with the scorer's lexer, moved to `src/storage/tokens.ts`; the scorer's analysis was compared with the previous code on every fixture, the demo pages and 40,000 random and cut inputs, and matched.
-- The edit tools refuse a page that is not well-formed XHTML (`unsupported`) and agent storage that is not (`invalid`, with the first problem, for example "<br> is never closed: write it as <br/>"). Every fixture, the demo pages and the two live page bodies in `test/fixtures` pass the check. That every page the Confluence editor saves passes it is an assumption [unverified live]: storage is XHTML by Confluence's own definition.
-- `append-to-page` without a heading adds inside the last layout cell when the page ends with an `ac:layout`, because content after a layout at the top level is not how the editor stores pages [assumption; how Confluence renders it was not tried].
-- Whether an MCP client sees the new tools without signing in again, and whether the admin switch "Expose tools to MCP-compatible apps" covers tools added after it was turned on, is [unverified]; it was one app-wide switch in S4.
+- The edit tools refuse a page that is not well-formed XHTML (`unsupported`) and agent storage that is not (`invalid`, with the first problem, for example "<br> is never closed: write it as <br/>"). Every fixture, the demo pages and the two live page bodies in `test/fixtures` pass the check, and so did the runbook on the live site.
 
-Live checks for the controller (page "Payments incident runbook" or any page with h2 sections; record the result and the `npx forge logs -e development` line):
+Live results on 5.6.0, run by the controller from Claude Code on the same test page ("Payments incident runbook", after the restore above at version 9):
 
-| Check | Expected | Result |
-|---|---|---|
-| Tool list | seven tools, the three new ones with the `_development` suffix | not run |
-| get-page `outlineOnly: true` | title, version, `sections`, no `storage` | not run |
-| edit-section by heading, ordinary rewrite | `written`, `sectionIndex`; Compare versions shows only that section changed | not run |
-| edit-section on a heading that is not there, and on a repeated heading | `no-match`; `ambiguous` with `sectionIndexes`; no new version | not run |
-| edit-section on the h1 that holds the whole page, one-line body | `refused`, level wipe; then written with `confirm_destructive` and a reason, listed with the reason, not auto-restored | not run |
-| append-to-page, end of page and `afterHeading` | `written`; content where expected | not run |
-| replace-text on a phrase that occurs 3 times | `ambiguous`, count 3; then `all: true` writes once with `replaced: 3` | not run |
-| stale baseVersion | `conflict`, current version | not run |
-| a page with a layout and an expand or panel macro made in the editor | outline lists the layout-cell headings only; an edit-section there stays in its cell | not run |
+| Check | Result |
+|---|---|
+| Tool list | 7 tools, each with the `_development` suffix (`mcp__edit-guard__edit-section_development` and so on); no reconnect needed after the deploy |
+| get-page `outlineOnly: true` | 6 sections, no storage |
+| edit-section "Triage" | written as v10; the storage outside the Triage section byte-identical to v9 |
+| replace-text "thirty minutes" without `all` | `ambiguous`, count 3; with `all: true`: written as v11, `replaced: 3` |
+| edit-section "Rollback" | `no-match`, nothing written |
+| edit-section index 0 to "Moved to the new runbook." | `refused`, wipe, "98% of text, 5 headings" |
+| the same, confirmed with a reason | written as v12; listed open with the agent's reason; not auto-restored after 20 s |
+| restore-page | v13, 6 sections back |
+
+Not exercised live: append-to-page, a stale baseVersion, a page made in the editor with layouts and macros.
+
+### Fix round 1 (review), 5.7.0
+
+Unit-tested; not yet checked live.
+
+- A top-level section swallowed a following top-level `ac:layout` that holds sections: editing the section before it deleted the layout with its sections, and appending to it landed after the layout. A top-level section now also ends where a top-level element with section headings in it starts (a layout cannot be split); a layout with no headings stays part of the section before it. Fixture `test/fixtures/edit-mixed.xml` and the reviewer's repro.
+- replace-text matched inside `ac:adf-attribute` (a panel's type "warning" became "caution", and the count was inflated). The edit tools now skip `ac:adf-attribute` text; the scorer still counts it.
+- The storage check also refuses tag names that differ in case (`<P>x</p>`), `]]>` in text, a bare `&` in an attribute value and an attribute written twice.
+- edit-section and replace-text say in the written result what the change removed, when it removed anything: "Section 2 was changed (removed 7% of text). The page is now version 10."
+- The append-to-page action description broke "safe-update-page" across a folded YAML line ("safe-update- page"); rewrapped without breaking on hyphens.
 
 ## Product limits (for the install guide)
 
