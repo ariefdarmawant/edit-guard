@@ -34,9 +34,10 @@ export type StorageAnalysis = {
 /**
  * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts). Every image
  * counts. A table counts when it holds text, an image or a content-bearing macro. A macro counts when its
- * body holds any of those, or when it has no body and is not a body macro (BODY_MACROS): a Jira, include
- * or children macro shows content from elsewhere. An empty panel, an empty code block and an empty table
- * do not count. Decorative macros never count.
+ * body holds any of those, or when it has no body, is not a body macro (BODY_MACROS) and has parameters
+ * or needs none (PARAMETERLESS_CONTENT_MACROS): a Jira, include or children macro shows content from
+ * elsewhere. An empty panel, an empty code block, an empty table and a bare macro with no body and no
+ * parameters do not count. Decorative macros never count.
  */
 export type ContentStructure = {
   images: number;
@@ -59,6 +60,10 @@ const BODY_MACROS = new Set([
   'info', 'note', 'warning', 'tip', 'panel', 'expand', 'code', 'noformat', 'section', 'column', 'excerpt', 'details',
 ]);
 const CODE_MACROS = new Set(['code', 'noformat']);
+/** Macros that show content from elsewhere with no parameters at all (lists of pages or files). */
+const PARAMETERLESS_CONTENT_MACROS = new Set([
+  'children', 'attachments', 'pagetree', 'recently-updated', 'blog-posts', 'contributors',
+]);
 
 /** A table or macro still open during the scan, with what has been seen inside it so far. */
 type OpenStructure = {
@@ -146,6 +151,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     if (DECORATIVE_MACROS.has(o.name)) return;
     const bodyMacro = o.hasBody || BODY_MACROS.has(o.name);
     if (bodyMacro && !o.filled) return;
+    if (!bodyMacro && o.params === '' && !PARAMETERLESS_CONTENT_MACROS.has(o.name)) return;
     // A body macro is the same one only with the same text: a new panel does not stand in for an old one.
     const body = bodyMacro ? blocks.slice(o.blockStart).join(' ') : '';
     const signature = `${o.name}|${o.params.replace(/\s+/g, ' ').trim()}|${body}`;

@@ -653,6 +653,20 @@ describe('round 2: the wipe rule (C2), short notes (C3), placeholders (C4), code
       expect(scoreEdit(prose + jira('B-1'), jira('B-2'), s).level).toBe('flag');
     });
 
+    it('wipes a page emptied down to a bare macro with no body and no parameters (judges, case 1d)', () => {
+      for (const after of [
+        '<ac:structured-macro ac:name="jira" />',
+        '<ac:structured-macro ac:name="zz-nope"></ac:structured-macro>',
+        '<ac:structured-macro ac:name="info" ac:schema-version="1" />',
+      ]) {
+        expect(scoreEdit(runbook, after, s).level).toBe('wipe');
+      }
+    });
+
+    it('flags, not wipes, a page replaced by a children macro, which lists pages with no parameters', () => {
+      expect(scoreEdit(runbook, '<ac:structured-macro ac:name="children" ac:schema-version="2" />', s).level).toBe('flag');
+    });
+
     it('still wipes when a new panel with a few characters is added to the emptied page', () => {
       const panel = '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>x</p></ac:rich-text-body></ac:structured-macro>';
       expect(scoreEdit(runbook, panel, s).level).toBe('wipe');
