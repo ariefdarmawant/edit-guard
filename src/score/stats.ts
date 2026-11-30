@@ -14,6 +14,12 @@ export type StorageAnalysis = {
   /** Normalised text of each h1-h6 that has text, in document order. */
   headings: string[];
   /**
+   * For each table, in the order the tables open: the indices in `blocks` of the text inside it. A block
+   * in a nested table belongs to the outer table too. Lets the scorer tell a deleted table from one whose
+   * text moved (into a list, say).
+   */
+  tableBlocks: number[][];
+  /**
    * Links that lead somewhere else: an `a` to a web URL or path, or an `ac:link` to a page, blog post,
    * URL, space or other content. Anchors, mailto:/tel: and other schemes (in an href or a ri:url), people and
    * attachments do not count.
@@ -110,6 +116,9 @@ export function analyzeStorage(storage: string): StorageAnalysis {
   const stats: StorageStats = { textChars: 0, images: 0, tables: 0, macros: 0, headings: 0, links: 0 };
   const blocks: string[] = [];
   const headings: string[] = [];
+  const tableBlocks: number[][] = [];
+  // Indices in `tableBlocks` of the tables open at this point, outermost first.
+  const openTables: number[] = [];
   let outboundLinks = 0;
   // Index in `blocks` where the open heading's text starts, or -1 outside a heading.
   let headingStart = -1;
@@ -126,6 +135,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     const block = current.replace(INVISIBLE, '').replace(/\s+/g, ' ').trim();
     current = '';
     if (block === '') return;
+    for (const t of openTables) tableBlocks[t].push(blocks.length);
     blocks.push(block);
     stats.textChars += block.replace(/ /g, '').length;
   };
@@ -196,6 +206,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     if (closing) {
       if (NON_CONTENT.has(name) && skipDepth > 0) skipDepth--;
       if (name === 'ac:link') linkTargetPending = false;
+      if (name === 'table') openTables.pop();
       if (isHeading(name) && headingStart !== -1) {
         const title = blocks.slice(headingStart).join(' ');
         if (title !== '') headings.push(title);
@@ -208,7 +219,11 @@ export function analyzeStorage(storage: string): StorageAnalysis {
 
     switch (name) {
       case 'ac:image': stats.images++; break;
-      case 'table': stats.tables++; break;
+      case 'table':
+        stats.tables++;
+        tableBlocks.push([]);
+        if (!selfClosing) openTables.push(tableBlocks.length - 1);
+        break;
       case 'ac:structured-macro':
         if (!DECORATIVE_MACROS.has((attribute(tag, 'ac:name') ?? '').trim().toLowerCase())) stats.macros++;
         break;
@@ -239,7 +254,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
     current = skipped;
     flush();
   }
-  return { stats, blocks, headings, outboundLinks };
+  return { stats, blocks, headings, tableBlocks, outboundLinks };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

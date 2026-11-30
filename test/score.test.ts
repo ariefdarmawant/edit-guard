@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { scoreEdit } from '../src/score/damage';
-import { storageStats } from '../src/score/stats';
+import { analyzeStorage, storageStats } from '../src/score/stats';
+import demo from '../scripts/demo-pages.json';
 
 const fixture = (name: string, side: 'before' | 'after'): string =>
   readFileSync(new URL(`./fixtures/${name}.${side}.xml`, import.meta.url), 'utf8');
@@ -37,6 +38,14 @@ describe('storageStats', () => {
     // 6 macros, of which toc and status are decorative and not counted (A3).
     const stats = storageStats(fixture('macros-heavy', 'before'));
     expect(stats.macros).toBe(4);
+  });
+
+  it('records which blocks sit in which table, nested tables in the outer one too', () => {
+    const a = analyzeStorage(
+      '<p>intro</p><table><tbody><tr><td><p>a</p><table><tbody><tr><td><p>b</p></td></tr></tbody></table></td><td><p>c</p></td></tr></tbody></table><p>end</p><table />',
+    );
+    expect(a.blocks).toEqual(['intro', 'a', 'b', 'c', 'end']);
+    expect(a.tableBlocks).toEqual([[1, 2, 3], [2], []]);
   });
 
   it('does not count comments or self-closing paragraphs as text', () => {
@@ -149,10 +158,18 @@ describe('scoreEdit: losing every image or table', () => {
     `<table><tbody><tr><th><p>Env ${n}</p></th><th><p>URL</p></th></tr><tr><td><p>prod</p></td><td><p>https://pay.example.com/${n}</p></td></tr></tbody></table>`;
   const image = (f: string) => `<ac:image><ri:attachment ri:filename="${f}" /></ac:image>`;
 
-  it.each(['normal', 'strict'] as const)('flags a table flattened to plain text (%s)', (sensitivity) => {
+  // Changed by the noise cut (N1): a table counts as lost only when most of its text is gone, so a table
+  // flattened to plain text with the same words is no longer flagged.
+  it.each(['normal', 'strict'] as const)('ignores a table flattened to plain text with the same words (%s)', (sensitivity) => {
     const before = para + table(1);
     const after = para + '<p>Env 1 URL prod https://pay.example.com/1</p>';
-    expect(scoreEdit(before, after, sensitivity).level).toBe('flag');
+    const report = scoreEdit(before, after, sensitivity);
+    expect(report.lost.tables).toBe(0);
+    expect(report.level).toBe('ignore');
+  });
+
+  it.each(['normal', 'strict'] as const)('flags the only table deleted with its text (%s)', (sensitivity) => {
+    expect(scoreEdit(para + table(1), para, sensitivity).level).toBe('flag');
   });
 
   it.each(['normal', 'strict'] as const)('flags dropping all images while the text is kept (%s)', (sensitivity) => {
@@ -362,5 +379,157 @@ describe('scoreEdit report: removed section titles (A7)', () => {
 
   it('is empty when no heading was removed', () => {
     expect(score('add-content').removedHeadings).toEqual([]);
+  });
+});
+
+describe('scoreEdit: noise cut (N1), on the demo pages', () => {
+  const body = (title: string) => {
+    const page = demo.pages.find((p) => p.title === title);
+    if (!page) throw new Error(`no demo page ${title}`);
+    return page.body;
+  };
+  const runbook = body('Payments incident runbook');
+  const api = body('Orders API reference');
+  const both = ['normal', 'strict'] as const;
+
+  // The runbook's six sections: the h1 introduction and five h2 sections.
+  const sections = runbook.split(/(?=<h2>)/);
+  const withoutSections = (...titles: string[]) =>
+    sections.filter((s) => !titles.some((t) => s.startsWith(`<h2>${t}</h2>`))).join('');
+
+  const tableHtml = /<table>.*?<\/table>/s.exec(api)![0];
+  const rows = [...tableHtml.matchAll(/<tr>(.*?)<\/tr>/g)].map((m) => [...m[1].matchAll(/<t[hd]>(.*?)<\/t[hd]>/g)].map((c) => c[1]));
+
+  it('has the fixtures the cases assume', () => {
+    expect(sections).toHaveLength(6);
+    expect(rows).toHaveLength(5);
+    expect(analyzeStorage(runbook).stats.links).toBe(0);
+  });
+
+  describe('tables', () => {
+    const [header, ...data] = rows;
+    const asList = `<p>${header.join(', ')}</p><ul>${data.map((r) => `<li>${r[0]} ${r[1]}: ${r[2]} (${r[3]})</li>`).join('')}</ul>`;
+
+    it.each(both)('ignores a table converted to a bullet list with the same text (%s)', (s) => {
+      const report = scoreEdit(api, api.replace(tableHtml, asList), s);
+      expect(report.textRemovedRatio).toBe(0);
+      expect(report.lost.tables).toBe(0);
+      expect(report.level).toBe('ignore');
+    });
+
+    it.each(both)('flags a table deleted together with its text (%s)', (s) => {
+      const report = scoreEdit(api, api.replace(tableHtml, ''), s);
+      expect(report.lost.tables).toBe(1);
+      expect(report.level).toBe('flag');
+    });
+
+    it('counts a table as lost when at least half of its own text is gone, even if some cells survive', () => {
+      // Only the header row survives, as a paragraph: well under half of the table's text.
+      const report = scoreEdit(api, api.replace(tableHtml, `<p>${header.join(' ')}</p>`), 'normal');
+      expect(report.lost.tables).toBe(1);
+      expect(report.level).toBe('flag');
+    });
+
+    it('does not count a table as lost when more than half of its text is kept elsewhere', () => {
+      // Three of the four data rows and the header survive as a list.
+      const kept = `<p>${header.join(', ')}</p><ul>${data.slice(0, 3).map((r) => `<li>${r.join(' ')}</li>`).join('')}</ul>`;
+      expect(scoreEdit(api, api.replace(tableHtml, kept), 'normal').lost.tables).toBe(0);
+    });
+
+    it('does not let words kept in the prose stand in for a deleted table', () => {
+      // Every word of this table also appears in the paragraph, which is kept: the table is still gone.
+      const prose = '<p>' + 'prod staging owner url env '.repeat(10) + '</p>';
+      const t = '<table><tbody><tr><td><p>prod</p></td><td><p>owner</p></td></tr><tr><td><p>staging</p></td><td><p>url env</p></td></tr></tbody></table>';
+      expect(scoreEdit(prose + t, prose, 'normal').lost.tables).toBe(1);
+    });
+  });
+
+  describe('links', () => {
+    const phrases = ['payments dashboard', 'card processor', 'deploy tool', 'incident channel', 'postmortem', 'finance channel'];
+    const link = (p: string) => `<a href="https://wiki.example.com/${p.replace(/ /g, '-')}">${p}</a>`;
+    const withLinks = (linked: string[]) => linked.reduce((b, p) => b.replace(p, link(p)), runbook);
+    const linked = withLinks(phrases);
+
+    it('links all six phrases', () => {
+      expect(analyzeStorage(linked).stats.links).toBe(6);
+    });
+
+    it.each(both)('ignores 3 dead links removed, their words kept (%s)', (s) => {
+      const report = scoreEdit(linked, withLinks(phrases.slice(3)), s);
+      expect(report.lost.links).toBe(3);
+      expect(report.textRemovedRatio).toBe(0);
+      expect(report.level).toBe('ignore');
+    });
+
+    it.each(both)('ignores 3 dead links removed with their words (%s)', (s) => {
+      const after = phrases.slice(0, 3).reduce((b, p) => b.replace(link(p), ''), linked);
+      expect(scoreEdit(linked, after, s).level).toBe('ignore');
+    });
+
+    it.each(both)('flags 6 links removed, text otherwise unchanged (%s)', (s) => {
+      const report = scoreEdit(linked, runbook, s);
+      expect(report.lost.links).toBe(6);
+      expect(report.level).toBe('flag');
+    });
+
+    it('rounds half a loss per link down after summing: 1 heading and 1 link is 1 loss, 1 heading and 2 links is 2', () => {
+      const page = '<h2>A</h2><h2>B</h2><p>' + 'body text '.repeat(20) + link('x') + ' ' + link('y') + '</p>';
+      expect(scoreEdit(page, page.replace('<h2>B</h2>', '').replace(link('x'), 'x'), 'strict').level).toBe('ignore');
+      expect(scoreEdit(page, page.replace('<h2>B</h2>', '').replace(link('x'), 'x').replace(link('y'), 'y'), 'strict').level).toBe('flag');
+    });
+  });
+
+  describe('images', () => {
+    const image = (f: string) => `<ac:image ac:align="center"><ri:attachment ri:filename="${f}" /></ac:image>`;
+    const intro = sections[0];
+    const withImages = (...files: string[]) => runbook.replace(intro, intro + files.map(image).join(''));
+
+    it.each(both)('ignores removing the only image on a page, text unchanged (%s)', (s) => {
+      const report = scoreEdit(withImages('flow.png'), runbook, s);
+      expect(report.lost.images).toBe(1);
+      expect(report.level).toBe('ignore');
+    });
+
+    it.each(both)('flags removing every image from a page that had 2 or more (%s)', (s) => {
+      expect(scoreEdit(withImages('flow.png', 'routing.png'), runbook, s).level).toBe('flag');
+      expect(scoreEdit(withImages('a.png', 'b.png', 'c.png'), runbook, s).level).toBe('flag');
+    });
+
+    it('ignores removing one of two images, text unchanged', () => {
+      expect(scoreEdit(withImages('flow.png', 'routing.png'), withImages('flow.png'), 'normal').level).toBe('ignore');
+    });
+  });
+
+  describe('sections', () => {
+    it.each(both)('flags 2 of 6 runbook sections deleted, about a third of the text (%s)', (s) => {
+      const report = scoreEdit(runbook, withoutSections('Detection', 'Triage'), s);
+      expect(report.textRemovedRatio).toBeGreaterThan(0.3);
+      expect(report.textRemovedRatio).toBeLessThan(0.35);
+      expect(report.lost.headings).toBe(2);
+      expect(report.level).toBe('flag');
+    });
+
+    it('ignores 1 of 6 runbook sections deleted (about 15%) under normal, flags it under strict', () => {
+      const after = withoutSections('Triage');
+      const normal = scoreEdit(runbook, after, 'normal');
+      expect(normal.textRemovedRatio).toBeGreaterThanOrEqual(0.15);
+      expect(normal.textRemovedRatio).toBeLessThan(0.17);
+      expect(normal.level).toBe('ignore');
+      expect(scoreEdit(runbook, after, 'strict').level).toBe('flag');
+    });
+
+    it('ignores 2 sections deleted under normal when they hold less than a quarter of the text', () => {
+      // The h1 introduction (9%) and Customer communication (12.5%).
+      const after = sections.filter((s, i) => i !== 0 && !s.startsWith('<h2>Customer communication</h2>')).join('');
+      const report = scoreEdit(runbook, after, 'normal');
+      expect(report.lost.headings).toBe(2);
+      expect(report.textRemovedRatio).toBeLessThan(0.25);
+      expect(report.level).toBe('ignore');
+    });
+
+    it('ignores a small section deleted under strict when it holds less than 15% of the text', () => {
+      // Customer communication alone: about 12.5%.
+      expect(scoreEdit(runbook, withoutSections('Customer communication'), 'strict').level).toBe('ignore');
+    });
   });
 });
