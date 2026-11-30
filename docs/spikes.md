@@ -204,10 +204,11 @@ Verified live by this run (were assumptions): the action context carries `princi
 
 Deployed to development as **5.0.0** (major: new scope `write:comment:confluence`). The site install is still on 4 ("Outdated app" in `npx forge install list`) until the owner approves the update; none of the items below runs on the site before that.
 
-Verified live: `forge lint` and `forge deploy -e development --approve MAJOR_VERSION_RULE` passed; nothing else yet. Unit-tested only, to check live after the upgrade:
+Verified live on 5.0.0 by the controller in the owner's browser: a wipe was auto-restored in about 8 s; the footer comment was posted by the app account, the mention rendered, and Confluence delivered "Edit Guard mentioned you in a comment" to the editor; a wipe published with the restore prefix and no marker was scored and restored. Version authors (`GET /wiki/api/v2/pages/{id}/versions`): auto-restores are authored by the app's own account (the same account that authors the comments), manual restores and Keep by the clicking user. The rest is unit-tested:
 
-- Loop guard: a version whose message starts with "Restored by Edit Guard" is skipped only when a `write-marker:<pageId>:<sha256 of message>` key (10 min TTL) exists, written before each Edit Guard write; otherwise it is scored and logged `prefix-without-marker`.
+- Loop guard: a version whose message starts with "Restored by Edit Guard" is skipped only when a `write-marker:<pageId>:<version>` key (10 min TTL, 1 h once matched) written before each Edit Guard write matches its message hash and its author (the app's own account for auto-restores, learned from the first restore response's `by`; the clicking user for manual restores and Keep); otherwise it is scored and logged `prefix-without-marker` (fix round 1; 5.0.0 keyed the marker by message only).
 - Page comment as the app (v2 `POST /wiki/api/v2/footer-comments`, scope from `x-atlassian-oauth2-scopes` in openapi-v2.v3.json) that mentions the editor with `<ac:link><ri:user ri:account-id="..." /></ac:link>`. Whether Confluence sends a mention notification for an app-authored comment is not documented [unverified]. Event log lines carry `notify: posted|failed|duplicate`.
+- Records written before 5.0.0 have no TTL and do not expire (no backfill: only development demo data predates it).
 - Incidents and index keys expire 90 days after the incident time (KVS TTL; KVS may return a key up to 48 h past its TTL, so reads also check the time). Restored, kept and dismissed incidents drop the excerpt and section titles.
 
 ## Product limits (for the install guide)
