@@ -1,4 +1,4 @@
-import { analyzeStorage, type StorageAnalysis, type StorageStats } from './stats';
+import { analyzeStorage, type ContentStructure, type StorageAnalysis, type StorageStats } from './stats';
 
 export type Level = 'ignore' | 'flag' | 'wipe';
 
@@ -166,6 +166,37 @@ function kept(before: string[], after: string[]): number {
   return after.length - removed(after, before).length;
 }
 
+/**
+ * How many tables of `after` are a table of `before` that survived: at least half of that table's blocks
+ * (cells, multiset) are in it, or, for a table with no text, the same images. Each before-table is matched
+ * once. Only called on the wipe path, where `after` holds little, so the search stays small.
+ */
+function keptTables(before: ContentStructure['tables'], after: ContentStructure['tables']): number {
+  const byBlock = new Map<string, number[]>();
+  before.forEach((t, i) => {
+    for (const blk of new Set(t.blocks)) byBlock.set(blk, [...(byBlock.get(blk) ?? []), i]);
+  });
+  const used = new Set<number>();
+  let count = 0;
+  for (const t of after) {
+    const candidates =
+      t.blocks.length > 0
+        ? [...new Set(t.blocks.flatMap((blk) => byBlock.get(blk) ?? []))].sort((x, y) => x - y)
+        : before.flatMap((b, i) => (b.blocks.length === 0 && b.images.join() === t.images.join() ? [i] : []));
+    const match = candidates.find((i) => {
+      if (used.has(i)) return false;
+      const b = before[i];
+      if (b.blocks.length === 0) return t.blocks.length === 0;
+      return 2 * kept(t.blocks, b.blocks) >= b.blocks.length;
+    });
+    if (match !== undefined) {
+      used.add(match);
+      count++;
+    }
+  }
+  return count;
+}
+
 /** Largest block of `before` that has no remaining counterpart in `after`. */
 function largestRemovedBlock(before: string[], after: string[]): string {
   let largest = '';
@@ -177,11 +208,14 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   const a = analyzeStorage(before);
   const b = analyzeStorage(after);
 
+  // What a reader sees: settings inside ac:adf-attribute (a panel's type, say) are not text, so adding
+  // them cannot hide a wipe or make a short note.
+  const visibleBefore = a.stats.textChars - a.attributeChars;
+  const visibleAfter = b.stats.textChars - b.attributeChars;
   // The ratio only sees this page. Moving half a page to a child page, or replacing a
   // large table with a macro, therefore flags by design: the scorer cannot see the other
   // page, and a restore is cheap and undoable.
-  const textRemovedRatio =
-    a.stats.textChars === 0 ? 0 : decrease(a.stats.textChars, b.stats.textChars) / a.stats.textChars;
+  const textRemovedRatio = visibleBefore === 0 ? 0 : decrease(visibleBefore, visibleAfter) / visibleBefore;
   const lostTables = tableLoss(a, b);
   const lost = {
     images: decrease(a.stats.images, b.stats.images),
@@ -197,20 +231,19 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   const ca = a.content;
   const cb = b.content;
   const structureBefore = ca.images.length + ca.tables.length + ca.macros.length;
-  const structureAfter = cb.images.length + cb.tables.length + cb.retainable.length;
-  // Matched, not counted: only the same image, table or macro still there is kept.
-  const retained = kept(ca.images, cb.images) + kept(ca.tables, cb.tables) + kept(ca.retainable, cb.retainable);
+  const structureAfter = cb.images.length + cb.tables.length + cb.macros.length;
+  // Matched, not counted: only the same image, table or macro still there is kept. Computed on the wipe
+  // path only, where the after-version is small.
+  const retained = () => kept(ca.images, cb.images) + keptTables(ca.tables, cb.tables) + kept(ca.macros, cb.macros);
   // A named macro that shows content kept elsewhere and was not on the page before (an include, a Jira
   // list): the page may have moved there, so it lowers a wipe to a flag, marked. A new panel's text is page text.
   const addedFromElsewhere = removed(cb.fromElsewhere, ca.fromElsewhere).length > 0;
-  // What a reader sees of the after-version: settings inside ac:adf-attribute are not a note.
-  const visibleAfter = b.stats.textChars - b.attributeChars;
   // Nothing left that carries content, after a page that had text or structure.
-  const emptiedAfter = b.stats.textChars === 0 && structureAfter === 0;
+  const emptiedAfter = visibleAfter === 0 && structureAfter === 0;
   // Headings and links alone do not count: emptying a "<h2>TBD</h2>" stub is not a wipe.
-  const hadContent = a.stats.textChars >= WIPE_MIN_BEFORE_CHARS || structureBefore > 0;
+  const hadContent = visibleBefore >= WIPE_MIN_BEFORE_CHARS || structureBefore > 0;
   // Below the same 40-char floor a text ratio is noise: a stub that shrinks is not a risky edit.
-  const substantialText = a.stats.textChars >= WIPE_MIN_BEFORE_CHARS;
+  const substantialText = visibleBefore >= WIPE_MIN_BEFORE_CHARS;
   const lostAllImages = a.stats.images >= LOST_ALL_IMAGES_MIN && b.stats.images === 0;
   const lostAllTables = a.stats.tables > 0 && lostTables === a.stats.tables;
   const sectionsLost = SECTION_LOSS[sensitivity].some(
@@ -223,7 +256,7 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     (emptiedAfter ||
       (substantialText &&
         textRemovedRatio >= WIPE_RATIO &&
-        retained <= WIPE_RETAINED_STRUCTURE * structureBefore));
+        retained() <= WIPE_RETAINED_STRUCTURE * structureBefore));
   // A short note left in place of the page: a person may well mean it, so it is flagged, not restored.
   const stub = wipeLike && visibleAfter >= STUB_MIN_CHARS && visibleAfter <= STUB_MAX_CHARS;
   const elsewhere = wipeLike && addedFromElsewhere;

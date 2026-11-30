@@ -792,3 +792,60 @@ describe('round 2 fix round 1: stand-ins, the named exemption list, attribute te
     expect(wipeShaped(score('half-deleted'))).toBe(false);
   });
 });
+
+describe('round 2 fix round 2: macros outside the named list, edited tables, attribute text', () => {
+  const levels = ['normal', 'strict'] as const;
+  const prose = '<p>' + 'Runbook step text that matters a lot here. '.repeat(100) + '</p>';
+  const drawio = (name = 'arch', revision = 3) =>
+    `<ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">${name}</ac:parameter><ac:parameter ac:name="revision">${revision}</ac:parameter></ac:structured-macro>`;
+  const toc = '<ac:structured-macro ac:name="toc" />';
+  const viewFile =
+    '<ac:structured-macro ac:name="view-file"><ac:parameter ac:name="name"><ri:attachment ri:filename="spec.pdf" /></ac:parameter></ac:structured-macro>';
+
+  describe.each(levels)('%s', (s) => {
+    it('ignores saving a diagram-only page unchanged (CRITICAL regression)', () => {
+      expect(scoreEdit(drawio(), drawio(), s).level).toBe('ignore');
+      expect(scoreEdit(viewFile, '<h2>Spec</h2>' + viewFile, s).level).toBe('ignore');
+    });
+
+    it('never wipes a diagram-only page whose diagram was edited', () => {
+      expect(scoreEdit(drawio(), drawio('arch', 4), s).level).not.toBe('wipe');
+    });
+
+    it('ignores removing a toc or a short caption next to the diagram', () => {
+      expect(scoreEdit(toc + drawio(), drawio(), s).level).toBe('ignore');
+      expect(scoreEdit('<p>Figure 1: payments flow</p>' + drawio(), drawio(), s).level).toBe('ignore');
+    });
+
+    it('does not wipe when one of two diagrams is removed', () => {
+      expect(scoreEdit(drawio() + drawio('b'), drawio(), s).level).not.toBe('wipe');
+    });
+
+    it('flags, not wipes, text deleted with the diagram kept, or one of three diagrams kept', () => {
+      expect(scoreEdit(prose + drawio(), drawio(), s).level).toBe('flag');
+      expect(scoreEdit(prose + drawio() + drawio('b') + drawio('c'), drawio(), s).level).toBe('flag');
+    });
+
+    it('still wipes a page whose prose and diagram were replaced by a new unknown macro', () => {
+      expect(scoreEdit(prose + drawio(), drawio('other'), s).level).toBe('wipe');
+    });
+
+    it('counts a kept table with a few edited cells as kept; new tables still do not count', () => {
+      const rows = (v: string) =>
+        Array.from({ length: 12 }, (_, i) => `<tr><td>Service ${i} owner</td><td>${v} team member ${i}</td></tr>`).join('');
+      const tbl = (v: string) => `<table><tbody>${rows(v)}</tbody></table>`;
+      const oneCell = tbl('Payments').replace('Service 0 owner', 'Service 0 lead');
+      expect(scoreEdit(prose + tbl('Payments'), oneCell, s).level).toBe('flag');
+      // Every second cell changed: half survive, still kept.
+      expect(scoreEdit(prose + tbl('Payments'), tbl('Billing'), s).level).toBe('flag');
+      expect(scoreEdit(prose + tbl('Payments'), '<table><tbody><tr><td>x</td></tr></tbody></table>', s).level).toBe('wipe');
+    });
+
+    it('does not count attribute text in the removed share: a full wipe adding 400 attribute characters is a wipe', () => {
+      const attr = '<ac:adf-extension><ac:adf-node type="x"><ac:adf-attribute key="k">' + 'a'.repeat(400) + '</ac:adf-attribute></ac:adf-node></ac:adf-extension>';
+      const report = scoreEdit(prose, attr, s);
+      expect(report.level).toBe('wipe');
+      expect(report.textRemovedRatio).toBe(1);
+    });
+  });
+});

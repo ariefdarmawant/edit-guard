@@ -34,22 +34,21 @@ export type StorageAnalysis = {
 };
 
 /**
- * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts), as signatures,
- * so an item counts as kept only when the same one is still there: a new image, table or panel never
- * stands in for an old one. Every image counts (signature: its file name or URL). A table counts when it
- * holds text, an image or a content-bearing macro (signature: its text and images). A macro counts when its
- * body holds any of those (signature: name, parameters and text), or when it has no body and has parameters.
- * Only the macros in FROM_ELSEWHERE_MACROS can count as kept without a body: an unknown body-less macro
- * was content the page had, but proves nothing about what is left. An empty panel, an empty code block, an
- * empty table and a bare macro with no body and no parameters do not count. Decorative macros never count.
+ * The page's content-bearing structure, which the wipe rule weighs (src/score/damage.ts), identified so an
+ * item counts as kept only when the same one is still there: a new image, table or panel never stands in
+ * for an old one. Every image counts (its file name or URL). A table counts when it holds text, an image
+ * or a content-bearing macro (kept when most of its cells survive, see damage.ts). A macro counts when its
+ * body holds any of those (signature: name, parameters and text), or when it has no body and has
+ * parameters (signature: name and parameters), whatever its name: a draw.io diagram or an app's macro is
+ * content. An empty panel, an empty code block, an empty table and a bare macro with no body and no
+ * parameters do not count. Decorative macros never count.
  */
 export type ContentStructure = {
   images: string[];
-  tables: string[];
-  /** Every content-bearing macro, nested ones included: what the page had. */
+  /** Each table's blocks (cell text, nested tables included) and images. */
+  tables: Array<{ blocks: string[]; images: string[] }>;
+  /** Signature of every content-bearing macro, nested ones included. */
   macros: string[];
-  /** The content-bearing macros that count as kept when they are still there: body macros with content, and FROM_ELSEWHERE_MACROS. */
-  retainable: string[];
   /** The FROM_ELSEWHERE_MACROS among them: they show content kept somewhere else (a page, a Jira project). */
   fromElsewhere: string[];
   /** Code and noformat macros whose body has text. */
@@ -149,7 +148,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
   let outboundLinks = 0;
-  const content: ContentStructure = { images: [], tables: [], macros: [], retainable: [], fromElsewhere: [], codeBlocks: 0 };
+  const content: ContentStructure = { images: [], tables: [], macros: [], fromElsewhere: [], codeBlocks: 0 };
   let attributeChars = 0;
   // Depth of open ac:adf-attribute elements, and the index in content.images of the open ac:image, or -1.
   let attributeDepth = 0;
@@ -162,7 +161,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   const finish = (o: OpenStructure): void => {
     if (o.kind === 'table') {
       if (o.filled) {
-        content.tables.push(`${blocks.slice(o.blockStart).join(' ')}|${content.images.slice(o.imageStart).join(',')}`);
+        content.tables.push({ blocks: blocks.slice(o.blockStart), images: content.images.slice(o.imageStart) });
         fill();
       }
       return;
@@ -176,7 +175,6 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     const body = bodyMacro ? blocks.slice(o.blockStart).join(' ') : '';
     const signature = `${o.name}|${o.params.replace(/\s+/g, ' ').trim()}|${body}`;
     content.macros.push(signature);
-    if (bodyMacro || elsewhere) content.retainable.push(signature);
     if (elsewhere) content.fromElsewhere.push(signature);
     if (CODE_MACROS.has(o.name)) content.codeBlocks++;
     fill();
