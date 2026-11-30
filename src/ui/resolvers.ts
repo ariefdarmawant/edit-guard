@@ -1,7 +1,20 @@
 import Resolver from '@forge/resolver';
 import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
-import { followUpLine, type FollowUp } from '../guard/notify';
+import { appendToComment, FOLLOW_UP_TIMEOUT_MS } from '../guard/comment-update';
+import { markerFor } from '../guard/markers';
+import { followUpLine, type FollowUp, type ProposalFollowUp } from '../guard/notify';
+import {
+  APPROVE_MARKER_TTL_SECONDS,
+  APPROVE_PREFIX,
+  approveMessage,
+  closeProposal,
+  followUpProposal,
+  PROPOSAL_ID,
+  proposalKey,
+  proposalStatus,
+  releaseProposal,
+} from '../guard/proposals';
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
 import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
 import type { Level } from '../score/damage';
@@ -13,11 +26,12 @@ import {
   type ResolvedSettings,
   type SpaceSettings,
 } from '../store/incidents';
+import type { Proposal, ProposalStatus } from '../store/proposals';
 // Bundled into the function: the same four pages scripts/seed-demo.ts creates.
 import demoData from '../../scripts/demo-pages.json';
-import { listViewable, type PageView } from './viewable';
+import { listViewable, listViewableItems, type PageView } from './viewable';
 
-export { keepMessage };
+export { keepMessage, FOLLOW_UP_TIMEOUT_MS };
 
 /*
  * Resolvers for the page byline item, the space page and the all-spaces page. Every Confluence call is
@@ -41,6 +55,9 @@ export type UiClient = Pick<
   | 'createPage'
   | 'spacesById'
   | 'updateFooterComment'
+  | 'createFooterComment'
+  | 'updatePage'
+  | 'currentUserName'
 >;
 
 export type DemoPage = { title: string; body: string };
@@ -55,9 +72,6 @@ export type UiDeps = {
   /** How long a button waits for the comment update after its action (FOLLOW_UP_TIMEOUT_MS by default). */
   followUpTimeoutMs?: number;
 };
-
-/** The comment update after an action is a courtesy: the button never waits longer than this for it. */
-export const FOLLOW_UP_TIMEOUT_MS = 3_000;
 
 /**
  * Where the call comes from: the byline of one page, the space page of one space, or the all-spaces page,
@@ -75,12 +89,50 @@ export type PageStatus = {
   lastAuto?: Incident;
   /** What people restored, kept or dismissed on this page in the last day, newest decision first (at most 3). */
   recent?: Incident[];
+  /** Agents' changes waiting for a person (or that the page moved past, `stale`), newest first. */
+  proposals?: ProposalRow[];
+  /** Proposals approved, declined or found stale in the last day, newest first (at most 3). */
+  recentProposals?: ProposalRow[];
+};
+
+/**
+ * A proposal as the UI shows it, on a page the user can view. `status` is read against the page's current
+ * version (src/guard/proposals.ts proposalStatus). `canDecide` is the user's edit right on the page, checked
+ * as them, for a proposal still waiting; absent for a decided one.
+ */
+export type ProposalRow = {
+  id: string;
+  pageId: string;
+  spaceId: string;
+  title: string;
+  url?: string;
+  /** The user the agent ran as. */
+  accountId: string;
+  at: string;
+  baseVersion: number;
+  appliedVersion?: number;
+  status: ProposalStatus;
+  level: Level;
+  lost: string;
+  removedHeadings: string[];
+  excerpt: string;
+  keeps?: string[];
+  keepsTotal?: number;
+  reason: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  note?: string;
+  canDecide?: boolean;
+  spaceKey?: string;
+  spaceName?: string;
 };
 
 export type ActionStatus =
   | 'restored'
   | 'kept'
   | 'dismissed'
+  | 'approved'
+  | 'declined'
   | 'changed-since'
   | 'busy'
   | 'not-found'
@@ -208,18 +260,69 @@ export const MESSAGES = {
   demoAutoRestoreOn: 'Edit Guard also turned on automatic restore in this space, so a wiped page is put back at once.',
   demoAutoRestoreAlreadyOn: 'Automatic restore is on in this space.',
   demoAutoRestoreFailed: 'Edit Guard could not turn on automatic restore. Turn it on in the settings below.',
+  proposalNotFound: 'Edit Guard has no record of this proposal here. Refresh to see the current list.',
+  approved: (version: number) => `Applied the agent's change as version ${version}. Reload the page to see it.`,
+  declined: 'Declined. Nothing was written, and the page stays as it is.',
+  proposalStale:
+    'The page changed after the agent proposed this, so it cannot be applied. Ask the agent to read the page again.',
+  proposalExpired: 'This proposal expired after 7 days, so it cannot be applied. Ask the agent to propose it again.',
+  proposalBodyGone:
+    'Edit Guard can no longer read the proposed change, so nothing was written. Ask the agent to propose it again.',
+  proposalDecided: 'This proposal was already decided, so there is nothing to do.',
+  approveRejected:
+    'Confluence refused the change, so nothing was written. Ask the agent to read the page again and propose it again.',
+  approveNeedsApproval:
+    'Confluence refused the write (HTTP 409). This space may require approval before publishing, so nothing was written.',
 } as const;
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-/** The byline item's title. */
-export function bylineTitle(s: PageStatus): string {
-  if (s.open.length) return `Edit Guard: ${plural(s.open.length, 'risky edit')}`;
+/** The byline item's title: risky edits and proposed changes waiting for a person, else the latest auto-restore. */
+export function bylineTitle(s: Pick<PageStatus, 'open' | 'lastAuto' | 'proposals'>): string {
+  const proposed = s.proposals?.length ?? 0;
+  const parts = [
+    ...(s.open.length ? [plural(s.open.length, 'risky edit')] : []),
+    ...(proposed ? [plural(proposed, 'proposed change')] : []),
+  ];
+  if (parts.length) return `Edit Guard: ${parts.join(', ')}`;
   if (s.lastAuto) return 'Restored automatically';
   return 'Edit Guard';
 }
 
-const inScope = (i: Incident, s: Scope) =>
+/** A proposal row for a page the user can view. */
+function toProposalRow(p: Proposal, view: PageView, now: number): ProposalRow {
+  return {
+    id: p.id,
+    pageId: p.pageId,
+    spaceId: p.spaceId,
+    title: view.title,
+    url: view.webui ? `/wiki${view.webui}` : undefined,
+    accountId: p.accountId,
+    at: p.at,
+    baseVersion: p.baseVersion,
+    ...(p.appliedVersion !== undefined ? { appliedVersion: p.appliedVersion } : {}),
+    status: proposalStatus(p, now, view.version),
+    level: p.report.level,
+    lost: lossSummary(p.report),
+    removedHeadings: p.report.removedHeadings ?? [],
+    excerpt: p.report.excerpt,
+    ...(p.keeps !== undefined ? { keeps: p.keeps, keepsTotal: p.keepsTotal } : {}),
+    reason: p.reason,
+    ...(p.resolvedBy !== undefined ? { resolvedBy: p.resolvedBy } : {}),
+    ...(p.resolvedAt !== undefined ? { resolvedAt: p.resolvedAt } : {}),
+    ...(p.note !== undefined ? { note: p.note } : {}),
+  };
+}
+
+/**
+ * Statuses of a proposal a person can still act on, when its record is still `proposed`: waiting, or one
+ * the page moved past (Decline only).
+ */
+const OPEN_PROPOSAL: ReadonlySet<ProposalStatus> = new Set(['proposed', 'stale']);
+/** Ends shown under "Recent decisions". */
+const ENDED_PROPOSAL: ReadonlySet<ProposalStatus> = new Set(['approved', 'declined', 'stale']);
+
+const inScope = (i: Pick<Incident, 'pageId' | 'spaceId'>, s: Scope) =>
   (s.pageId !== undefined && i.pageId === s.pageId) || (s.spaceId !== undefined && i.spaceId === s.spaceId);
 
 /** A row of the review lists, for a page the user can view. */
@@ -304,46 +407,16 @@ export function createUiHandlers(deps: UiDeps) {
   /**
    * Adds how the incident ended to the comment Edit Guard posted about it, as the app, in one line. Only
    * after a decision was recorded and its claim given back, and only when there is such a comment. Never
-   * throws and never waits longer than the timeout: a slow or failed update must not hold up or fail the
-   * action, so it only shows in the log line.
+   * throws and never waits longer than the timeout (appendToComment).
    */
   async function followUp(i: Incident, f: FollowUp | undefined): Promise<void> {
     if (!f) return;
-    // The reference is read right before each PUT: an earlier update that outlived its timeout may have
-    // moved the comment on. A 409 means it did (the app cannot read comments, it has no read scope), so
-    // the reference is read once more and the update tried once more on top of it.
-    const attempt = async (): Promise<boolean> => {
-      const ref = await store.getComment(i.id);
-      if (!ref) return false;
-      const body = ref.body + followUpLine(f);
-      const out = await client.updateFooterComment(ref.id, body, ref.version + 1, 'app');
-      // A late update of an older decision must not move the stored version back.
-      const stored = await store.getComment(i.id);
-      if (!stored || stored.version < out.version) await store.putComment(i.id, { id: ref.id, version: out.version, body });
-      return true;
-    };
-    const update = async () => {
-      let done: boolean;
-      try {
-        done = await attempt();
-      } catch (e) {
-        if (!(e instanceof Conflict)) throw e;
-        done = await attempt();
-      }
-      if (done) logAction({ action: 'comment-update', pageId: i.pageId, version: i.version, result: 'ok' });
-    };
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('timeout')), deps.followUpTimeoutMs ?? FOLLOW_UP_TIMEOUT_MS);
-    });
-    try {
-      await Promise.race([update(), timeout]);
-    } catch (e) {
-      logError('comment-update', i, e);
-    } finally {
-      clearTimeout(timer);
-    }
+    await appendToComment(i.id, followUpLine(f), { client, store }, { pageId: i.pageId, version: i.version }, deps.followUpTimeoutMs);
   }
+
+  const proposalFollowUp = async (p: Proposal, f: ProposalFollowUp | undefined) => {
+    if (f) await followUpProposal(p, f, { client, store }, deps.followUpTimeoutMs);
+  };
 
   /**
    * Runs an action under the incident's restore claim, shared with the trigger, so a person's click and
@@ -355,7 +428,7 @@ export function createUiHandlers(deps: UiDeps) {
    */
   async function underClaim(
     action: string,
-    i: Incident,
+    i: { id: string; pageId: string; version?: number },
     fn: () => Promise<ActionResult>,
     { writesPage }: { writesPage: boolean } = { writesPage: true },
   ): Promise<ActionResult> {
@@ -389,6 +462,63 @@ export function createUiHandlers(deps: UiDeps) {
     logAction({ action, result: 'unknown-user' });
     return { status: 'unknown-user', message: MESSAGES.noUser };
   };
+
+  /**
+   * The proposal when it exists, the caller's page or space covers it (any space from the all-spaces page),
+   * and its page passes the as-user view check, like load(): otherwise not found, so nothing about it
+   * reaches the user. A failed check throws.
+   */
+  async function loadProposal(id: unknown, scope: Scope): Promise<{ p: Proposal; view: PageView } | undefined> {
+    if (typeof id !== 'string' || !PROPOSAL_ID.test(id)) return undefined;
+    const p = await store.getProposal(id);
+    if (!p || !(scope.allSpaces || inScope(p, scope))) return undefined;
+    try {
+      const view = await client.viewPage(p.pageId);
+      return view ? { p, view } : undefined;
+    } catch (e) {
+      logError('view-check', { pageId: p.pageId, version: p.baseVersion }, e);
+      throw e;
+    }
+  }
+
+  /** Whether the user may edit the page, checked as them. A failed check reads as no (logged). */
+  async function mayEdit(pageId: string, action: string): Promise<boolean> {
+    try {
+      return can(await client.pageOperations(pageId), 'update', 'page');
+    } catch (e) {
+      logError(action, { pageId }, e);
+      return false;
+    }
+  }
+
+  /** Proposal rows of pages the user can view, with their edit right on those still open. */
+  async function proposalRows(items: Array<{ item: Proposal; view: PageView }>): Promise<ProposalRow[]> {
+    const rows = items.map(({ item, view }) => toProposalRow(item, view, now()));
+    const isOpen = (k: number) => items[k].item.status === 'proposed' && OPEN_PROPOSAL.has(rows[k].status);
+    const open = [...new Set(rows.filter((_r, k) => isOpen(k)).map((r) => r.pageId))];
+    const rights = new Map(
+      await mapInBatches(open, VIEW_CHECKS_IN_PARALLEL, async (id) => [id, await mayEdit(id, 'proposal-permission-check')] as const),
+    );
+    return rows.map((r, k) => (isOpen(k) ? { ...r, canDecide: rights.get(r.pageId) ?? false } : r));
+  }
+
+  /** Whether the page has a proposal waiting for a person, from Edit Guard's records only. */
+  async function hasPendingProposal(pageId: string): Promise<boolean> {
+    const id = await store.pendingProposalId(pageId);
+    const p = id ? await store.getProposal(id) : undefined;
+    return p !== undefined && proposalStatus(p, now()) === 'proposed';
+  }
+
+  /** Records an approval whose write landed: who, when and the version; frees the page. */
+  async function recordApproved(p: Proposal, version: number, by: string): Promise<void> {
+    const out = await store.updateProposal(
+      p.id,
+      { status: 'approved', appliedVersion: version, resolvedBy: by, resolvedAt: new Date().toISOString() },
+      { expect: 'proposed' },
+    );
+    if (!out) logAction({ action: 'approve-not-recorded', pageId: p.pageId, version, result: 'error' });
+    await releaseProposal(p, store);
+  }
 
   /** Incidents of a page for the panel, and the byline title, from Edit Guard's records only. */
   async function statusOf(pageId: string): Promise<PageStatus> {
@@ -493,19 +623,213 @@ export function createUiHandlers(deps: UiDeps) {
      * the page. A failed check throws (the panel offers Try again) rather than showing "no edits".
      */
     async pageStatus({ pageId }: { pageId: string }): Promise<PageStatus> {
-      if (!(await client.viewPage(pageId))) return { open: [] };
-      return statusOf(pageId);
+      const view = await client.viewPage(pageId);
+      if (!view) return { open: [] };
+      const [status, all] = await Promise.all([statusOf(pageId), store.proposalsForPage(pageId)]);
+      const rows = all.map((p) => toProposalRow(p, view, now()));
+      // Still waiting in the records: a stale one here is one the page moved past, which only Decline closes.
+      const open = rows.filter((r, k) => all[k].status === 'proposed' && OPEN_PROPOSAL.has(r.status));
+      const recentProposals = rows
+        .filter((r) => ENDED_PROPOSAL.has(r.status) && r.resolvedAt && now() - Date.parse(r.resolvedAt) < AUTO_WINDOW_MS)
+        .sort((a, b) => Date.parse(b.resolvedAt!) - Date.parse(a.resolvedAt!))
+        .slice(0, RECENT_DECISIONS);
+      const canDecide = open.length ? await mayEdit(pageId, 'proposal-permission-check') : false;
+      return {
+        ...status,
+        ...(open.length ? { proposals: open.map((r) => ({ ...r, canDecide })) } : {}),
+        ...(recentProposals.length ? { recentProposals } : {}),
+      };
     },
 
     /** The byline's title and tooltip: counts only, no content, no Confluence call (runs per page view). */
     async pageTitle({ pageId }: { pageId: string }): Promise<{ title: string; tooltip: string }> {
-      const status = await statusOf(pageId);
-      const tooltip = status.open.length
-        ? 'Edits that removed a lot of this page. Open to restore or dismiss.'
-        : status.lastAuto
-          ? 'Edit Guard put this page back after an edit emptied it. Open to keep the edit instead.'
-          : 'No risky edits recorded on this page.';
-      return { title: bylineTitle(status), tooltip };
+      const [status, pending] = await Promise.all([statusOf(pageId), hasPendingProposal(pageId)]);
+      const tooltip = pending
+        ? 'An AI agent proposed a change to this page. Open to approve or decline it.'
+        : status.open.length
+          ? 'Edits that removed a lot of this page. Open to restore or dismiss.'
+          : status.lastAuto
+            ? 'Edit Guard put this page back after an edit emptied it. Open to keep the edit instead.'
+            : 'No risky edits recorded on this page.';
+      // Only the count is used: one entry stands for the one proposal a page can have waiting.
+      const proposals = pending ? [{} as ProposalRow] : undefined;
+      return { title: bylineTitle({ ...status, proposals }), tooltip };
+    },
+
+    /**
+     * Approve: writes the stored body as the user, only while the page is still at the proposal's base
+     * version (v2 PUT names baseVersion + 1, so a newer edit makes Confluence refuse it). A write marker for
+     * that version, bound to the message and the user, is stored before the PUT, so the trigger skips the
+     * write instead of scoring or restoring it. A page that moved on marks the proposal stale. A write that
+     * may have landed (5xx, timeout) keeps the claim and the marker; the next click then finds that version
+     * by its marker and records it. Refused without the user's account id, which the marker needs.
+     */
+    async approveProposal({ proposalId }: { proposalId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
+      if (!actor.accountId) return unknownUser('approve-proposal');
+      const by = actor.accountId;
+      const found = await loadProposal(proposalId, scope);
+      if (!found) return { status: 'not-found', message: MESSAGES.proposalNotFound };
+      const { p } = found;
+      const status = proposalStatus(p, now());
+      if (status === 'expired') {
+        if (p.status === 'proposed') await closeProposal(p, 'expired', { client, store });
+        return { status: 'not-allowed', message: MESSAGES.proposalExpired };
+      }
+      if (status !== 'proposed') return { status: 'not-allowed', message: MESSAGES.proposalDecided };
+      let decided: ProposalFollowUp | undefined;
+      const claim = { id: proposalKey(p.id), pageId: p.pageId, version: p.baseVersion };
+      const result = await underClaim('approve-proposal', claim, async () => {
+        const fresh = await store.getProposal(p.id);
+        if (!fresh || fresh.status !== 'proposed') return { status: 'conflict', message: MESSAGES.conflict };
+        const cur = await client.getCurrent(p.pageId, 'user');
+        if (cur.version !== p.baseVersion) {
+          // This approval's own write, landed behind a lost response: its version carries the marker.
+          if (cur.version === p.baseVersion + 1 && cur.message.startsWith(APPROVE_PREFIX)) {
+            const m = await markerFor(store, p.pageId, cur.version, cur.message);
+            if (m?.accountId && m.accountId === cur.authorId) {
+              await recordApproved(fresh, cur.version, m.accountId);
+              decided = { kind: 'approved', by: m.accountId, version: cur.version };
+              return { status: 'approved', message: MESSAGES.approved(cur.version) };
+            }
+          }
+          await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
+          return { status: 'changed-since', message: MESSAGES.proposalStale };
+        }
+        const body = await store.getProposalBody(fresh);
+        if (body === undefined) {
+          await closeProposal(fresh, 'expired', { client, store }, { claimed: true, note: MESSAGES.proposalBodyGone });
+          return { status: 'not-allowed', message: MESSAGES.proposalBodyGone };
+        }
+        const name = await client.currentUserName().catch(() => undefined);
+        const message = approveMessage(name);
+        const expected = p.baseVersion + 1;
+        await store.putWriteMarker(p.pageId, expected, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS);
+        let written: { newVersion: number };
+        try {
+          written = await client.updatePage(p.pageId, body, p.baseVersion, message, 'user', cur.title);
+        } catch (e) {
+          if (!isNotWritten(e)) throw e; // may have landed: the claim and the marker stay
+          await store.deleteWriteMarker(p.pageId, expected).catch(() => undefined);
+          if (isRefusal(e)) throw e;
+          // The page's version says whether an edit landed in between (Confluence answers 409 or 400).
+          const latest = await client.getCurrent(p.pageId, 'user').catch(() => undefined);
+          if (latest && latest.version !== p.baseVersion) {
+            await closeProposal(fresh, 'stale', { client, store }, { claimed: true, timeoutMs: deps.followUpTimeoutMs });
+            return { status: 'changed-since', message: MESSAGES.proposalStale };
+          }
+          logError('approve-proposal', claim, e);
+          return { status: 'error', message: e instanceof Conflict ? MESSAGES.approveNeedsApproval : MESSAGES.approveRejected };
+        }
+        const version = written.newVersion;
+        if (version !== expected) {
+          // A v2 PUT names its version, so this should not happen; keep the marker on the version written.
+          await store
+            .putWriteMarker(p.pageId, version, { message, writer: 'user', accountId: by }, APPROVE_MARKER_TTL_SECONDS)
+            .then(() => store.deleteWriteMarker(p.pageId, expected))
+            .catch(() => undefined);
+        }
+        await recordApproved(fresh, version, by);
+        decided = { kind: 'approved', by, version };
+        return { status: 'approved', message: MESSAGES.approved(version) };
+      });
+      await proposalFollowUp(p, decided);
+      return result;
+    },
+
+    /**
+     * Decline: writes nothing, records who and when, and frees the page for a new proposal. Needs the right
+     * to edit the page and the caller's account id, like Dismiss. Also closes a proposal the page moved past.
+     */
+    async declineProposal({ proposalId }: { proposalId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
+      if (!actor.accountId) return unknownUser('decline-proposal');
+      const by = actor.accountId;
+      const found = await loadProposal(proposalId, scope);
+      if (!found) return { status: 'not-found', message: MESSAGES.proposalNotFound };
+      const { p } = found;
+      const status = proposalStatus(p, now());
+      if (status === 'expired') {
+        if (p.status === 'proposed') await closeProposal(p, 'expired', { client, store });
+        return { status: 'not-allowed', message: MESSAGES.proposalExpired };
+      }
+      if (status !== 'proposed') return { status: 'not-allowed', message: MESSAGES.proposalDecided };
+      let decided: ProposalFollowUp | undefined;
+      const claim = { id: proposalKey(p.id), pageId: p.pageId, version: p.baseVersion };
+      const result = await underClaim(
+        'decline-proposal',
+        claim,
+        async () => {
+          let allowed: boolean;
+          try {
+            allowed = can(await client.pageOperations(p.pageId), 'update', 'page');
+          } catch (e) {
+            logError('decline-permission-check', claim, e);
+            return { status: 'error', message: MESSAGES.error };
+          }
+          if (!allowed) return { status: 'not-permitted', message: MESSAGES.noEditRight };
+          const updated = await store.updateProposal(
+            p.id,
+            { status: 'declined', resolvedBy: by, resolvedAt: new Date().toISOString() },
+            { expect: 'proposed' },
+          );
+          if (!updated) return { status: 'conflict', message: MESSAGES.conflict };
+          await releaseProposal(p, store);
+          decided = { kind: 'declined', by };
+          return { status: 'declined', message: MESSAGES.declined };
+        },
+        { writesPage: false },
+      );
+      await proposalFollowUp(p, decided);
+      return result;
+    },
+
+    /** The space's proposals on pages the user can view, newest first, with the user's edit right on open ones. */
+    async spaceProposals({ spaceId, limit }: { spaceId: string; limit?: number }): Promise<ProposalRow[]> {
+      const n = clampLimit(limit);
+      const { items } = await listViewableItems(
+        async (cursor) => {
+          const page = await store.listProposalPage({ spaceId }, n, cursor);
+          return { items: page.proposals, cursor: page.cursor };
+        },
+        client,
+        n,
+        {
+          maxReads: MAX_LIST_READS,
+          inParallel: VIEW_CHECKS_IN_PARALLEL,
+          onViewError: (pageId, e) => logError('space-proposals-view-check', { pageId }, e),
+        },
+      );
+      return proposalRows(items);
+    },
+
+    /** Proposals of every space on pages the user can view, with space keys and names like allSpacesList. */
+    async allSpacesProposals({ limit }: { limit?: number }): Promise<{ rows: ProposalRow[]; more?: true }> {
+      const n = clampLimit(limit);
+      const { items, more } = await listViewableItems(
+        async (cursor) => {
+          const page = await store.listProposalPage({}, n, cursor);
+          return { items: page.proposals, cursor: page.cursor };
+        },
+        client,
+        n,
+        {
+          maxReads: MAX_LIST_READS,
+          inParallel: VIEW_CHECKS_IN_PARALLEL,
+          onViewError: (pageId, e) => logError('all-spaces-proposals-view-check', { pageId }, e),
+        },
+      );
+      let spaces = new Map<string, { key: string; name: string }>();
+      if (items.length) {
+        try {
+          spaces = await client.spacesById([...new Set(items.map(({ item }) => item.spaceId))]);
+        } catch (e) {
+          logError('all-spaces-proposals-space-names', undefined, e);
+        }
+      }
+      const rows = (await proposalRows(items)).map((r) => {
+        const space = spaces.get(r.spaceId);
+        return space ? { ...r, spaceKey: space.key, spaceName: space.name } : r;
+      });
+      return more ? { rows, more: true } : { rows };
     },
 
     /**
@@ -861,6 +1185,15 @@ define('pageStatus', async (_p, s) => live().pageStatus({ pageId: need(s.pageId,
 define('restore', async (p, s, a) => live().restore({ incidentId: String(p.incidentId ?? '') }, s, a));
 define('keepEdit', async (p, s, a) => live().keepEdit({ incidentId: String(p.incidentId ?? '') }, s, a));
 define('dismiss', async (p, s, a) => live().dismiss({ incidentId: String(p.incidentId ?? '') }, s, a));
+define('approveProposal', async (p, s, a) => live().approveProposal({ proposalId: String(p.proposalId ?? '') }, s, a));
+define('declineProposal', async (p, s, a) => live().declineProposal({ proposalId: String(p.proposalId ?? '') }, s, a));
+define('spaceProposals', async (p, s) =>
+  live().spaceProposals({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
+);
+define('allSpacesProposals', async (p, s) => {
+  if (!s.allSpaces) throw new Error('Edit Guard needs the all-spaces page here.');
+  return live().allSpacesProposals({ limit: Number(p.limit ?? DEFAULT_LIMIT) });
+});
 define('spaceList', async (p, s) =>
   live().spaceList({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
 );

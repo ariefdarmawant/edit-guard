@@ -25,6 +25,7 @@ import {
   createPage,
   getCurrent,
   getPageVersion,
+  currentUserName,
   isSiteAdmin,
   pageOperations,
   pageTitleTaken,
@@ -339,7 +340,7 @@ describe('viewPage', () => {
     requestConfluence.mockResolvedValue(
       res(200, { ...pageFixture, _links: { webui: '/spaces/EG/pages/98765/Runbook' } }),
     );
-    expect(await viewPage('98765')).toEqual({ title: 'Runbook', webui: '/spaces/EG/pages/98765/Runbook' });
+    expect(await viewPage('98765')).toEqual({ title: 'Runbook', webui: '/spaces/EG/pages/98765/Runbook', version: 4 });
     expect(requestConfluence.mock.calls[0][0]).toBe('user');
     expect(String(requestConfluence.mock.calls[0][1])).toBe('/wiki/api/v2/pages/98765');
   });
@@ -351,6 +352,35 @@ describe('viewPage', () => {
     expect(await viewPage('1')).toBeUndefined();
     requestConfluence.mockResolvedValueOnce(res(502));
     await expect(viewPage('1')).rejects.toMatchObject({ status: 502 });
+  });
+});
+
+describe('viewPage version (proposals)', () => {
+  it('leaves the version out when the response has none, rather than guessing', async () => {
+    requestConfluence.mockResolvedValue(res(200, { title: 'Runbook' }));
+    expect(await viewPage('1')).toEqual({ title: 'Runbook', webui: undefined });
+  });
+});
+
+describe('currentUserName (proposals)', () => {
+  it('reads the display name of the calling user, as the user', async () => {
+    requestConfluence.mockResolvedValue(res(200, { accountId: 'acct-me', displayName: 'Dana Reyes', publicName: 'dana' }));
+    expect(await currentUserName()).toBe('Dana Reyes');
+    expect(requestConfluence).toHaveBeenCalledWith('user', '/wiki/rest/api/user/current', expect.anything());
+  });
+
+  it('falls back to the public name, is undefined without either, and throws on a failure', async () => {
+    requestConfluence.mockResolvedValueOnce(res(200, { publicName: 'dana' }));
+    expect(await currentUserName()).toBe('dana');
+    requestConfluence.mockResolvedValueOnce(res(200, { displayName: '  ' }));
+    expect(await currentUserName()).toBeUndefined();
+    requestConfluence.mockResolvedValueOnce(res(500));
+    await expect(currentUserName()).rejects.toMatchObject({ status: 500 });
+  });
+
+  it('caps a very long name', async () => {
+    requestConfluence.mockResolvedValue(res(200, { displayName: 'x'.repeat(500) }));
+    expect(await currentUserName()).toHaveLength(100);
   });
 });
 

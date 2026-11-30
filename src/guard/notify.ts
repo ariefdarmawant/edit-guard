@@ -1,27 +1,27 @@
 import { lossSummary } from '../score/summary';
 import type { CommentsSetting, Incident } from '../store/incidents';
+import type { Proposal } from '../store/proposals';
 import { CAP_NOTE } from './cap';
 
 /* Pure: the page comment Edit Guard posts so the editor hears about it. No @forge/api import. */
 
 export type CommentKind = 'restored' | 'flagged';
 
-type Told = Pick<Incident, 'agentReason' | 'report' | 'restoreCapped'>;
+type Told = Pick<Incident, 'report' | 'restoreCapped'>;
 
-/** An agent's confirmed change, or a wipe lowered to a flag (short note, content from elsewhere). */
-const lowered = (i: Told): boolean =>
-  i.agentReason !== undefined || i.report.stub === true || i.report.elsewhere === true;
+/** A wipe lowered to a flag (short note, content from elsewhere). */
+const lowered = (i: Told): boolean => i.report.stub === true || i.report.elsewhere === true;
 
 /**
- * Edits Edit Guard always tells the editor about, whatever the comments setting short of off: an agent's
- * confirmed change (a person decides on it), a wipe lowered to a flag (a short note, or a macro that shows
- * content from elsewhere), and a wipe left in place because the page hit the restore cap.
+ * Edits Edit Guard always tells the editor about, whatever the comments setting short of off: a wipe
+ * lowered to a flag (a short note, or a macro that shows content from elsewhere), and a wipe left in place
+ * because the page hit the restore cap.
  */
 const mustTell = (i: Told): boolean => lowered(i) || i.restoreCapped === true;
 
 /**
  * Whether the comment shares the page's one cap comment per hour: only a plain wipe left at the restore
- * cap does. A lowered wipe or an agent's change is told on its own, so a war of plain wipes cannot hide it.
+ * cap does. A lowered wipe is told on its own, so a war of plain wipes cannot hide it.
  */
 export const sharesCapComment = (i: Told): boolean => i.restoreCapped === true && !lowered(i);
 
@@ -50,25 +50,19 @@ const putBack = (i: Incident): string =>
     ? 'Edit Guard put this page back.'
     : `Edit Guard put back version ${i.prevVersion} as version ${i.restoredVersion}.`;
 
-const AGENT = ', made by an AI agent through Edit Guard';
-const AGENT_INTENDED = 'The agent marked the change as intended and gave a reason';
-
 /**
  * The comment body in storage format. It names the edit, mentions its editor and says what was removed in
- * counts only (lossSummary): never the removed text, section titles or an agent's reason, which only page
- * viewers may see in Edit Guard, while a comment can reach watchers and e-mail.
+ * counts only (lossSummary): never the removed text or section titles, which only page viewers may see in
+ * Edit Guard, while a comment can reach watchers and e-mail.
  */
 export function commentBody(kind: CommentKind, i: Incident): string {
   const lost = escapeXml(lossSummary(i.report));
   const by = byEditor(i.editorId);
-  const agent = i.agentReason !== undefined;
   let text: string;
   if (kind === 'restored') {
-    text = agent
-      ? `${putBack(i)} Edit ${i.version}${by}${AGENT}, removed ${lost}. ${AGENT_INTENDED}, so a person decides: ` +
-        "open Edit Guard on this page and choose Keep the agent's change, or leave the page as it is."
-      : `${putBack(i)} Edit ${i.version}${by} removed ${lost}. ` +
-        'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.';
+    text =
+      `${putBack(i)} Edit ${i.version}${by} removed ${lost}. ` +
+      'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.';
   } else {
     const what = i.report.stub
       ? `replaced the page with a short note, removing ${lost}`
@@ -76,9 +70,8 @@ export function commentBody(kind: CommentKind, i: Incident): string {
         ? `replaced the page with a macro that shows content from elsewhere, removing ${lost}`
         : `removed ${lost}`;
     text =
-      `Edit Guard flagged edit ${i.version}${by}${agent ? AGENT : ''}: it ${what}.` +
+      `Edit Guard flagged edit ${i.version}${by}: it ${what}.` +
       (i.restoreCapped ? ` ${CAP_NOTE}` : '') +
-      (agent ? ` ${AGENT_INTENDED}.` : '') +
       ' Review it from Edit Guard on this page.';
   }
   return `<p>${text}</p>`;
@@ -99,5 +92,36 @@ export function followUpLine(f: FollowUp): string {
       return `<p>Update: edit ${f.version} was dismissed by ${who}.</p>`;
     case 'restored':
       return `<p>Update: edit ${f.version} was put back by ${who} (version ${f.restoredVersion}).</p>`;
+  }
+}
+
+/**
+ * The comment posted when an agent's change is stored as a proposal: who ran the agent, what the change
+ * would remove in counts only, and that nothing changed. Never the page text, the removed section titles,
+ * the proposed body or the agent's reason (a comment can reach watchers and e-mail).
+ */
+export function proposalCommentBody(p: Pick<Proposal, 'accountId' | 'report'>): string {
+  const who = p.accountId ? ` working for ${mention(p.accountId)}` : '';
+  return (
+    `<p>An AI agent${who} proposes a change to this page that would remove ${escapeXml(lossSummary(p.report))}. ` +
+    'Nothing has been changed. Approve or decline it from Edit Guard on this page.</p>'
+  );
+}
+
+/** How a proposal ended, for the line added to its comment. */
+export type ProposalFollowUp =
+  | { kind: 'approved'; by: string; version: number }
+  | { kind: 'declined'; by: string }
+  | { kind: 'stale' };
+
+/** The one line added to a proposal's comment once it is decided, or found stale. */
+export function proposalFollowUpLine(f: ProposalFollowUp): string {
+  switch (f.kind) {
+    case 'approved':
+      return `<p>Update: approved by ${mention(f.by)}, now version ${f.version}.</p>`;
+    case 'declined':
+      return `<p>Update: declined by ${mention(f.by)}.</p>`;
+    case 'stale':
+      return '<p>Update: could not be applied because the page changed.</p>';
   }
 }

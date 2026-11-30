@@ -1,12 +1,14 @@
+import { randomBytes } from 'node:crypto';
 import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
 import { lossSummary } from '../score/summary';
 import { scoreEdit, wipeShaped, type DamageReport } from '../score/damage';
-import { notifyEditor } from '../guard/on-update';
+import { closeProposal, notifyProposal, proposalStatus } from '../guard/proposals';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
+import { chunkBody, type NewProposal, type Proposal, type ProposalStatus } from '../store/proposals';
 import { createUiHandlers, type UiClient } from '../ui/resolvers';
-import { listViewable } from '../ui/viewable';
+import { listViewable, listViewableItems } from '../ui/viewable';
 import {
   appendToPage,
   checkFragment,
@@ -28,10 +30,11 @@ import {
  * the agent; errors are `{ status, message }`, and a page the user cannot view is answered as not found,
  * with no title, excerpt or note. The four writers share one write path (guardedWrite); the three edit
  * tools build the full new body on the server from the current version, so the agent never sends a
- * whole page back.
+ * whole page back. A destructive change the agent confirms is not written: it is stored as a proposal for
+ * a person to approve or decline (src/guard/proposals.ts).
  */
 
-export type McpClient = UiClient & Pick<typeof confluence, 'updatePage' | 'spaceIdByKey' | 'createFooterComment'>;
+export type McpClient = UiClient & Pick<typeof confluence, 'spaceIdByKey' | 'createFooterComment'>;
 
 export type McpDeps = {
   client: McpClient;
@@ -43,16 +46,14 @@ export type McpDeps = {
 /** Who called the tool, from the action's context. */
 export type Caller = { accountId?: string };
 
-/**
- * An agent's change put back by Edit Guard waits for a person this long at most: there is no button to
- * decline it (leaving the page as it is is the decline), so it stops blocking new confirmed changes then.
- */
-export const AGENT_REVIEW_WINDOW_MS = 24 * 3_600_000;
-
 /** get-page returns at most this many characters of storage, flagged `truncated`, instead of failing. */
 export const MAX_STORAGE_CHARS = 200_000;
 /** The agent's stated reason is kept up to this many characters. */
 export const MAX_REASON_CHARS = 500;
+/** The largest proposed body Edit Guard stores for approval (in chunks, src/store/proposals.ts). */
+export const MAX_PROPOSAL_CHARS = 1_000_000;
+/** A proposal shows at most this many section titles of the body it would leave. */
+const MAX_KEEPS = 10;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
 /** Tool calls are interactive: retry transient read failures briefly, then let the agent decide. */
@@ -61,9 +62,8 @@ const VIEW_CHECKS_IN_PARALLEL = 10;
 /** list-flagged-edits reads at most this many pages of `limit` incidents looking for visible ones. */
 const MAX_LIST_READS = 5;
 
-/** Version message of every write the tool makes. Not the restore prefix, so the trigger scores it. */
+/** Version message of every write the tool makes. Not an Edit Guard prefix, so the trigger scores it. */
 export const AGENT_EDIT_MESSAGE = 'Edited by an AI agent through Edit Guard';
-export const AGENT_CONFIRMED_MESSAGE = `${AGENT_EDIT_MESSAGE} (destructive change confirmed by the agent)`;
 
 type Failure = {
   status: 'invalid' | 'not-found' | 'not-permitted' | 'rejected' | 'rate-limited' | 'unauthorized' | 'error';
@@ -98,19 +98,15 @@ type NotWritten =
       hint: string;
     }
   | { status: 'conflict'; currentVersion?: number; message: string }
-  /**
-   * A confirmed change that empties the page: written, and Edit Guard puts the page back until a person
-   * keeps it (the agent proposes, a person decides).
-   */
-  | { status: 'held-for-review'; version: number; message: string }
+  /** A confirmed destructive change: stored for a person to approve or decline, and not written. */
+  | { status: 'proposed'; proposalId: string; message: string }
   /** The call carried no account id, so nothing was read or written (like restore-page). */
   | { status: 'unknown-user'; message: string }
-  /** An agent's confirmed change to this page still waits for a person, so a new one is not written. */
+  /** An agent's proposed change to this page still waits for a person, so a new one is not stored. */
   | { status: 'review-pending'; message: string }
   | Failure;
 
-/** `message` is there when a confirmed change was written and recorded for a person to review. */
-export type SafeUpdateResult = { status: 'written'; version: number; message?: string } | NotWritten;
+export type SafeUpdateResult = { status: 'written'; version: number } | NotWritten;
 
 /** edit-section, append-to-page and replace-text: a written result says what changed, in one line. */
 export type EditResult =
@@ -144,8 +140,36 @@ export type FlaggedEdit = {
 export type AgentReason = { text: string; note: string };
 export const AGENT_REASON_NOTE = 'Written by the agent that made the change; not checked.';
 
-/** `more` is true when the read cap stopped the list before `limit` rows the user can view were found. */
-export type ListResult = { edits: FlaggedEdit[]; more?: true } | Failure;
+/**
+ * A change an agent proposed: status, ids and versions, and the agent's reason quoted as such. Never the
+ * proposed body, the removed text or section titles.
+ */
+export type FlaggedProposal = {
+  proposalId: string;
+  pageId: string;
+  spaceId: string;
+  title: string;
+  /** The version the change was built on; it can be applied only while the page is at it. */
+  baseVersion: number;
+  /** The page's version now, as the user sees it, when Confluence said. */
+  currentVersion?: number;
+  /** The version an approval wrote. */
+  appliedVersion?: number;
+  status: ProposalStatus;
+  level: DamageReport['level'];
+  lost: string;
+  textRemovedRatio: number;
+  at: string;
+  /** The user the agent ran as. */
+  accountId: string;
+  resolvedBy?: string;
+  resolvedAt?: string;
+  agentReason: AgentReason;
+  note?: string;
+};
+
+/** `more` is true when the read cap stopped either list before `limit` rows the user can view were found. */
+export type ListResult = { edits: FlaggedEdit[]; proposals: FlaggedProposal[]; more?: true } | Failure;
 
 export type RestoreResult =
   | { status: 'restored'; message: string; restoredVersion?: number }
@@ -198,15 +222,12 @@ export const MESSAGES = {
   rateLimited: 'Confluence is rate limiting requests. Wait a minute, then read the page with get-page and try again.',
   unauthorized:
     'Confluence did not accept the sign-in for this call. Re-authenticate the Edit Guard MCP connection (for example with /mcp in Claude Code), then try again.',
-  heldForReview: (version: number) =>
-    `Written as version ${version}, but Edit Guard puts the page back until a person keeps your change. ` +
-    'Your reason is shown to them.',
-  forReview: 'Edit Guard recorded it for a person to review, with your reason.',
+  proposed:
+    'Not written. Your change is waiting for a person to approve it in Edit Guard on this page. Your reason is shown to them.',
+  tooLarge: `The change is longer than ${MAX_PROPOSAL_CHARS} characters, too long to keep for a person to approve, so nothing was written.`,
   reviewPending:
     "An agent's change to this page is already waiting for a person to decide, so nothing was written. " +
     'Ask them to review it in Edit Guard on this page.',
-  writtenForReview: (version: number) =>
-    `Written as version ${version}. Edit Guard recorded it for a person to review, with your reason.`,
   writtenOverNewerEdit: (version: number, expected: number) =>
     `The change was written as version ${version}, not ${expected}: someone else edited the page after you read it, ` +
     'and your body replaced their edit. Read the page with get-page, and compare the versions in the page history ' +
@@ -216,20 +237,19 @@ export const MESSAGES = {
   noUser:
     'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
   /**
-   * Why a change was refused and what confirming does: it sends the change to a person, it does not get
+   * Why a change was refused and what confirming does: it stores the change for a person, it does not get
    * past the check. `summary` is what the scorer found (undefined when it found nothing), `kept` the macros
-   * an edit-section body drops, `held` whether a confirmed change would be put back until a person keeps it.
+   * an edit-section body drops.
    */
-  hint: ({ summary, kept, held, tool }: { summary?: string; kept?: string; held: boolean; tool: WriteTool }) =>
+  hint: ({ summary, kept, tool }: { summary?: string; kept?: string; tool: WriteTool }) =>
     (summary && kept
       ? `This section holds ${kept} that your new content does not keep, and the change would remove ${summary}, so it was not written. `
       : kept
         ? `This section holds ${kept} that your new content does not keep, so it was not written. `
         : `This change would remove ${summary ?? 'content'}, so it was not written. `) +
-    `If that is intended, call ${tool} again with confirm_destructive: true and a reason. That sends the change ` +
-    `to a person for review: Edit Guard records it with your reason${
-      held ? ', and puts the page back until a person keeps your change' : ''
-    }. Otherwise read the page again with get-page and make a smaller change.`,
+    `If that is intended, call ${tool} again with confirm_destructive: true and a reason. Nothing is written ` +
+    'then: Edit Guard keeps your change for a person to approve or decline, and shows them your reason. ' +
+    'Otherwise read the page again with get-page and make a smaller change.',
 } as const;
 
 /** Plain names of macros an agent's section edit would drop: "1 expand and 2 code blocks". */
@@ -292,6 +312,30 @@ function failureOf(e: unknown, otherwise: string): Failure {
 }
 
 const notWritten = isNotWritten;
+const canUpdate = (ops: Array<{ operation: string; targetType: string }>) =>
+  ops.some((o) => o.operation === 'update' && o.targetType === 'page');
+
+function toFlaggedProposal(p: Proposal, view: { title: string; version?: number }, now: number): FlaggedProposal {
+  return {
+    proposalId: p.id,
+    pageId: p.pageId,
+    spaceId: p.spaceId,
+    title: view.title,
+    baseVersion: p.baseVersion,
+    ...(view.version !== undefined ? { currentVersion: view.version } : {}),
+    ...(p.appliedVersion !== undefined ? { appliedVersion: p.appliedVersion } : {}),
+    status: proposalStatus(p, now, view.version),
+    level: p.report.level,
+    lost: lossSummary(p.report),
+    textRemovedRatio: Math.round(p.report.textRemovedRatio * 1000) / 1000,
+    at: p.at,
+    accountId: p.accountId,
+    ...(p.resolvedBy !== undefined ? { resolvedBy: p.resolvedBy } : {}),
+    ...(p.resolvedAt !== undefined ? { resolvedAt: p.resolvedAt } : {}),
+    agentReason: { text: p.reason, note: AGENT_REASON_NOTE },
+    ...(p.note !== undefined ? { note: p.note } : {}),
+  };
+}
 
 function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
   return {
@@ -385,11 +429,7 @@ type WriteRequest<P> = {
   /** The full new body, from the current body at baseVersion; or why it cannot be built. */
   build: (current: string) => Edited | P;
 };
-/** `review`: a confirmed change that stays on the page, recorded for a person to review. */
-type Written = { status: 'written'; version: number; edited: Edited; report: DamageReport; review?: true };
-
-/** A written result's message, with the review sentence for a confirmed change that stays on the page. */
-const reviewed = (message: string, w: Written): string => (w.review ? `${message} ${MESSAGES.forReview}` : message);
+type Written = { status: 'written'; version: number; edited: Edited; report: DamageReport };
 
 /** What a written change removed, in counts ("12% of text, 1 table"); undefined when it removed nothing. */
 function removedOf(report: DamageReport): string | undefined {
@@ -466,14 +506,11 @@ export function createMcpActions(deps: McpDeps) {
 
   /**
    * The one write path of every writer. Writes the new body only if it scores "ignore" against the
-   * current version (and, for edit-section, keeps the section's macros), or the agent confirms a
-   * destructive change with a reason. Confirming does not get past the check: the agent proposes, a person
-   * decides. A confirmed write stores its intent before the PUT, so the trigger records it with the reason
-   * whichever of the two records it first, and then handles it like anyone's: a wipe is put back until a
-   * person keeps it (when the space restores automatically), anything else stays open for review, and the
-   * editor gets a comment. The edit tools' bodies are built here from the current version, after the
-   * version check, so the damage score always covers the whole page. A call with no account id is refused
-   * before anything is read: the intent, the incident and the comment all name the calling user.
+   * current version (and, for edit-section, keeps the section's macros). A destructive change is refused;
+   * repeated with confirm_destructive and a reason, it is stored as a proposal and not written (propose).
+   * The edit tools' bodies are built here from the current version, after the version check, so the damage
+   * score always covers the whole page. A call with no account id is refused before anything is read: the
+   * proposal and its comment name the calling user.
    */
   async function guardedWrite<P extends EditProblem = never>(
     req: WriteRequest<P>,
@@ -526,10 +563,15 @@ export function createMcpActions(deps: McpDeps) {
       : scored.level === 'ignore' && dropsMacros
         ? { ...scored, level: 'flag' }
         : scored;
-    const destructive = report.level !== 'ignore';
-    // What a confirmed change would get: put back until a person keeps it, or left for review.
-    const wouldHold = report.level === 'wipe' && settings.autoRestore;
-    if (destructive && !(confirm && reason)) {
+    if (report.level !== 'ignore') {
+      if (confirm && reason) {
+        return propose(
+          { tool, pageId, baseVersion, spaceId: cur.spaceId, version: cur.version, storage, report, reason },
+          caller.accountId,
+          settings,
+          line,
+        );
+      }
       line('refused', { level: report.level, confirm, droppedMacros: dropsMacros || undefined });
       const summary = lossSummary(report);
       return {
@@ -542,58 +584,15 @@ export function createMcpActions(deps: McpDeps) {
         hint: MESSAGES.hint({
           summary: scored.level === 'ignore' ? undefined : summary,
           kept: dropsMacros ? describeMacros(edited.droppedMacros!) : undefined,
-          held: wouldHold,
           tool,
         }),
       };
     }
 
-    // One agent change at a time per page: a new confirmed one waits until a person decided on the last.
-    if (destructive) {
-      let pending: boolean;
-      try {
-        pending = (await store.forPage(pageId)).some(
-          (i) =>
-            i.agentReason !== undefined &&
-            (i.status === 'open' ||
-              (i.status === 'auto-restored' && now() - Date.parse(i.at) < AGENT_REVIEW_WINDOW_MS)),
-        );
-      } catch (e) {
-        logError(`${action}-pending`, pageId, e);
-        return { status: 'error', message: MESSAGES.error };
-      }
-      if (pending) {
-        line('review-pending');
-        return { status: 'review-pending', message: MESSAGES.reviewPending };
-      }
-    }
-
-    const id = `${pageId}:${baseVersion + 1}`;
-    const intent = { reason, accountId: caller.accountId, baseVersion, report, at: new Date(now()).toISOString() };
-    if (destructive) {
-      // Before the write. Without it the trigger would auto-restore the write, so no intent, no write.
-      try {
-        await store.putIntent(id, intent);
-      } catch (e) {
-        logError(`${action}-intent`, pageId, e);
-        return { status: 'error', message: MESSAGES.error };
-      }
-    }
-    const dropIntent = () => store.deleteIntent(id).catch(() => undefined);
-
     let written: { newVersion: number; authorId?: string };
     try {
-      written = await client.updatePage(
-        pageId,
-        storage,
-        baseVersion,
-        destructive ? AGENT_CONFIRMED_MESSAGE : AGENT_EDIT_MESSAGE,
-        'user',
-        cur.title,
-      );
+      written = await client.updatePage(pageId, storage, baseVersion, AGENT_EDIT_MESSAGE, 'user', cur.title);
     } catch (e) {
-      // Keep the intent after a failure that may still land: the trigger then records it with the reason.
-      if (destructive && notWritten(e)) await dropIntent();
       if (isRefusal(e)) {
         line('not-permitted');
         return { status: 'not-permitted', message: MESSAGES.noEditRight };
@@ -619,69 +618,11 @@ export function createMcpActions(deps: McpDeps) {
     }
 
     const version = written.newVersion;
-    const overNewerEdit = version !== baseVersion + 1;
-    if (overNewerEdit) {
-      // A v2 PUT names its version, so this should not happen. If it does, the intent and the incident
-      // must follow the version that was written, or the trigger would not find the reason.
+    if (version !== baseVersion + 1) {
+      // A v2 PUT names its version, so this should not happen; if it does, the agent must check the page.
       console.error(
         JSON.stringify({ action, pageId, result: 'unexpected-version', expected: baseVersion + 1, got: version }),
       );
-      if (destructive) {
-        await store.putIntent(`${pageId}:${version}`, intent).catch((e) => logError(`${action}-intent`, pageId, e));
-        await dropIntent();
-      }
-    }
-    const realId = `${pageId}:${version}`;
-    let held = false;
-    if (destructive) {
-      const incident: Incident = {
-        id: realId,
-        pageId,
-        spaceId: cur.spaceId,
-        version,
-        // The version just before the write: restoring it never undoes an edit that landed in between.
-        prevVersion: version - 1,
-        editorId: caller.accountId,
-        at: new Date(now()).toISOString(),
-        report,
-        status: 'open',
-        agentReason: reason,
-      };
-      let recorded: Incident = incident;
-      let recordOk = false;
-      try {
-        if (!(await store.put(incident))) {
-          // The trigger recorded it first. It had the intent, so the reason is normally there already.
-          const existing = await store.get(incident.id);
-          if (existing) {
-            recorded = existing;
-            if (existing.agentReason === undefined) {
-              recorded = { ...existing, agentReason: reason };
-              await store.update(incident.id, { agentReason: reason });
-            }
-          }
-        }
-        recordOk = true;
-        await store.deleteIntent(realId).catch(() => undefined);
-      } catch (e) {
-        // The page is written; the intent stays, so the trigger still records the reason.
-        logError(`${action}-record`, pageId, e);
-      }
-      // The trigger restores the wipe (or has). The restore cap never applies to an agent's change; a record
-      // the trigger made without the reason (intent expired) may carry it.
-      held =
-        recorded.status === 'auto-restored' || (recorded.status === 'open' && wouldHold && !recorded.restoreCapped);
-      // The trigger never records a change the scorer ignores (edit-section dropped macros only), so the
-      // editor's comment is posted here, once the record exists.
-      if (scored.level === 'ignore' && recordOk && recorded === incident) {
-        await notifyEditor('flagged', incident, settings, { client, store }, read());
-      }
-    }
-    if (held) {
-      line('held-for-review', { version, level: report.level });
-      return { status: 'held-for-review', version, message: MESSAGES.heldForReview(version) };
-    }
-    if (overNewerEdit) {
       line('written-over-newer-edit', { version, level: report.level });
       return {
         status: 'written-over-newer-edit',
@@ -690,12 +631,99 @@ export function createMcpActions(deps: McpDeps) {
         message: MESSAGES.writtenOverNewerEdit(version, baseVersion + 1),
       };
     }
-    if (destructive) {
-      line('written-for-review', { version, level: report.level });
-      return { status: 'written', version, edited, report, review: true };
-    }
     line('written', { version, level: report.level });
     return { status: 'written', version, edited, report };
+  }
+
+  /**
+   * Stores a confirmed destructive change as a proposal; never writes the page. Only for a user who may edit
+   * the page (checked as them), so nobody's agent can leave proposals and comments on a page they cannot
+   * change. One proposal per page waits at a time (the store's slot): a pending one answers review-pending,
+   * while one that can no longer be applied (expired, or the page moved past its base version) is closed
+   * first and the new one takes its place. The page comment mentions the calling user.
+   */
+  async function propose(
+    req: {
+      tool: WriteTool;
+      pageId: string;
+      baseVersion: number;
+      spaceId: string;
+      version: number;
+      storage: string;
+      report: DamageReport;
+      reason: string;
+    },
+    accountId: string,
+    settings: Awaited<ReturnType<IncidentStore['getSettings']>>,
+    line: (result: string, extra?: Record<string, unknown>) => void,
+  ): Promise<NotWritten> {
+    const { tool, pageId, baseVersion, storage, report } = req;
+    const action = LOG_ACTION[tool];
+    if (storage.length > MAX_PROPOSAL_CHARS) {
+      line('too-large', { chars: storage.length });
+      return { status: 'rejected', message: MESSAGES.tooLarge };
+    }
+    try {
+      if (!canUpdate(await client.pageOperations(pageId))) {
+        line('not-permitted');
+        return { status: 'not-permitted', message: MESSAGES.noEditRight };
+      }
+    } catch (e) {
+      logError(`${action}-permission-check`, pageId, e);
+      return failureOf(e, MESSAGES.error);
+    }
+
+    const id = `${pageId}:${baseVersion}:${randomBytes(4).toString('hex')}`;
+    const pending = () => {
+      line('review-pending');
+      return { status: 'review-pending', message: MESSAGES.reviewPending } as const;
+    };
+    try {
+      let holder = await store.takeProposalSlot(pageId, id);
+      if (holder !== undefined) {
+        const held = await store.getProposal(holder);
+        const status = held && proposalStatus(held, now(), req.version);
+        if (status === 'proposed') return pending();
+        if (held?.status === 'proposed') {
+          if (!(await closeProposal(held, status === 'expired' ? 'expired' : 'stale', { client, store }))) return pending();
+        } else {
+          // Its record is gone or decided, but the slot was left behind.
+          await store.releaseProposalSlot(pageId, holder);
+        }
+        holder = await store.takeProposalSlot(pageId, id);
+        if (holder !== undefined) return pending();
+      }
+    } catch (e) {
+      logError(`${action}-slot`, pageId, e);
+      return { status: 'error', message: MESSAGES.error };
+    }
+
+    const sections = outline(storage);
+    const proposal: NewProposal = {
+      id,
+      pageId,
+      spaceId: req.spaceId,
+      baseVersion,
+      report,
+      reason: req.reason,
+      accountId,
+      at: new Date(now()).toISOString(),
+      tool,
+      ...(sections ? { keeps: sections.slice(0, MAX_KEEPS).map((s) => s.title), keepsTotal: sections.length } : {}),
+      status: 'proposed',
+    };
+    let stored: Proposal;
+    try {
+      stored = await store.putProposal(proposal, storage);
+    } catch (e) {
+      logError(`${action}-proposal`, pageId, e);
+      await store.deleteProposalBody({ id, chunks: chunkBody(storage).length }).catch(() => undefined);
+      await store.releaseProposalSlot(pageId, id).catch(() => undefined);
+      return { status: 'error', message: MESSAGES.error };
+    }
+    const notify = await notifyProposal(stored, settings, { client, store }, read());
+    line('proposed', { level: report.level, notify });
+    return { status: 'proposed', proposalId: id, message: MESSAGES.proposed };
   }
 
   /** Replaces the whole body with the one the agent sent. */
@@ -711,9 +739,7 @@ export function createMcpActions(deps: McpDeps) {
       caller,
     );
     if (out.status !== 'written') return out;
-    return out.review
-      ? { status: 'written', version: out.version, message: MESSAGES.writtenForReview(out.version) }
-      : { status: 'written', version: out.version };
+    return { status: 'written', version: out.version };
   }
 
   /** Replaces one section's body (and renames it, if asked), built on the server from the current version. */
@@ -753,7 +779,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       sectionIndex: index,
-      message: reviewed(MESSAGES.sectionWritten(index, out.version, removedOf(out.report)), out),
+      message: MESSAGES.sectionWritten(index, out.version, removedOf(out.report)),
     };
   }
 
@@ -787,7 +813,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       ...(index !== undefined ? { sectionIndex: index } : {}),
-      message: reviewed(MESSAGES.appended(out.version, index), out),
+      message: MESSAGES.appended(out.version, index),
     };
   }
 
@@ -818,13 +844,14 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       replaced: count,
-      message: reviewed(MESSAGES.replaced(count, out.version, removedOf(out.report)), out),
+      message: MESSAGES.replaced(count, out.version, removedOf(out.report)),
     };
   }
 
   /**
-   * Newest first, only pages the user can view (listViewable, shared with the all-spaces page): at most
-   * MAX_LIST_READS reads of `limit` incidents.
+   * Flagged edits and agents' proposals, each newest first, only on pages the user can view (the same read
+   * as the space and all-spaces pages): at most MAX_LIST_READS reads of `limit` of each. A proposal's status
+   * is read against the page's current version, so one the page moved past shows as stale.
    */
   async function list_flagged_edits(input: ListInput): Promise<ListResult> {
     const limit = clampLimit(input?.limit);
@@ -843,23 +870,45 @@ export function createMcpActions(deps: McpDeps) {
     }
 
     let edits: FlaggedEdit[];
+    let proposals: FlaggedProposal[];
     let more: boolean;
     let reads: number;
+    const opts = {
+      maxReads: MAX_LIST_READS,
+      inParallel: VIEW_CHECKS_IN_PARALLEL,
+      // Fail closed: leave the page out rather than show what the user may not see.
+      onViewError: (id: string, e: unknown) => logError('mcp-list-view-check', id, e),
+    };
     try {
-      const found = await listViewable(store, client, scope, limit, {
-        maxReads: MAX_LIST_READS,
-        inParallel: VIEW_CHECKS_IN_PARALLEL,
-        // Fail closed: leave the page out rather than show what the user may not see.
-        onViewError: (id, e) => logError('mcp-list-view-check', id, e),
-      });
+      const [found, proposed] = await Promise.all([
+        listViewable(store, client, scope, limit, opts),
+        listViewableItems(
+          async (cursor) => {
+            const page = await store.listProposalPage(scope, limit, cursor);
+            return { items: page.proposals, cursor: page.cursor };
+          },
+          client,
+          limit,
+          opts,
+        ),
+      ]);
       edits = found.items.map(({ incident, view }) => toFlaggedEdit(incident, view.title));
-      ({ more, reads } = found);
+      proposals = proposed.items.map(({ item, view }) => toFlaggedProposal(item, view, now()));
+      more = found.more || proposed.more;
+      reads = found.reads + proposed.reads;
     } catch (e) {
       logError('mcp-list-flagged', undefined, e);
       return failureOf(e, MESSAGES.error);
     }
-    logLine({ action: 'mcp-list-flagged', space: raw ? 'given' : 'all', listed: edits.length, reads, more });
-    return more ? { edits, more: true } : { edits };
+    logLine({
+      action: 'mcp-list-flagged',
+      space: raw ? 'given' : 'all',
+      listed: edits.length,
+      proposals: proposals.length,
+      reads,
+      more,
+    });
+    return more ? { edits, proposals, more: true } : { edits, proposals };
   }
 
   /** The same restore as the Restore button (claim, latest-version check, status write), as the user. */
@@ -885,7 +934,10 @@ export function createMcpActions(deps: McpDeps) {
       logError('mcp-restore', i?.pageId, e);
       return { status: 'error', message: MESSAGES.error };
     }
-    if (out.status === 'kept' || out.status === 'dismissed') return { status: 'error', message: MESSAGES.error };
+    // A restore never answers these; they belong to the other buttons.
+    if (out.status === 'kept' || out.status === 'dismissed' || out.status === 'approved' || out.status === 'declined') {
+      return { status: 'error', message: MESSAGES.error };
+    }
     if (out.status === 'unknown-user') return { status: out.status, message: MESSAGES.noUser };
     return { status: out.status, message: out.message };
   }

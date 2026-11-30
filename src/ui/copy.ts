@@ -1,5 +1,6 @@
 /* Pure UI copy helpers, kept free of UI Kit imports so they can be unit tested. */
 import type { CommentsSetting, Incident, IncidentStatus, SettingsSource, SpaceSettings } from '../store/incidents';
+import type { ProposalStatus } from '../store/proposals';
 import { lossSummary } from '../score/summary';
 
 const MINUTE = 60_000;
@@ -47,6 +48,51 @@ export const removedSectionsText = (titles: readonly string[] | undefined): stri
 /** An agent's reason is its own claim about its write: shown as such, never as a verified fact. */
 export const agentReasonText = (reason: string): string => `The agent gave this reason (not checked): ${reason}`;
 
+/** Heading of an agent's change waiting for a person. */
+export const PROPOSAL_HEADING = 'An AI agent proposes a change';
+
+/** Under a proposal the page moved past: only Decline is offered. */
+export const PROPOSAL_STALE_TEXT =
+  'The page changed after the agent proposed this, so it can no longer be applied. Decline it, and ask the agent to read the page again.';
+
+export const PROPOSAL_STATUS_LABELS: Record<ProposalStatus, string> = {
+  proposed: 'Waiting for a person',
+  approved: 'Approved',
+  declined: 'Declined',
+  stale: 'Page changed',
+  expired: 'Expired',
+};
+
+/**
+ * The sections the proposed change would leave: at most 10 titles and how many more; "" when Edit Guard
+ * could not read the proposed body's structure.
+ */
+export function proposalKeepsText(keeps: readonly string[] | undefined, total: number | undefined): string {
+  if (keeps === undefined) return '';
+  if (!keeps.length) return 'It would leave no sections.';
+  const more = (total ?? keeps.length) - keeps.length;
+  return `It would leave these sections: ${keeps.join(', ')}${more > 0 ? `, and ${more} more` : ''}`;
+}
+
+/**
+ * How a proposal ended: the words before the person for an approval or a decline ("Approved by"), or a
+ * full sentence when no person decided; "" while it waits.
+ */
+export function proposalOutcomeText(p: { status: ProposalStatus; appliedVersion?: number }): string {
+  switch (p.status) {
+    case 'approved':
+      return 'Approved by';
+    case 'declined':
+      return 'Declined by';
+    case 'stale':
+      return 'Could not be applied: the page changed after the agent proposed it.';
+    case 'expired':
+      return 'Expired: nobody decided within 7 days.';
+    default:
+      return '';
+  }
+}
+
 /**
  * The Keep button: for an agent's confirmed change that Edit Guard put back, a person keeps the agent's
  * change (the agent proposes, a person decides); for anyone else's edit, the edit.
@@ -54,7 +100,7 @@ export const agentReasonText = (reason: string): string => `The agent gave this 
 export const keepLabel = (i: { agentReason?: string }): string =>
   i.agentReason !== undefined ? "Keep the agent's change" : 'Keep the edit instead';
 
-/** Under an agent's change that Edit Guard put back until a person decides. */
+/** Under an agent's change that Edit Guard put back until a person decides (records made before 6.3.0). */
 export const AGENT_HELD_TEXT =
   "An AI agent made this change through Edit Guard and marked it as intended. A person decides: keep the agent's change, or leave the page as it is.";
 

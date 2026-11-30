@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { commentBody, followUpLine, sharesCapComment, shouldComment } from '../src/guard/notify';
+import {
+  commentBody,
+  followUpLine,
+  proposalCommentBody,
+  proposalFollowUpLine,
+  sharesCapComment,
+  shouldComment,
+} from '../src/guard/notify';
 import type { Incident } from '../src/store/incidents';
 
 const incident = (over: Partial<Incident> = {}): Incident => ({
@@ -87,25 +94,6 @@ describe('shouldComment (N2)', () => {
 });
 
 describe('round 2 comments (C1, C3, C6, C7)', () => {
-  const agent = incident({ agentReason: 'Archiving: moved to the new runbook', restoredVersion: 13 });
-
-  it("after restoring an agent's change, says a person decides and names Keep the agent's change", () => {
-    expect(commentBody('restored', agent)).toBe(
-      `<p>Edit Guard put back version 11 as version 13. Edit 12 by ${mention}, made by an AI agent through Edit Guard, ` +
-        'removed 92% of text, 2 tables, 1 heading. The agent marked the change as intended and gave a reason, so a ' +
-        "person decides: open Edit Guard on this page and choose Keep the agent's change, or leave the page as it is.</p>",
-    );
-  });
-
-  it("flags an agent's change and says the agent gave a reason, without quoting it", () => {
-    const body = commentBody('flagged', { ...agent, status: 'open' });
-    expect(body).toBe(
-      `<p>Edit Guard flagged edit 12 by ${mention}, made by an AI agent through Edit Guard: it removed 92% of text, ` +
-        '2 tables, 1 heading. The agent marked the change as intended and gave a reason. Review it from Edit Guard on this page.</p>',
-    );
-    expect(body).not.toContain('Archiving');
-  });
-
   it('says a page was replaced by a short note', () => {
     const stub = incident({ status: 'open', report: { ...incident().report, level: 'flag', stub: true } });
     expect(commentBody('flagged', stub)).toBe(
@@ -121,9 +109,9 @@ describe('round 2 comments (C1, C3, C6, C7)', () => {
     );
   });
 
-  it('always comments on an agent change, a short note or a capped page, unless comments are off', () => {
+  it('always comments on a short note or a capped page, unless comments are off', () => {
     const stub = incident({ report: { ...incident().report, stub: true } });
-    for (const i of [agent, stub, incident({ restoreCapped: true })]) {
+    for (const i of [stub, incident({ restoreCapped: true })]) {
       expect(shouldComment('auto-restores', 'flagged', i)).toBe(true);
       expect(shouldComment('auto-restores', 'restored', i)).toBe(true);
       expect(shouldComment('all', 'flagged', i)).toBe(true);
@@ -146,7 +134,7 @@ describe('round 2 comments (C1, C3, C6, C7)', () => {
 
   it('uses plain words in every new comment', () => {
     const stub = incident({ report: { ...incident().report, stub: true } });
-    for (const i of [agent, stub, incident({ restoreCapped: true })]) {
+    for (const i of [stub, incident({ restoreCapped: true })]) {
       for (const kind of ['restored', 'flagged'] as const) expect(commentBody(kind, i)).not.toMatch(/[\u2014!]/);
     }
   });
@@ -169,8 +157,36 @@ describe('fix round 1 comments', () => {
 
   it('only a plain capped wipe shares the per-page cap comment; a must-tell one does not', () => {
     expect(sharesCapComment(incident({ restoreCapped: true }))).toBe(true);
-    expect(sharesCapComment(incident({ restoreCapped: true, agentReason: 'x' }))).toBe(false);
     expect(sharesCapComment({ ...elsewhere, restoreCapped: true })).toBe(false);
     expect(sharesCapComment(incident())).toBe(false);
+  });
+});
+
+describe('proposal comments (P3)', () => {
+  const p = {
+    accountId: '712020:abc-def',
+    report: incident().report,
+    reason: 'SECRET reason the agent gave',
+  };
+
+  it('mentions the person who ran the agent, says what would go in counts, and that nothing changed', () => {
+    const body = proposalCommentBody(p);
+    expect(body).toBe(
+      `<p>An AI agent working for ${mention} proposes a change to this page that would remove 92% of text, 2 tables, ` +
+        '1 heading. Nothing has been changed. Approve or decline it from Edit Guard on this page.</p>',
+    );
+    expect(body).not.toMatch(/SECRET|Escalation/);
+    expect(body).not.toMatch(/[\u2014!]/);
+  });
+
+  it('says an AI agent without a mention when the account is unknown', () => {
+    expect(proposalCommentBody({ ...p, accountId: '' })).toMatch(/^<p>An AI agent proposes a change to this page that would remove /);
+  });
+
+  it('writes one update line per outcome', () => {
+    const by = '<ac:link><ri:user ri:account-id="acct-person" /></ac:link>';
+    expect(proposalFollowUpLine({ kind: 'approved', by: 'acct-person', version: 7 })).toBe(`<p>Update: approved by ${by}, now version 7.</p>`);
+    expect(proposalFollowUpLine({ kind: 'declined', by: 'acct-person' })).toBe(`<p>Update: declined by ${by}.</p>`);
+    expect(proposalFollowUpLine({ kind: 'stale' })).toBe('<p>Update: could not be applied because the page changed.</p>');
   });
 });

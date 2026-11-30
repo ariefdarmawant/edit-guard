@@ -6,6 +6,11 @@ import {
   COMMENT_OPTIONS,
   decidedBy,
   keepLabel,
+  PROPOSAL_HEADING,
+  PROPOSAL_STALE_TEXT,
+  PROPOSAL_STATUS_LABELS,
+  proposalKeepsText,
+  proposalOutcomeText,
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
@@ -129,5 +134,39 @@ describe('settingsSourceText (D1)', () => {
     expect(settingsSourceText('default')).toBe(
       "This space uses the site default. No Confluence admin has changed it, so it is Edit Guard's built-in one: flag only, no automatic restore.",
     );
+  });
+});
+
+describe('proposal copy (P2)', () => {
+  it('names the sections the proposed change would leave, at most 10, and how many more', () => {
+    expect(proposalKeepsText(['Summary', 'Links'], 2)).toBe('It would leave these sections: Summary, Links');
+    expect(proposalKeepsText(['A', 'B'], 12)).toBe('It would leave these sections: A, B, and 10 more');
+    expect(proposalKeepsText([], 0)).toBe('It would leave no sections.');
+    expect(proposalKeepsText(undefined, undefined)).toBe('');
+  });
+
+  it('labels every status in plain words', () => {
+    expect(PROPOSAL_STATUS_LABELS).toEqual({
+      proposed: 'Waiting for a person',
+      approved: 'Approved',
+      declined: 'Declined',
+      stale: 'Page changed',
+      expired: 'Expired',
+    });
+  });
+
+  it('says how a proposal ended', () => {
+    expect(proposalOutcomeText({ status: 'approved', appliedVersion: 7 })).toBe('Approved by');
+    expect(proposalOutcomeText({ status: 'declined' })).toBe('Declined by');
+    expect(proposalOutcomeText({ status: 'stale' })).toBe('Could not be applied: the page changed after the agent proposed it.');
+    expect(proposalOutcomeText({ status: 'expired' })).toBe('Expired: nobody decided within 7 days.');
+    expect(proposalOutcomeText({ status: 'proposed' })).toBe('');
+  });
+
+  it('uses plain words', () => {
+    for (const text of [PROPOSAL_HEADING, PROPOSAL_STALE_TEXT, ...Object.values(PROPOSAL_STATUS_LABELS)]) {
+      expect(text).not.toMatch(/[—!]/);
+    }
+    expect(PROPOSAL_HEADING).toBe('An AI agent proposes a change');
   });
 });

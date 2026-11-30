@@ -10,6 +10,7 @@ vi.mock('@forge/kvs', async (importOriginal) => ({
 import { Conflict, ConfluenceError, NotPermitted, type PageVersion } from '../src/confluence/client';
 import { RESTORE_PREFIX } from '../src/guard/restore';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
+import type { NewProposal } from '../src/store/proposals';
 import { ALL_SPACES_PAGE_KEY, bylineTitle, createUiHandlers, keepMessage, scopeOf, type UiClient } from '../src/ui/resolvers';
 import demoData from '../scripts/demo-pages.json';
 
@@ -62,8 +63,15 @@ function fakeConfluence() {
       return { newVersion: p.versions.length };
     }),
     viewPage: vi.fn(async (id: string) =>
-      page(id).canView ? { title: page(id).title, webui: `/spaces/EG/pages/${id}` } : undefined,
+      page(id).canView
+        ? { title: page(id).title, webui: `/spaces/EG/pages/${id}`, version: page(id).versions.length }
+        : undefined,
     ),
+    // Approve writes through updatePage; these list and byline tests never approve.
+    updatePage: vi.fn(async (): Promise<{ newVersion: number; authorId?: string }> => {
+      throw new Error('not used here');
+    }),
+    currentUserName: vi.fn(async (): Promise<string | undefined> => undefined),
     pageOperations: vi.fn(async (id: string) => {
       if (!page(id).canView) return [];
       const ops = [{ operation: 'read', targetType: 'page' }];
@@ -84,6 +92,7 @@ function fakeConfluence() {
       return new Map(ids.filter((id) => known[id]).map((id) => [id, known[id]] as const));
     }),
     updateFooterComment: vi.fn(async (_id: string, _storage: string, version: number, _as: 'app') => ({ version })),
+    createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
     isSiteAdmin: vi.fn(async () => state.siteAdmin),
     spaceOperations: vi.fn(async (_id: string) =>
       state.spaceAdmin
@@ -1286,5 +1295,147 @@ describe('the comment update and a stale version (C7, fix round 2)', () => {
     });
     await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME);
     expect(await store.getComment(`${PAGE}:5`)).toMatchObject({ version: 5, body: '<p>newer</p>' });
+  });
+});
+
+
+/* ---- Pending proposals in the byline and the review pages (P2) ---- */
+
+const proposal = (over: Partial<NewProposal> & { id: string }): NewProposal => ({
+  pageId: PAGE,
+  spaceId: SPACE,
+  baseVersion: 2,
+  report: { ...report, level: 'wipe', textRemovedRatio: 1, removedHeadings: ['Escalation'] },
+  reason: 'Moved to the new runbook',
+  accountId: 'acct-agent-user',
+  at: new Date(NOW - HOUR).toISOString(),
+  tool: 'safe-update-page',
+  keeps: ['Summary', 'Links'],
+  keepsTotal: 2,
+  status: 'proposed',
+  ...over,
+});
+const addProposal = async (over: Partial<NewProposal> & { id: string }) => {
+  const p = await store.putProposal(proposal(over), '<h2>Summary</h2><p>x</p>');
+  if (p.status === 'proposed') await store.takeProposalSlot(p.pageId, p.id);
+  return p;
+};
+
+describe('pageStatus and the byline title: proposals', () => {
+  it('shows a pending proposal with what it removes, what it leaves, the reason and who ran the agent', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    const s = await ui.pageStatus(onPage);
+    expect(s.proposals).toEqual([
+      expect.objectContaining({
+        id: `${PAGE}:2:aaaaaaaa`,
+        accountId: 'acct-agent-user',
+        status: 'proposed',
+        lost: expect.stringMatching(/100% of text/),
+        removedHeadings: ['Escalation'],
+        excerpt: 'Escalation steps for on-call',
+        keeps: ['Summary', 'Links'],
+        keepsTotal: 2,
+        reason: 'Moved to the new runbook',
+        canDecide: true,
+      }),
+    ]);
+  });
+
+  it('offers the buttons only to people who can edit the page', async () => {
+    fake.addPage(PAGE, 2, { canEdit: false });
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    expect((await ui.pageStatus(onPage)).proposals?.[0].canDecide).toBe(false);
+  });
+
+  it('shows a proposal the page moved past as stale, and one older than 7 days as expired', async () => {
+    fake.addPage(PAGE, 3);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    expect((await ui.pageStatus(onPage)).proposals?.[0].status).toBe('stale');
+    await store.releaseProposalSlot(PAGE, `${PAGE}:2:aaaaaaaa`);
+    await store.updateProposal(`${PAGE}:2:aaaaaaaa`, { status: 'stale' }, { expect: 'proposed' });
+    await addProposal({ id: `${PAGE}:3:bbbbbbbb`, baseVersion: 3, at: new Date(NOW - 8 * 24 * HOUR).toISOString() });
+    const s = await ui.pageStatus(onPage);
+    expect(s.proposals ?? []).toEqual([]);
+  });
+
+  it('lists decisions on proposals from the last day with the other recent decisions', async () => {
+    fake.addPage(PAGE, 3);
+    const p = await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    await store.updateProposal(p.id, { status: 'approved', appliedVersion: 3, resolvedBy: 'acct-me', resolvedAt: new Date(NOW - 60_000).toISOString() }, { expect: 'proposed' });
+    const s = await ui.pageStatus(onPage);
+    expect(s.proposals ?? []).toEqual([]);
+    expect(s.recentProposals).toEqual([expect.objectContaining({ id: p.id, status: 'approved', appliedVersion: 3, resolvedBy: 'acct-me' })]);
+  });
+
+  it('shows nothing to a user who cannot view the page', async () => {
+    fake.addPage(PAGE, 2, { canView: false });
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    const s = await ui.pageStatus(onPage);
+    expect(JSON.stringify(s)).not.toMatch(/Escalation|Moved|Summary|aaaaaaaa/);
+  });
+
+  it('the byline title counts a pending proposal without a Confluence call', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    vi.clearAllMocks();
+    expect(await ui.pageTitle(onPage)).toEqual({
+      title: 'Edit Guard: 1 proposed change',
+      tooltip: 'An AI agent proposed a change to this page. Open to approve or decline it.',
+    });
+    await store.put(incident({ version: 1 }));
+    expect((await ui.pageTitle(onPage)).title).toBe('Edit Guard: 1 risky edit, 1 proposed change');
+    expect(fake.client.viewPage).not.toHaveBeenCalled();
+  });
+
+  it('bylineTitle leaves out an expired proposal', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa`, at: new Date(NOW - 8 * 24 * HOUR).toISOString() });
+    expect((await ui.pageTitle(onPage)).title).toBe('Edit Guard');
+  });
+});
+
+describe('proposal lists on the space and all-spaces pages', () => {
+  it('lists the proposals of the space on pages the user can view, newest first', async () => {
+    fake.addPage(PAGE, 2);
+    fake.addPage(OTHER_PAGE, 2, { canView: false });
+    fake.addPage(THIRD_PAGE, 2, { canEdit: false });
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    await addProposal({ id: `${OTHER_PAGE}:2:bbbbbbbb`, pageId: OTHER_PAGE, reason: 'secret reason' });
+    await addProposal({ id: `${THIRD_PAGE}:2:cccccccc`, pageId: THIRD_PAGE, at: new Date(NOW - 2 * HOUR).toISOString() });
+    await addProposal({ id: `999:2:dddddddd`, pageId: '999', spaceId: OTHER_SPACE });
+    fake.addPage('999', 2);
+    const rows = await ui.spaceProposals({ spaceId: SPACE });
+    expect(rows.map((r) => [r.id, r.title, r.canDecide])).toEqual([
+      [`${PAGE}:2:aaaaaaaa`, `Page ${PAGE}`, true],
+      [`${THIRD_PAGE}:2:cccccccc`, `Page ${THIRD_PAGE}`, false],
+    ]);
+    expect(JSON.stringify(rows)).not.toMatch(/secret reason|bbbbbbbb/);
+    const all = await ui.allSpacesProposals({});
+    expect(all.rows.map((r) => [r.id, r.spaceKey])).toEqual([
+      [`${PAGE}:2:aaaaaaaa`, 'EG'],
+      [`999:2:dddddddd`, 'OPS'],
+      [`${THIRD_PAGE}:2:cccccccc`, 'EG'],
+    ]);
+  });
+
+  it('does not check edit rights for decided proposals', async () => {
+    fake.addPage(PAGE, 3);
+    const p = await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    await store.updateProposal(p.id, { status: 'declined', resolvedBy: 'acct-me', resolvedAt: new Date(NOW).toISOString() }, { expect: 'proposed' });
+    const rows = await ui.spaceProposals({ spaceId: SPACE });
+    expect(rows).toEqual([expect.objectContaining({ status: 'declined', resolvedBy: 'acct-me' })]);
+    expect(rows[0].canDecide).toBeUndefined();
+    expect(rows[0].excerpt).toBe('');
+    expect(fake.client.pageOperations).not.toHaveBeenCalled();
+  });
+
+  it('an action outside the caller scope answers not-found', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    expect(await ui.declineProposal({ proposalId: `${PAGE}:2:aaaaaaaa` }, { pageId: OTHER_PAGE }, ME)).toMatchObject({ status: 'not-found' });
+    expect(await ui.declineProposal({ proposalId: `${PAGE}:2:aaaaaaaa` }, { spaceId: OTHER_SPACE }, ME)).toMatchObject({ status: 'not-found' });
+    expect(await ui.declineProposal({ proposalId: 'nonsense' }, { allSpaces: true }, ME)).toMatchObject({ status: 'not-found' });
+    expect(await ui.declineProposal({ proposalId: `${PAGE}:2:aaaaaaaa` }, onSpace, ME)).toMatchObject({ status: 'declined' });
   });
 });

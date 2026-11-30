@@ -289,15 +289,46 @@ export async function pageTitleTaken(spaceId: string, title: string): Promise<bo
   return Array.isArray(results) && results.some((p) => p?.title === title);
 }
 
-/** Title and web link of a page as the invoking user sees it. Undefined when they cannot see it. */
-export async function viewPage(pageId: string): Promise<{ title: string; webui?: string } | undefined> {
+/**
+ * Title, web link and current version of a page as the invoking user sees it (v2 GET /pages/{id}, whose
+ * response carries `version.number`, docs/spikes.md S1 bodies). Undefined when they cannot see it. The
+ * version is left out when the response has none.
+ */
+export async function viewPage(
+  pageId: string,
+): Promise<{ title: string; webui?: string; version?: number } | undefined> {
   const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages/${pageId}`, {
     headers: { Accept: 'application/json' },
   });
   if (res.status === 403 || res.status === 404) return undefined;
   if (!res.ok) throw new ConfluenceError(`view check for page ${pageId} failed with HTTP ${res.status}`, res.status);
-  const p = (await res.json()) as { title?: string; _links?: { webui?: string } };
-  return { title: String(p.title ?? ''), webui: p._links?.webui };
+  const p = (await res.json()) as { title?: string; _links?: { webui?: string }; version?: { number?: unknown } };
+  const version = p.version?.number;
+  return {
+    title: String(p.title ?? ''),
+    webui: p._links?.webui,
+    ...(typeof version === 'number' && Number.isInteger(version) ? { version } : {}),
+  };
+}
+
+/** Longest name put in a version message. */
+const MAX_NAME_CHARS = 100;
+
+/**
+ * The calling user's display name (public name when there is none): v1 GET /wiki/rest/api/user/current,
+ * scope `read:confluence-user`, the call isSiteAdmin makes. Undefined when the response names no one; a
+ * failure throws. Used in the version message of an approved proposal.
+ */
+export async function currentUserName(): Promise<string | undefined> {
+  const res = await api.asUser().requestConfluence(route`/wiki/rest/api/user/current`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, 'current user');
+  const u = (await res.json()) as { displayName?: unknown; publicName?: unknown };
+  for (const n of [u?.displayName, u?.publicName]) {
+    if (typeof n === 'string' && n.trim() !== '') return n.trim().slice(0, MAX_NAME_CHARS);
+  }
+  return undefined;
 }
 
 /** Whether the invoking user can see the page. 403 and 404 both mean no; anything else is an error. */

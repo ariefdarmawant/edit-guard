@@ -1,8 +1,9 @@
 modules:
   trigger:
     # Edit Guard: score every page edit. Live-doc editor edits arrive as snapshotted:page, about 10 minutes
-    # late (docs/spikes.md S1). ignoreSelf is false on purpose: the app's own restores come back as
-    # events and are skipped by version message plus the write marker stored before each write.
+    # late (docs/spikes.md S1). ignoreSelf is false on purpose: the app's own restores and approved
+    # proposals come back as events and are skipped by version message plus the write marker stored
+    # before each write.
     - key: page-edits
       function: on-page-update
       events:
@@ -82,15 +83,14 @@ modules:
           title: Confirm destructive change
           type: boolean
           description: >-
-            Set to true only after a refusal, when removing that content is intended. This sends the change to
-            a person for review; where the space restores automatically, a change that empties the page is
-            put back until they keep it.
+            Set to true only after a refusal, when removing that content is intended. Nothing is written then:
+            Edit Guard keeps the change as a proposal until a person approves or declines it.
           required: false
         reason:
           title: Reason
           type: string
-          description: Why the destructive change is intended. Required with confirm_destructive; people
-            reviewing the edit read it.
+          description: Why the destructive change is intended. Required with confirm_destructive; the
+            person who approves or declines it reads it.
           required: false
     - key: append-to-page
       name: Append to page
@@ -132,9 +132,8 @@ modules:
           title: Confirm destructive change
           type: boolean
           description: >-
-            Set to true only after a refusal, when removing that content is intended. This sends the change to
-            a person for review; where the space restores automatically, a change that empties the page is
-            put back until they keep it.
+            Set to true only after a refusal, when removing that content is intended. Nothing is written then:
+            Edit Guard keeps the change as a proposal until a person approves or declines it.
           required: false
         reason:
           title: Reason
@@ -179,9 +178,8 @@ modules:
           title: Confirm destructive change
           type: boolean
           description: >-
-            Set to true only after a refusal, when removing that content is intended. This sends the change to
-            a person for review; where the space restores automatically, a change that empties the page is
-            put back until they keep it.
+            Set to true only after a refusal, when removing that content is intended. Nothing is written then:
+            Edit Guard keeps the change as a proposal until a person approves or declines it.
           required: false
         reason:
           title: Reason
@@ -194,8 +192,8 @@ modules:
       actionVerb: UPDATE
       description: >-
         Replace a whole page body. Prefer edit-section, append-to-page or replace-text. Read the page with
-        get-page first and pass baseVersion. A change that removes a lot is refused; confirm_destructive true
-        with a reason sends it to a person for review instead.
+        get-page first and pass baseVersion. A big removal is refused; confirm_destructive with a reason
+        makes it a proposal a person approves, not a write.
       inputs:
         pageId:
           title: Page id
@@ -216,23 +214,23 @@ modules:
           title: Confirm destructive change
           type: boolean
           description: >-
-            Set to true only after a refusal, when removing that content is intended. This sends the change to
-            a person for review; where the space restores automatically, a change that empties the page is
-            put back until they keep it.
+            Set to true only after a refusal, when removing that content is intended. Nothing is written then:
+            Edit Guard keeps the change as a proposal until a person approves or declines it.
           required: false
         reason:
           title: Reason
           type: string
-          description: Why the destructive change is intended. Required with confirm_destructive; people
-            reviewing the edit read it.
+          description: Why the destructive change is intended. Required with confirm_destructive; the
+            person who approves or declines it reads it.
           required: false
     - key: list-flagged-edits
       name: List flagged edits
       function: mcp-list-flagged-edits
       actionVerb: GET
       description: >-
-        List damaging edits Edit Guard flagged on pages you can view, newest first: page, version, what was
-        removed, status and any agent reason. Pass an incidentId to restore-page.
+        List flagged edits and agents' proposed changes on pages you can view, newest first. Edits: version,
+        what was removed, status; pass incidentId to restore-page. Proposals: proposalId, status (proposed,
+        approved, declined, stale, expired), versions.
       inputs:
         spaceId:
           title: Space
@@ -242,7 +240,7 @@ modules:
         limit:
           title: Limit
           type: integer
-          description: Optional. How many edits to return, 20 by default, at most 50.
+          description: Optional. How many edits, and how many proposals, to return, 20 by default, at most 50.
           required: false
     - key: restore-page
       name: Restore page
@@ -258,11 +256,12 @@ modules:
           description: The incidentId from list-flagged-edits, for example 4423681:12.
           required: true
   confluence:contentBylineItem:
-    # Risky edits on this page, with Restore, Keep the edit instead and Dismiss. The title is set by
-    # byline-properties from Edit Guard's records: "Edit Guard: 1 risky edit", "Restored automatically".
+    # Changes AI agents proposed on this page (Approve, Decline), and risky edits with Restore, Keep the edit
+    # instead and Dismiss. The title is set by byline-properties from Edit Guard's records: "Edit Guard: 1
+    # risky edit", "Edit Guard: 1 proposed change", "Restored automatically".
     - key: edit-guard-byline
       title: Edit Guard
-      tooltip: Risky edits Edit Guard recorded on this page.
+      tooltip: Risky edits and proposed changes Edit Guard recorded on this page.
       resource: byline
       render: native
       resolver:
@@ -349,8 +348,9 @@ permissions:
     # v2 POST /footer-comments: the page comment that mentions the editor after a restore or flag.
     - write:comment:confluence
     - read:space:confluence
-    # v1 GET /user/current?expand=operations: whether the user saving the site default is a Confluence
-    # admin (src/confluence/client.ts isSiteAdmin).
+    # v1 GET /user/current: whether the user saving the site default is a Confluence admin
+    # (src/confluence/client.ts isSiteAdmin), and the approving user's name in an approved proposal's
+    # version message (currentUserName).
     - read:confluence-user
     - storage:app
 app:

@@ -12,9 +12,10 @@ import ForgeReconciler, {
   xcss,
 } from '@forge/react';
 import type { SpaceSettings } from '../store/incidents';
-import type { ActionResult, ClearResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
+import type { ActionResult, ClearResult, DemoResult, ProposalRow, SaveResult, SettingsView, SpaceRow } from './resolvers';
 import { call, failed, ResultMessage } from './common';
 import { settingsSourceText } from './copy';
+import { ProposalList } from './proposal-card';
 import { ReviewTable, type ReviewList } from './review-table';
 import { LastChanged, SettingsForm } from './settings-form';
 
@@ -29,6 +30,7 @@ const panel = xcss({
 });
 
 const loadSpaceList = async (): Promise<ReviewList> => ({ rows: await call<SpaceRow[]>('spaceList', { limit: LIMIT }) });
+const loadProposals = (): Promise<ProposalRow[]> => call<ProposalRow[]>('spaceProposals', { limit: LIMIT });
 
 /** Where this space's settings come from, who last changed them, and "Use the site default". */
 function Source({ view, onCleared }: { view: SettingsView; onCleared: () => void }) {
@@ -166,6 +168,7 @@ function App() {
         </Text>
       </Stack>
       {result ? <ResultMessage result={result} /> : null}
+      <ProposalList load={loadProposals} showPage onResult={setResult} />
       <ReviewTable
         load={loadSpaceList}
         caption="Damaging edits, newest first"

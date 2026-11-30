@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
 import { AUTO_RESTORE_WINDOW_SECONDS } from '../guard/cap';
 import type { DamageReport } from '../score/damage';
+import { createKvsProposals, createMemoryProposals, type ProposalStore } from './proposals';
 
 export type IncidentStatus =
   | 'open'
@@ -23,6 +24,10 @@ export type Incident = {
   report: DamageReport;
   status: IncidentStatus;
   restoredVersion?: number;
+  /**
+   * An agent's stated reason. Only on records made before 6.3.0, when an agent's confirmed change was written
+   * and then put back; since then such a change is a proposal (src/store/proposals.ts) and is never written.
+   */
   agentReason?: string;
   /** Why the status is what it is, when that is not obvious (for example a restore that raced an edit). */
   note?: string;
@@ -64,21 +69,6 @@ export type SpaceSettings = {
 };
 
 /**
- * A destructive write an agent confirmed through `safe-update-page`, stored under the incident id it
- * will have (`${pageId}:${baseVersion + 1}`) before the write is sent. The trigger reads it to record
- * that version with the agent's reason and never auto-restore it, whether it runs before or after the
- * tool records the incident itself.
- */
-export type AgentIntent = {
-  reason: string;
-  /** The calling user, when the action context names one; the trigger then matches it to the editor. */
-  accountId?: string;
-  baseVersion: number;
-  report: DamageReport;
-  at: string;
-};
-
-/**
  * The built-in default, for a space with no settings of its own on a site with no saved site default: flag
  * only. A new install restores nothing until an admin turns auto-restore on (site page, space page, or the
  * demo pages button).
@@ -103,7 +93,8 @@ export type UpdateOptions = {
   expect?: IncidentStatus;
 };
 
-export interface IncidentStore {
+/** Incidents, settings, claims and markers, and the pending proposals of agents (ProposalStore). */
+export interface IncidentStore extends ProposalStore {
   /** Records a new incident. Returns false, leaving the stored one untouched, when the id already exists. */
   put(i: Incident): Promise<boolean>;
   get(id: string): Promise<Incident | undefined>;
@@ -162,15 +153,11 @@ export interface IncidentStore {
    * it only when no write of the holder can still land (see claimRestore).
    */
   releaseRestore(id: string): Promise<void>;
-  /** Stores an agent intent for INTENT_TTL_SECONDS, replacing any earlier one for the same id. */
-  putIntent(id: string, intent: AgentIntent): Promise<void>;
-  getIntent(id: string): Promise<AgentIntent | undefined>;
-  deleteIntent(id: string): Promise<void>;
   /**
-   * Marks a page write Edit Guard makes (restore, keep, undo) as the version it will be: page, version
+   * Marks a page write Edit Guard makes (restore, keep, undo, an approved proposal) as the version it will be: page, version
    * number, a hash of the exact message and who will author it. Stored before the write for
    * WRITE_MARKER_TTL_SECONDS (or `ttlSeconds`), replacing any marker for that version. The trigger skips
-   * a version carrying RESTORE_PREFIX only when all of these match (src/guard/markers.ts).
+   * a version carrying one of its own message prefixes only when all of these match (src/guard/markers.ts).
    */
   putWriteMarker(pageId: string, version: number, m: NewWriteMarker, ttlSeconds?: number): Promise<void>;
   /** The live marker of one version, if any. */
@@ -210,11 +197,6 @@ export type WriteMarker = {
 };
 
 export const CLAIM_TTL_SECONDS = 120;
-/**
- * How long an agent intent waits for its version. API writes fire their event within seconds; the
- * margin covers delayed delivery (live-doc snapshots arrive about 10 minutes late, docs/spikes.md S1).
- */
-export const INTENT_TTL_SECONDS = 1800;
 /** Incidents and their index keys expire this long after the incident time: they hold removed text. */
 export const INCIDENT_TTL_SECONDS = 90 * 86_400;
 /** How long a write marker waits for its version's event (seconds after the write, more for redelivery). */
@@ -333,7 +315,6 @@ export function createMemoryStore(): IncidentStore {
   const settings = new Map<string, SpaceSettings>();
   let siteSettings: SpaceSettings | undefined;
   const claims = new Map<string, number>();
-  const intents = new Map<string, { intent: AgentIntent; until: number }>();
   const markers = new Map<string, WriteMarker>();
   const notifyClaims = new Map<string, number>();
   const autoRestores = new Map<string, { pageId: string; at: number }>();
@@ -353,6 +334,7 @@ export function createMemoryStore(): IncidentStore {
       .slice(from, from + limit)
       .map((i) => structuredClone(i));
   return {
+    ...createMemoryProposals(),
     async put(i) {
       epochOf(i);
       if (find(i.id)) return false;
@@ -425,16 +407,6 @@ export function createMemoryStore(): IncidentStore {
     async releaseRestore(id) {
       claims.delete(id);
     },
-    async putIntent(id, intent) {
-      intents.set(id, { intent: structuredClone(intent), until: Date.now() + INTENT_TTL_SECONDS * 1000 });
-    },
-    async getIntent(id) {
-      const e = intents.get(id);
-      return e && e.until > Date.now() ? structuredClone(e.intent) : undefined;
-    },
-    async deleteIntent(id) {
-      intents.delete(id);
-    },
     async putWriteMarker(pageId, version, m, ttlSeconds = WRITE_MARKER_TTL_SECONDS) {
       markers.set(`${pageId}:${version}`, toMarker(m, ttlSeconds));
     },
@@ -486,7 +458,7 @@ export function createMemoryStore(): IncidentStore {
  *                                                  every space key starts with settings:)
  *   restore-claim:<pageId>:<version>               restore claim, FAIL_IF_EXISTS with a TTL; deleted by
  *                                                  its holder when done (see claimRestore)
- *   agent-intent:<pageId>:<version>                AgentIntent with a TTL (see AgentIntent)
+ *   proposal:..., proposal-body:..., proposal-*:   pending proposals, see src/store/proposals.ts
  *   write-marker:<pageId>:<version>                WriteMarker of a write Edit Guard makes, 10 min TTL
  *                                                  (1 h once the trigger matched it)
  *   app-account                                    the app's own account id
@@ -524,7 +496,6 @@ const incKey = (id: string) => `inc:${id}`;
 const settingsKey = (spaceId: string) => `settings:${spaceId}`;
 const SITE_SETTINGS_KEY = 'site-settings';
 const claimKey = (id: string) => `restore-claim:${id}`;
-const intentKey = (id: string) => `agent-intent:${id}`;
 const markerKey = (pageId: string, version: number) => `write-marker:${pageId}:${version}`;
 const APP_ACCOUNT_KEY = 'app-account';
 const notifyKey = (id: string) => `notified:${id}`;
@@ -599,6 +570,7 @@ export function createKvsStore(): IncidentStore {
     return { incidents: found.filter((i): i is Incident => i !== undefined).sort(newestFirst), cursor };
   }
   return {
+    ...createKvsProposals(),
     async put(i) {
       let stored = i;
       try {
@@ -668,13 +640,6 @@ export function createKvsStore(): IncidentStore {
     },
     async releaseRestore(id) {
       await kvs.delete(claimKey(id));
-    },
-    async putIntent(id, intent) {
-      await kvs.set(intentKey(id), intent, { ttl: { value: INTENT_TTL_SECONDS, unit: 'SECONDS' } });
-    },
-    getIntent: (id) => kvs.get<AgentIntent>(intentKey(id)),
-    async deleteIntent(id) {
-      await kvs.delete(intentKey(id));
     },
     async putWriteMarker(pageId, version, m, ttlSeconds = WRITE_MARKER_TTL_SECONDS) {
       await kvs.set(markerKey(pageId, version), toMarker(m, ttlSeconds), { ttl: seconds(ttlSeconds) });

@@ -1,4 +1,7 @@
-/* Byline panel on every page: risky edits on this page, and Restore / Keep the edit instead / Dismiss. */
+/*
+ * Byline panel on every page: changes AI agents proposed (Approve / Decline), risky edits on this page, and
+ * Restore / Keep the edit instead / Dismiss.
+ */
 import React, { useCallback, useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box,
@@ -19,6 +22,7 @@ import { router } from '@forge/bridge';
 import type { Incident } from '../store/incidents';
 import type { ActionResult, PageStatus } from './resolvers';
 import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
+import { ProposalCard, ProposalOutcome, useProposalActions } from './proposal-card';
 import {
   AGENT_HELD_TEXT,
   agentReasonText,
@@ -203,6 +207,8 @@ function App() {
     void load();
   }, [load]);
 
+  const proposals = useProposalActions(setResult, load);
+
   const act = async (id: string, action: Action) => {
     setBusy({ id, action });
     setResult(undefined);
@@ -226,8 +232,13 @@ function App() {
   }
   if (!status) return <Spinner label="Loading" />;
 
-  const pageChanged = result?.status === 'restored' || result?.status === 'kept';
-  const nothing = !status.open.length && !status.lastAuto && !status.recent?.length;
+  const pageChanged = result?.status === 'restored' || result?.status === 'kept' || result?.status === 'approved';
+  const nothing =
+    !status.open.length &&
+    !status.lastAuto &&
+    !status.recent?.length &&
+    !status.proposals?.length &&
+    !status.recentProposals?.length;
   return (
     <Stack space="space.200">
       {result ? <ResultMessage result={result} /> : null}
@@ -236,19 +247,25 @@ function App() {
           Reload page
         </Button>
       ) : null}
+      {status.proposals?.map((r) => (
+        <ProposalCard key={r.id} r={r} busy={proposals.busy} act={proposals.act} />
+      ))}
       {status.lastAuto ? <AutoCard i={status.lastAuto} busy={busy} act={act} /> : null}
       {status.open.map((i) => (
         <OpenCard key={i.id} i={i} busy={busy} act={act} />
       ))}
-      {status.recent?.length ? (
+      {status.recent?.length || status.recentProposals?.length ? (
         <Stack space="space.100">
           <Heading size="xxsmall">Recent decisions</Heading>
-          {status.recent.map((i) => (
+          {status.recentProposals?.map((r) => (
+            <ProposalOutcome key={r.id} r={r} />
+          ))}
+          {status.recent?.map((i) => (
             <Decided key={i.id} i={i} />
           ))}
         </Stack>
       ) : null}
-      {nothing && !result ? <Text>No risky edits recorded on this page.</Text> : null}
+      {nothing && !result ? <Text>No risky edits or proposed changes recorded on this page.</Text> : null}
     </Stack>
   );
 }

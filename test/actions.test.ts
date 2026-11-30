@@ -11,8 +11,9 @@ vi.mock('@forge/kvs', async (importOriginal) => ({
 import { Conflict, ConfluenceError, NotFound, NotPermitted, type PageVersion } from '../src/confluence/client';
 import { onPageUpdate } from '../src/guard/on-update';
 import { RESTORE_PREFIX } from '../src/guard/restore';
+import { lossSummary } from '../src/score/summary';
+import { createUiHandlers } from '../src/ui/resolvers';
 import {
-  AGENT_CONFIRMED_MESSAGE,
   AGENT_EDIT_MESSAGE,
   createMcpActions,
   MAX_STORAGE_CHARS,
@@ -42,6 +43,8 @@ type FakePage = { title: string; spaceId: string; versions: Version[]; canView: 
 function fakeConfluence() {
   const pages = new Map<string, FakePage>();
   const hooks = { afterWrite: undefined as undefined | ((pageId: string, version: number) => Promise<void>) };
+  /** Who writes through updatePage: the agent's user, or a person approving a proposal. */
+  const state = { actor: USER };
   const page = (id: string) => {
     const p = pages.get(id);
     if (!p) throw new NotFound(`page ${id}`);
@@ -64,11 +67,11 @@ function fakeConfluence() {
         if (!p.canView || !p.canEdit) throw new NotPermitted(`update page ${id}`);
         if (baseVersion !== p.versions.length) throw new Conflict(`update page ${id}`);
         p.title = title;
-        p.versions.push({ storage, message, authorId: USER });
+        p.versions.push({ storage, message, authorId: state.actor });
         const newVersion = p.versions.length;
         // The response names the version this write created, whatever the hook (a trigger) adds after it.
         await hooks.afterWrite?.(id, newVersion);
-        return { newVersion, authorId: USER };
+        return { newVersion, authorId: state.actor };
       },
     ),
     restoreVersion: vi.fn(async (id: string, n: number, message: string, as: 'app' | 'user') => {
@@ -78,9 +81,17 @@ function fakeConfluence() {
       return { newVersion: p.versions.length };
     }),
     viewPage: vi.fn(async (id: string) =>
-      pages.get(id)?.canView ? { title: page(id).title, webui: `/spaces/EG/pages/${id}` } : undefined,
+      pages.get(id)?.canView
+        ? { title: page(id).title, webui: `/spaces/EG/pages/${id}`, version: page(id).versions.length }
+        : undefined,
     ),
-    pageOperations: vi.fn(async (_id: string) => []),
+    pageOperations: vi.fn(async (id: string) => {
+      const p = pages.get(id);
+      if (!p?.canView) return [];
+      const ops = [{ operation: 'read', targetType: 'page' }];
+      return p.canEdit ? [...ops, { operation: 'update', targetType: 'page' }] : ops;
+    }),
+    currentUserName: vi.fn(async (): Promise<string | undefined> => 'Agent User'),
     spaceOperations: vi.fn(async (_id: string) => []),
     spaceIdByKey: vi.fn(async (key: string) => (key === 'EGSPIKE' ? SPACE : undefined)),
     spacesById: vi.fn(async (_ids: string[]) => new Map<string, { key: string; name: string }>()),
@@ -107,7 +118,7 @@ function fakeConfluence() {
       canEdit: true,
       ...over,
     });
-  return { client, pages, page, addPage, hooks };
+  return { client, pages, page, addPage, hooks, state };
 }
 
 let store: IncidentStore;
@@ -198,7 +209,6 @@ describe('safe_update_page', () => {
     expect([id, storage, base, as, title]).toEqual([PAGE, typo.after, 1, 'user', `Page ${PAGE}`]);
     expect(message.startsWith(RESTORE_PREFIX)).toBe(false);
     expect(await incidents()).toEqual([]);
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
   });
 
   it('refuses a wipe without confirmation, saying what would be lost and how to confirm', async () => {
@@ -215,19 +225,11 @@ describe('safe_update_page', () => {
     expect(r.excerpt.length).toBeGreaterThan(0);
     expect(r.hint).toContain('confirm_destructive');
     expect(r.hint).toContain('reason');
-    // Confirming sends the change to a person; it is not a way past the check (C1).
-    expect(r.hint).toMatch(/sends the change to a person for review/);
-    expect(r.hint).toMatch(/puts the page back until a person keeps your change/);
+    // Confirming stores the change for a person; it is not a way past the check (P1).
+    expect(r.hint).toMatch(/Nothing is written then: Edit Guard keeps your change for a person to approve or decline/);
+    expect(r.hint).not.toMatch(/puts the page back/);
     expect(fake.client.updatePage).not.toHaveBeenCalled();
     expect(fake.page(PAGE).versions).toHaveLength(1);
-  });
-
-  it('does not promise a restore in the hint when the space has auto-restore off', async () => {
-    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
-    fake.addPage(PAGE, [emptied.before]);
-    const out = await actions.safe_update_page({ pageId: PAGE, storage: emptied.after, baseVersion: 1 }, caller);
-    expect((out as { hint: string }).hint).toMatch(/sends the change to a person for review/);
-    expect((out as { hint: string }).hint).not.toMatch(/puts the page back/);
   });
 
   it('still refuses when confirm_destructive is true but the reason is empty or blank', async () => {
@@ -241,128 +243,7 @@ describe('safe_update_page', () => {
       expect((out as { hint: string }).hint).toContain('reason');
     }
     expect(fake.client.updatePage).not.toHaveBeenCalled();
-  });
-
-  it('writes a confirmed wipe, records it with the agent reason, intent first, and says it is held for review', async () => {
-    fake.addPage(PAGE, [emptied.before]);
-    let intentAtWrite: unknown;
-    fake.client.updatePage.mockImplementationOnce(async (id, storage, base, message, _as, title) => {
-      intentAtWrite = await store.getIntent(`${PAGE}:2`);
-      fake.page(id).title = title;
-      fake.page(id).versions.push({ storage, message, authorId: USER });
-      return { newVersion: base + 1, authorId: USER };
-    });
-    const out = await actions.safe_update_page(
-      {
-        pageId: PAGE,
-        storage: emptied.after,
-        baseVersion: 1,
-        confirm_destructive: true,
-        reason: '  Archiving: content moved to the new runbook  ',
-      },
-      caller,
-    );
-    expect(out).toEqual({
-      status: 'held-for-review',
-      version: 2,
-      message:
-        'Written as version 2, but Edit Guard puts the page back until a person keeps your change. Your reason is shown to them.',
-    });
-    expect(intentAtWrite).toMatchObject({ reason: 'Archiving: content moved to the new runbook', accountId: USER, baseVersion: 1 });
-    const [i, ...rest] = await incidents();
-    expect(rest).toEqual([]);
-    expect(i).toMatchObject({
-      id: `${PAGE}:2`,
-      pageId: PAGE,
-      spaceId: SPACE,
-      version: 2,
-      prevVersion: 1,
-      editorId: USER,
-      status: 'open',
-      agentReason: 'Archiving: content moved to the new runbook',
-      at: new Date(NOW).toISOString(),
-    });
-    expect(i.report.level).toBe('wipe');
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
-  });
-
-  it('says so when the trigger restored the write before the tool recorded it', async () => {
-    fake.addPage(PAGE, [emptied.before]);
-    // The trigger saw no intent (for example it expired), recorded the wipe and restored it as v3.
-    fake.hooks.afterWrite = async () => {
-      await store.put(incident({ version: 2, report: { ...report, level: 'wipe' }, status: 'auto-restored', restoredVersion: 3 }));
-    };
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
-      caller,
-    );
-    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
-    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', agentReason: 'Archiving' });
-  });
-
-  it('says held for review when the trigger recorded the wipe without the reason and has not finished', async () => {
-    fake.addPage(PAGE, [emptied.before]);
-    fake.hooks.afterWrite = async () => {
-      await store.put(incident({ version: 2, report: { ...report, level: 'wipe' }, status: 'open' }));
-    };
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
-      caller,
-    );
-    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
-    expect(await store.get(`${PAGE}:2`)).toMatchObject({ agentReason: 'Archiving' });
-  });
-
-  it('writes a confirmed wipe and says a person reviews it when the space has auto-restore off', async () => {
-    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
-    fake.addPage(PAGE, [emptied.before]);
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
-      caller,
-    );
-    expect(out).toEqual({
-      status: 'written',
-      version: 2,
-      message: 'Written as version 2. Edit Guard recorded it for a person to review, with your reason.',
-    });
-    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: 'Archiving' });
-  });
-
-  it('holds a confirmed wipe even when the page has reached the restore cap (fix round 1 ruling)', async () => {
-    for (const v of [3, 5, 7]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
-    fake.addPage(PAGE, [emptied.before]);
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
-      caller,
-    );
-    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
-  });
-
-  it('moves the intent and records the incident under the version Confluence actually wrote', async () => {
-    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
-    fake.addPage(PAGE, [emptied.before]);
-    let intents: unknown[] = [];
-    fake.client.updatePage.mockImplementationOnce(async (id, storage, _base, message) => {
-      fake.page(id).versions.push({ storage: '<p>someone</p>', message: '', authorId: 'acct-human' });
-      fake.page(id).versions.push({ storage, message, authorId: USER });
-      return { newVersion: 3, authorId: USER };
-    });
-    const putIntent = vi.spyOn(store, 'putIntent');
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
-      caller,
-    );
-    intents = putIntent.mock.calls.map((c) => c[0]);
-    expect(out).toEqual({
-      status: 'written-over-newer-edit',
-      version: 3,
-      expectedVersion: 2,
-      message: expect.stringMatching(/version 3.+get-page/),
-    });
-    expect(intents).toEqual([`${PAGE}:2`, `${PAGE}:3`]);
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
-    expect((await incidents()).map((i) => [i.id, i.prevVersion, i.agentReason])).toEqual([[`${PAGE}:3`, 2, 'Archiving']]);
-    expect(allLogs()).toContain('"unexpected-version"');
+    expect(await store.proposalsForPage(PAGE)).toEqual([]);
   });
 
   it('caps a long reason', async () => {
@@ -371,138 +252,411 @@ describe('safe_update_page', () => {
       { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'r'.repeat(2000) },
       caller,
     );
-    expect((await incidents())[0].agentReason).toHaveLength(500);
+    expect((await store.proposalsForPage(PAGE))[0].reason).toHaveLength(500);
   });
+});
 
-  describe('a confirmed wipe and the trigger (either order: held for review, one restore, one comment) (C1)', () => {
-    const confirmed = {
-      pageId: PAGE,
-      storage: emptied.after,
-      baseVersion: 1,
-      confirm_destructive: true,
-      reason: 'Archiving',
-    };
-    const event = (version: number) => ({
-      eventType: 'avi:confluence:updated:page',
-      eventCreatedDate: new Date(NOW + 2000).toISOString(),
-      content: {
-        id: PAGE,
-        space: { id: Number(SPACE) },
-        version: { number: version, by: { accountId: USER } },
+/* ---- Pending proposals (P1 to P4): the agent proposes, nothing is written, a person decides ---- */
+
+const PROPOSED_MESSAGE =
+  'Not written. Your change is waiting for a person to approve it in Edit Guard on this page. Your reason is shown to them.';
+const APPROVER = 'acct-approver';
+const DAY = 86_400_000;
+
+describe('proposals', () => {
+  let ui: ReturnType<typeof createUiHandlers>;
+  const confirmed = (storage = emptied.after, baseVersion = 1, reason = 'Archiving: moved to the new runbook') => ({
+    pageId: PAGE,
+    storage,
+    baseVersion,
+    confirm_destructive: true,
+    reason,
+  });
+  const propose = async (input = confirmed()) => {
+    const out = await actions.safe_update_page(input, caller);
+    expect(out).toMatchObject({ status: 'proposed' });
+    return (out as { proposalId: string }).proposalId;
+  };
+  const triggerEvent = (version: number, by: string) =>
+    onPageUpdate(
+      {
+        eventType: 'avi:confluence:updated:page',
+        eventCreatedDate: new Date(NOW + version * 1000).toISOString(),
+        content: { id: PAGE, space: { id: Number(SPACE) }, version: { number: version, by: { accountId: by } } },
       },
-    });
-    const trigger = async (version: number) => {
-      await onPageUpdate(event(version), { client: fake.client, store, sleep: async () => {} });
-    };
-    beforeEach(() => fake.addPage(PAGE, [emptied.before]));
+      { client: fake.client, store, sleep: async () => {} },
+    );
+  const comments = () => fake.client.createFooterComment.mock.calls.map(([, body]) => String(body));
+  const commentUpdates = () => fake.client.updateFooterComment.mock.calls.map(([, body]) => String(body));
+  const approver = { accountId: APPROVER };
 
-    it('trigger runs while the tool is still writing', async () => {
-      fake.hooks.afterWrite = async (_id, version) => trigger(version);
-      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'held-for-review', version: 2 });
-      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
-      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-        [`${PAGE}:2`, 'auto-restored', 'Archiving'],
-      ]);
-      expect(fake.page(PAGE).versions.map((v) => v.storage)).toEqual([emptied.before, emptied.after, emptied.before]);
-      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
-    });
-
-    it('trigger runs after the tool recorded the incident', async () => {
-      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'held-for-review', version: 2 });
-      await trigger(2);
-      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
-      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-        [`${PAGE}:2`, 'auto-restored', 'Archiving'],
-      ]);
-      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
-    });
-
-    it('a flag-level confirmed write stays, open with the reason, and the trigger comments once', async () => {
-      await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
-      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'written', version: 2 });
-      await trigger(2);
-      await trigger(2);
-      expect(fake.client.restoreVersion).not.toHaveBeenCalled();
-      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
-      expect((await incidents()).map((i) => [i.status, i.agentReason])).toEqual([['open', 'Archiving']]);
-    });
-
-    it('an ordinary wipe by a person on the same page is still restored', async () => {
-      fake.addPage(PAGE, [emptied.before, emptied.after]);
-      const humanEvent = event(2);
-      humanEvent.content.version.by.accountId = 'acct-human';
-      await onPageUpdate(humanEvent, { client: fake.client, store, sleep: async () => {} });
-      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
-    });
+  beforeEach(() => {
+    ui = createUiHandlers({ client: fake.client, store, now: () => NOW, sleep: async () => {} });
+    fake.addPage(PAGE, [emptied.before]);
   });
 
-  describe("an agent's confirmed change is never lowered, and one waits at a time (fix round 1 ruling)", () => {
-    const runbook = fixture('ninety-five-percent-removed', 'before');
-    const trigger = (version: number) =>
-      onPageUpdate(
-        {
-          eventType: 'avi:confluence:updated:page',
-          eventCreatedDate: new Date(NOW + version * 1000).toISOString(),
-          content: { id: PAGE, space: { id: Number(SPACE) }, version: { number: version, by: { accountId: USER } } },
-        },
-        { client: fake.client, store, sleep: async () => {} },
-      );
-    const confirmed = (storage: string, baseVersion: number) => ({
-      pageId: PAGE,
-      storage,
-      baseVersion,
-      confirm_destructive: true,
-      reason: 'Tidying up',
+  describe('P1: a confirmed destructive change is stored, not written', () => {
+    it.each([true, false])('stores it and writes nothing (auto-restore %s)', async (autoRestore) => {
+      await store.setSettings(SPACE, { autoRestore, sensitivity: 'normal', comments: 'auto-restores' });
+      const out = await actions.safe_update_page(confirmed(), caller);
+      expect(out).toEqual({ status: 'proposed', proposalId: expect.stringMatching(new RegExp(`^${PAGE}:1:[0-9a-f]{8}$`)), message: PROPOSED_MESSAGE });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect(fake.page(PAGE).versions).toHaveLength(1);
+      expect(await incidents()).toEqual([]);
+      const [p, ...rest] = await store.proposalsForPage(PAGE);
+      expect(rest).toEqual([]);
+      expect(p).toMatchObject({
+        id: (out as { proposalId: string }).proposalId,
+        pageId: PAGE,
+        spaceId: SPACE,
+        baseVersion: 1,
+        reason: 'Archiving: moved to the new runbook',
+        accountId: USER,
+        at: new Date(NOW).toISOString(),
+        status: 'proposed',
+        tool: 'safe-update-page',
+      });
+      expect(p.report.level).toBe('wipe');
+      expect(p.report.excerpt.length).toBeGreaterThan(0);
+      expect(await store.getProposalBody(p)).toBe(emptied.after);
     });
 
-    it.each([
-      ['a short note', '<p>Retired, ask the payments team.</p>'],
-      ['one bare macro that shows content from elsewhere', '<ac:structured-macro ac:name="children" />'],
-    ])('holds a confirmed wipe that leaves %s, and the trigger puts the page back', async (_name, after) => {
+    it("keeps the proposed body's outline, at most 10 section titles", async () => {
+      const sections = Array.from({ length: 12 }, (_, k) => `<h2>Part ${k + 1}</h2><p>x</p>`).join('');
+      await propose(confirmed(sections));
+      const [p] = await store.proposalsForPage(PAGE);
+      expect(p.keeps).toEqual(Array.from({ length: 10 }, (_, k) => `Part ${k + 1}`));
+      expect(p.keepsTotal).toBe(12);
+    });
+
+    it('works the same from edit-section and replace-text', async () => {
       fake.addPage(PAGE, [runbook]);
-      expect(await actions.safe_update_page(confirmed(after, 1), caller)).toMatchObject({ status: 'held-for-review', version: 2 });
-      await trigger(2);
-      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
-      expect(fake.page(PAGE).versions.at(-1)?.storage).toBe(runbook);
+      const section = await actions.edit_section(
+        { pageId: PAGE, baseVersion: 1, heading: 'Payments incident runbook', storage: '<p>Moved.</p>', confirm_destructive: true, reason: 'Moved' },
+        caller,
+      );
+      expect(section).toEqual({ status: 'proposed', proposalId: expect.any(String), message: PROPOSED_MESSAGE });
+      expect((await store.proposalsForPage(PAGE))[0].tool).toBe('edit-section');
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
     });
 
-    it('4 confirmed wipes within an hour: the first is held, the next three wait for a person and write nothing', async () => {
-      fake.addPage(PAGE, [emptied.before]);
-      expect(await actions.safe_update_page(confirmed(emptied.after, 1), caller)).toMatchObject({ status: 'held-for-review' });
-      await trigger(2); // put back as v3
+    it('refuses a second confirmed change while one is pending, and writes nothing', async () => {
+      await propose();
       for (let k = 0; k < 3; k++) {
-        const out = await actions.safe_update_page(confirmed(emptied.after, 3), caller);
-        expect(out).toEqual({
+        expect(await actions.safe_update_page(confirmed('<p>Other</p>'), caller)).toEqual({
           status: 'review-pending',
           message:
             "An agent's change to this page is already waiting for a person to decide, so nothing was written. " +
             'Ask them to review it in Edit Guard on this page.',
         });
       }
-      expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
-      expect(fake.page(PAGE).versions.at(-1)?.storage).toBe(emptied.before);
+      expect(await store.proposalsForPage(PAGE)).toHaveLength(1);
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
     });
 
-    it('waits on an open agent change too (auto-restore off), and only for confirmed writes', async () => {
-      await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
-      fake.addPage(PAGE, [emptied.before]);
-      expect(await actions.safe_update_page(confirmed(emptied.after, 1), caller)).toMatchObject({ status: 'written' });
-      fake.page(PAGE).versions.push({ storage: emptied.before, message: '', authorId: 'acct-human' }); // v3 by hand
-      expect(await actions.safe_update_page(confirmed(emptied.after, 3), caller)).toMatchObject({ status: 'review-pending' });
-      // An ordinary edit is not held up, and an unconfirmed destructive one is refused as usual.
+    it('lets an ordinary edit through while a proposal is pending; that proposal then reads as stale', async () => {
+      const id = await propose();
       const added = emptied.before + '<p>One more line.</p>';
-      expect(await actions.safe_update_page({ pageId: PAGE, storage: added, baseVersion: 3 }, caller)).toMatchObject({ status: 'written' });
-      expect(await actions.safe_update_page({ pageId: PAGE, storage: emptied.after, baseVersion: 4 }, caller)).toMatchObject({ status: 'refused' });
+      expect(await actions.safe_update_page({ pageId: PAGE, storage: added, baseVersion: 1 }, caller)).toEqual({ status: 'written', version: 2 });
+      const listed = (await actions.list_flagged_edits({})) as { proposals: Array<{ proposalId: string; status: string }> };
+      expect(listed.proposals).toEqual([expect.objectContaining({ proposalId: id, status: 'stale' })]);
     });
 
-    it('lets a new confirmed change through once a person decided, or a restored one is a day old', async () => {
-      fake.addPage(PAGE, [emptied.before, emptied.after, emptied.before]);
-      await store.put(incident({ version: 2, agentReason: 'x', status: 'dismissed' }));
-      await store.put(incident({ version: 1 + 1000, agentReason: 'y', status: 'kept' }));
-      await store.put(incident({ version: 3000, agentReason: 'z', status: 'auto-restored', at: new Date(NOW - 25 * 3_600_000).toISOString() }));
-      expect(await actions.safe_update_page(confirmed(emptied.after, 3), caller)).toMatchObject({ status: 'held-for-review' });
+    it('a pending proposal the page moved past no longer blocks a new one, and is marked stale with its comment updated', async () => {
+      const old = await propose();
+      fake.page(PAGE).versions.push({ storage: emptied.before + '<p>more</p>', message: '', authorId: 'acct-human' }); // v2
+      const fresh = await propose(confirmed(emptied.after, 2));
+      expect(fresh).not.toBe(old);
+      expect((await store.getProposal(old))?.status).toBe('stale');
+      expect(commentUpdates().at(-1)).toMatch(/<p>Update: could not be applied because the page changed\.<\/p>$/);
+    });
+
+    it('proposals expire after 7 days: shown as expired, and they stop blocking new ones', async () => {
+      const old = new Date(NOW - 7 * DAY - 1000).toISOString();
+      const p = await store.putProposal(
+        { id: `${PAGE}:1:00000001`, pageId: PAGE, spaceId: SPACE, baseVersion: 1, report: { ...report, level: 'wipe' }, reason: 'old', accountId: USER, at: old, tool: 'safe-update-page', keeps: [], keepsTotal: 0, status: 'proposed' },
+        emptied.after,
+      );
+      await store.takeProposalSlot(PAGE, p.id);
+      const listed = (await actions.list_flagged_edits({})) as { proposals: Array<{ status: string }> };
+      expect(listed.proposals.map((x) => x.status)).toEqual(['expired']);
+      expect(await ui.approveProposal({ proposalId: p.id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-allowed', message: expect.stringMatching(/expired/) });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      await propose();
+      expect((await store.getProposal(p.id))?.status).toBe('expired');
+    });
+
+    it('answers not-permitted, and stores nothing, when the user cannot edit the page', async () => {
+      fake.addPage(PAGE, [emptied.before], { canEdit: false });
+      expect(await actions.safe_update_page(confirmed(), caller)).toMatchObject({ status: 'not-permitted' });
+      expect(await store.proposalsForPage(PAGE)).toEqual([]);
+      expect(await store.pendingProposalId(PAGE)).toBeUndefined();
+      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('stores nothing and gives the slot back when the proposal cannot be stored', async () => {
+      vi.spyOn(store, 'putProposal').mockRejectedValueOnce(new Error('kvs down'));
+      expect(await actions.safe_update_page(confirmed(), caller)).toMatchObject({ status: 'error' });
+      expect(await store.pendingProposalId(PAGE)).toBeUndefined();
+      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
+      await propose();
+    });
+
+    it('logs ids and outcomes only: no body, excerpt or reason', async () => {
+      await propose(confirmed(emptied.after, 1, 'Archiving runbook'));
+      const text = allLogs();
+      expect(text).toContain('"proposed"');
+      expect(text).not.toMatch(/Archiving runbook/);
+      expect(text).not.toContain((await store.proposalsForPage(PAGE))[0].report.excerpt);
     });
   });
+
+  describe('P3: the page comment', () => {
+    it('mentions the person who ran the agent, says nothing changed, and quotes no page text or reason', async () => {
+      await propose();
+      const [c, ...more] = comments();
+      expect(more).toEqual([]);
+      expect(c).toBe(
+        `<p>An AI agent working for <ac:link><ri:user ri:account-id="${USER}" /></ac:link> proposes a change to this page ` +
+          `that would remove ${lossSummary((await store.proposalsForPage(PAGE))[0].report)}. Nothing has been changed. ` +
+          'Approve or decline it from Edit Guard on this page.</p>',
+      );
+      expect(c).not.toMatch(/Archiving/);
+      expect(fake.client.createFooterComment.mock.calls[0][2]).toBe('app');
+    });
+
+    it.each(['auto-restores', 'all'] as const)('is posted when comments are %s, and never when they are off', async (comments) => {
+      await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments });
+      await propose();
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+      await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'normal', comments: 'off' });
+      fake.addPage('9001', [emptied.before]);
+      await actions.safe_update_page({ ...confirmed(), pageId: '9001' }, caller);
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+    });
+
+    it('a failed comment does not fail the proposal', async () => {
+      fake.client.createFooterComment.mockRejectedValueOnce(new ConfluenceError('boom', 500));
+      await propose();
+    });
+  });
+
+  describe('P2: Approve', () => {
+    it('writes the stored body as the approving user at the base version, with a message and a write marker', async () => {
+      fake.state.actor = APPROVER;
+      fake.client.currentUserName.mockResolvedValueOnce('Dana Reyes');
+      const id = await propose();
+      const out = await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver);
+      expect(out).toEqual({ status: 'approved', message: "Applied the agent's change as version 2. Reload the page to see it." });
+      const [pageId, body, base, message, as, title] = fake.client.updatePage.mock.calls[0];
+      expect([pageId, body, base, as, title]).toEqual([PAGE, emptied.after, 1, 'user', `Page ${PAGE}`]);
+      expect(message).toBe("Applied an AI agent's change, approved by Dana Reyes through Edit Guard");
+      expect(await store.getWriteMarker(PAGE, 2)).toMatchObject({ writer: 'user', accountId: APPROVER });
+      expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER, resolvedAt: expect.any(String) });
+      expect(await store.getProposalBody((await store.getProposal(id))!)).toBeUndefined();
+      expect(await store.pendingProposalId(PAGE)).toBeUndefined();
+      expect(commentUpdates()).toEqual([expect.stringMatching(new RegExp(`<p>Update: approved by <ac:link><ri:user ri:account-id="${APPROVER}" /></ac:link>, now version 2\\.</p>$`))]);
+    });
+
+    it('names no one in the version message when the name lookup fails', async () => {
+      fake.client.currentUserName.mockRejectedValueOnce(new ConfluenceError('boom', 500));
+      const id = await propose();
+      await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, { accountId: USER });
+      expect(fake.client.updatePage.mock.calls[0][3]).toBe("Applied an AI agent's change through Edit Guard, approved by the author of this version");
+    });
+
+    it.each(['during the write', 'after the write'])(
+      'the approved write is not scored or restored by the trigger, event %s (auto-restore on)',
+      async (when) => {
+        fake.state.actor = APPROVER;
+        const id = await propose();
+        if (when === 'during the write') fake.hooks.afterWrite = async (_id, version) => void (await triggerEvent(version, APPROVER));
+        expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
+        if (when === 'after the write') await triggerEvent(2, APPROVER);
+        expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+        expect(await incidents()).toEqual([]);
+        expect(fake.page(PAGE).versions.at(-1)?.storage).toBe(emptied.after);
+        expect(allLogs()).toContain('"own-restore"');
+      },
+    );
+
+    it('a version that only copies the message, by someone else, is still scored and restored', async () => {
+      const id = await propose();
+      fake.state.actor = APPROVER;
+      await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver);
+      const message = fake.page(PAGE).versions[1].message;
+      fake.page(PAGE).versions.push({ storage: emptied.before, message: '', authorId: 'acct-human' }); // v3
+      fake.page(PAGE).versions.push({ storage: emptied.after, message, authorId: 'acct-attacker' }); // v4
+      await triggerEvent(4, 'acct-attacker');
+      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
+    });
+
+    it('is refused as stale after a newer version, writes nothing, and updates the comment', async () => {
+      const id = await propose();
+      fake.page(PAGE).versions.push({ storage: emptied.before + '<p>later</p>', message: '', authorId: 'acct-human' });
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toEqual({
+        status: 'changed-since',
+        message: 'The page changed after the agent proposed this, so it cannot be applied. Ask the agent to read the page again.',
+      });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect(await store.getProposal(id)).toMatchObject({ status: 'stale' });
+      expect(await store.pendingProposalId(PAGE)).toBeUndefined();
+      expect(commentUpdates()).toEqual([expect.stringMatching(/<p>Update: could not be applied because the page changed\.<\/p>$/)]);
+    });
+
+    it('is refused as stale when an edit lands between the check and the write (409)', async () => {
+      const id = await propose();
+      fake.client.updatePage.mockImplementationOnce(async () => {
+        fake.page(PAGE).versions.push({ storage: '<p>someone</p>', message: '', authorId: 'acct-human' });
+        throw new Conflict(`update page ${PAGE}`);
+      });
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'changed-since' });
+      expect(await store.getProposal(id)).toMatchObject({ status: 'stale' });
+      expect(await store.getWriteMarker(PAGE, 2)).toBeUndefined();
+    });
+
+    it('after a write that may have landed, keeps the proposal and the claim; a later click finds the write and records it', async () => {
+      fake.state.actor = APPROVER;
+      const id = await propose();
+      fake.client.updatePage.mockImplementationOnce(async (pid, storage, _base, message) => {
+        fake.page(pid).versions.push({ storage, message, authorId: APPROVER });
+        throw new ConfluenceError('update failed with HTTP 503', 503);
+      });
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'error' });
+      expect((await store.getProposal(id))?.status).toBe('proposed');
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'busy' });
+      await store.releaseRestore(`proposal:${id}`); // the claim's TTL ends
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
+      expect(await store.getProposal(id)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER });
+      expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
+    });
+
+    it('answers not-permitted when the user cannot edit the page, and leaves the proposal pending', async () => {
+      const id = await propose();
+      fake.page(PAGE).canEdit = false;
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-permitted' });
+      expect((await store.getProposal(id))?.status).toBe('proposed');
+      expect(await store.getWriteMarker(PAGE, 2)).toBeUndefined();
+    });
+
+    it('two clicks at once write once', async () => {
+      const id = await propose();
+      const outs = await Promise.all([
+        ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver),
+        ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver),
+        ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver),
+      ]);
+      expect(fake.client.updatePage).toHaveBeenCalledTimes(1);
+      expect(outs.filter((o) => o.status === 'approved')).toHaveLength(1);
+      expect(outs.filter((o) => o.status === 'declined')).toHaveLength(0);
+    });
+
+    it('refuses a caller with no account id, and a proposal already decided', async () => {
+      const id = await propose();
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, {})).toMatchObject({ status: 'unknown-user' });
+      expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, {})).toMatchObject({ status: 'unknown-user' });
+      await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver);
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-allowed' });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+    });
+
+    it('treats a body that can no longer be read as expired, and writes nothing', async () => {
+      const id = await propose();
+      await store.deleteProposalBody((await store.getProposal(id))!);
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-allowed', message: expect.stringMatching(/propose it again/) });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect((await store.getProposal(id))?.status).toBe('expired');
+    });
+  });
+
+  describe('P2: Decline', () => {
+    it('writes nothing, records who and when, frees the page and updates the comment', async () => {
+      const id = await propose();
+      expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver)).toEqual({
+        status: 'declined',
+        message: 'Declined. Nothing was written, and the page stays as it is.',
+      });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect(await store.getProposal(id)).toMatchObject({ status: 'declined', resolvedBy: APPROVER, resolvedAt: expect.any(String) });
+      expect(await store.getProposalBody((await store.getProposal(id))!)).toBeUndefined();
+      expect(await store.pendingProposalId(PAGE)).toBeUndefined();
+      expect(commentUpdates()).toEqual([expect.stringMatching(new RegExp(`<p>Update: declined by <ac:link><ri:user ri:account-id="${APPROVER}" /></ac:link>\\.</p>$`))]);
+      await propose();
+    });
+
+    it('is refused for a user who can only view the page', async () => {
+      const id = await propose();
+      fake.page(PAGE).canEdit = false;
+      expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-permitted' });
+      expect((await store.getProposal(id))?.status).toBe('proposed');
+    });
+  });
+
+  describe('an unviewable page reveals nothing', () => {
+    it('approve, decline and the list answer as if there were no proposal', async () => {
+      fake.addPage(HIDDEN, [emptied.before]);
+      const out = (await actions.safe_update_page({ ...confirmed(), pageId: HIDDEN }, caller)) as { proposalId: string };
+      fake.page(HIDDEN).canView = false;
+      fake.page(HIDDEN).title = 'Secret plans';
+      for (const r of [
+        await ui.approveProposal({ proposalId: out.proposalId }, { allSpaces: true }, approver),
+        await ui.declineProposal({ proposalId: out.proposalId }, { allSpaces: true }, approver),
+      ]) {
+        expect(r).toEqual({ status: 'not-found', message: expect.any(String) });
+      }
+      expect(await ui.approveProposal({ proposalId: out.proposalId }, { pageId: PAGE }, approver)).toMatchObject({ status: 'not-found' });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      expect((await store.getProposal(out.proposalId))?.status).toBe('proposed');
+      const listed = await actions.list_flagged_edits({});
+      expect(listed).toEqual({ edits: [], proposals: [] });
+    });
+  });
+
+  describe('P4: list-flagged-edits shows proposals', () => {
+    it('with status, ids, versions and the reason as untrusted text, and never the proposed or removed text', async () => {
+      const pending = await propose(confirmed('<h2>Kept heading</h2><p>Proposed words</p>'));
+      fake.addPage('9002', [emptied.before]);
+      const other = (await actions.safe_update_page({ ...confirmed(), pageId: '9002' }, caller)) as { proposalId: string };
+      fake.state.actor = APPROVER;
+      await ui.approveProposal({ proposalId: other.proposalId }, { allSpaces: true }, approver);
+      const out = (await actions.list_flagged_edits({})) as { edits: unknown[]; proposals: Array<Record<string, unknown>> };
+      expect(out.edits).toEqual([]);
+      const byId = new Map(out.proposals.map((p) => [p.proposalId, p]));
+      expect(byId.get(pending)).toEqual({
+        proposalId: pending,
+        pageId: PAGE,
+        spaceId: SPACE,
+        title: `Page ${PAGE}`,
+        baseVersion: 1,
+        currentVersion: 1,
+        status: 'proposed',
+        level: 'wipe',
+        lost: expect.any(String),
+        textRemovedRatio: expect.any(Number),
+        at: new Date(NOW).toISOString(),
+        accountId: USER,
+        agentReason: { text: 'Archiving: moved to the new runbook', note: 'Written by the agent that made the change; not checked.' },
+      });
+      expect(byId.get(other.proposalId)).toMatchObject({ status: 'approved', appliedVersion: 2, resolvedBy: APPROVER });
+      const text = JSON.stringify(out);
+      expect(text).not.toMatch(/Kept heading|Proposed words/);
+      const removed = (await store.proposalsForPage(PAGE))[0].report.excerpt;
+      expect(removed.length).toBeGreaterThan(0);
+      expect(text).not.toContain(removed);
+      expect(text).not.toMatch(/excerpt|removedHeadings|keeps/);
+    });
+
+    it('filters proposals by space like edits', async () => {
+      fake.addPage('555', [emptied.before], { spaceId: OTHER_SPACE });
+      await propose();
+      await actions.safe_update_page({ ...confirmed(), pageId: '555' }, caller);
+      const out = (await actions.list_flagged_edits({ spaceId: OTHER_SPACE })) as { proposals: Array<{ pageId: string }> };
+      expect(out.proposals.map((p) => p.pageId)).toEqual(['555']);
+    });
+  });
+});
+
+describe('safe_update_page (ordinary writes)', () => {
 
   it.each([
     ['safe_update_page', { storage: '<p>x</p>' }],
@@ -528,22 +682,35 @@ describe('safe_update_page', () => {
     );
     expect(out).toEqual({ status: 'conflict', currentVersion: 3, message: expect.any(String) });
     expect(fake.client.updatePage).not.toHaveBeenCalled();
-    expect(await store.getIntent(`${PAGE}:3`)).toBeUndefined();
+    expect(await store.proposalsForPage(PAGE)).toEqual([]);
   });
 
-  it('returns conflict when an edit lands between the check and the write, and drops its intent', async () => {
-    fake.addPage(PAGE, [emptied.before]);
+  it('returns conflict when an edit lands between the check and the write', async () => {
+    fake.addPage(PAGE, [typo.before]);
     fake.client.updatePage.mockImplementationOnce(async () => {
       fake.page(PAGE).versions.push({ storage: '<p>someone</p>', message: '', authorId: 'acct-human' });
       throw new Conflict(`update page ${PAGE}`);
     });
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'x' },
-      caller,
-    );
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: typo.after, baseVersion: 1 }, caller);
     expect(out).toMatchObject({ status: 'conflict', currentVersion: 2 });
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
     expect(await incidents()).toEqual([]);
+  });
+
+  it('says so when Confluence wrote another version than baseVersion + 1', async () => {
+    fake.addPage(PAGE, [typo.before]);
+    fake.client.updatePage.mockImplementationOnce(async (id, storage, _base, message) => {
+      fake.page(id).versions.push({ storage: '<p>someone</p>', message: '', authorId: 'acct-human' });
+      fake.page(id).versions.push({ storage, message, authorId: USER });
+      return { newVersion: 3, authorId: USER };
+    });
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: typo.after, baseVersion: 1 }, caller);
+    expect(out).toEqual({
+      status: 'written-over-newer-edit',
+      version: 3,
+      expectedVersion: 2,
+      message: expect.stringMatching(/version 3.+get-page/),
+    });
+    expect(allLogs()).toContain('"unexpected-version"');
   });
 
   it('reads a 400 after an edit landed in between as a conflict, since the version moved', async () => {
@@ -557,50 +724,27 @@ describe('safe_update_page', () => {
   });
 
   it('answers rejected, not conflict, for a 409 while the page has not moved (space needs approval)', async () => {
-    fake.addPage(PAGE, [emptied.before]);
+    fake.addPage(PAGE, [typo.before]);
     fake.client.updatePage.mockRejectedValueOnce(new Conflict(`update page ${PAGE}`));
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'x' },
-      caller,
-    );
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: typo.after, baseVersion: 1 }, caller);
     expect(out).toMatchObject({ status: 'rejected' });
     expect((out as { message: string }).message).toMatch(/approval/);
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
   });
 
-  it('answers not-permitted and drops its intent when the user cannot edit the page', async () => {
-    fake.addPage(PAGE, [emptied.before], { canEdit: false });
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'x' },
-      caller,
-    );
+  it('answers not-permitted when the user cannot edit the page', async () => {
+    fake.addPage(PAGE, [typo.before], { canEdit: false });
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: typo.after, baseVersion: 1 }, caller);
     expect(out).toMatchObject({ status: 'not-permitted' });
-    expect(await store.getIntent(`${PAGE}:2`)).toBeUndefined();
     expect(await incidents()).toEqual([]);
   });
 
-  it.each([503, 408])('keeps its intent after a %i, which may still land, so the trigger still honours the reason', async (status) => {
-    fake.addPage(PAGE, [emptied.before]);
+  it.each([503, 408])('says a write answered %i may or may not have landed', async (status) => {
+    fake.addPage(PAGE, [typo.before]);
     fake.client.updatePage.mockRejectedValueOnce(new ConfluenceError(`update failed with HTTP ${status}`, status));
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'x' },
-      caller,
-    );
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: typo.after, baseVersion: 1 }, caller);
     expect(out).toMatchObject({ status: 'error' });
     expect((out as { message: string }).message).toMatch(/may or may not have landed.+get-page/);
     expect((out as { message: string }).message).not.toMatch(/rejected/);
-    expect(await store.getIntent(`${PAGE}:2`)).toMatchObject({ reason: 'x' });
-  });
-
-  it('writes nothing when the intent cannot be stored', async () => {
-    fake.addPage(PAGE, [emptied.before]);
-    vi.spyOn(store, 'putIntent').mockRejectedValueOnce(new Error('kvs down'));
-    const out = await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'x' },
-      caller,
-    );
-    expect(out).toMatchObject({ status: 'error' });
-    expect(fake.client.updatePage).not.toHaveBeenCalled();
   });
 
   it('answers rate-limited on a 429 and unauthorized on a 401, not invalid storage', async () => {
@@ -652,20 +796,11 @@ describe('safe_update_page', () => {
     expect(fake.client.getCurrent).not.toHaveBeenCalled();
   });
 
-  it('logs ids and outcomes only: no body, excerpt or reason', async () => {
+  it('logs a refusal with ids and outcome only', async () => {
     fake.addPage(PAGE, [emptied.before]);
     await actions.safe_update_page({ pageId: PAGE, storage: emptied.after, baseVersion: 1 }, caller);
-    await actions.safe_update_page(
-      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving runbook' },
-      caller,
-    );
-    const text = allLogs();
-    expect(text).toContain('"refused"');
-    expect(text).toContain('"held-for-review"');
-    expect(text).not.toMatch(/Archiving runbook/);
-    const excerpt = (await incidents())[0].report.excerpt;
-    expect(excerpt.length).toBeGreaterThan(0);
-    expect(text).not.toContain(excerpt);
+    expect(allLogs()).toContain('"refused"');
+    expect(allLogs()).not.toContain('Escalation');
   });
 });
 
@@ -729,14 +864,14 @@ describe('list_flagged_edits', () => {
     for (let v = 10; v < 40; v++) await store.put(incident({ version: v, pageId: HIDDEN }));
     await store.put(incident({ version: 2 }));
     const out = (await actions.list_flagged_edits({ limit: 5 })) as { edits: unknown[]; more?: boolean };
-    expect(out).toEqual({ edits: [], more: true });
+    expect(out).toEqual({ edits: [], proposals: [], more: true });
     expect(fake.client.viewPage).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a page out when its view check fails, rather than failing the list', async () => {
     await store.put(incident({ version: 3 }));
     fake.client.viewPage.mockRejectedValueOnce(new ConfluenceError('boom', 500));
-    expect(await actions.list_flagged_edits({})).toEqual({ edits: [] });
+    expect(await actions.list_flagged_edits({})).toEqual({ edits: [], proposals: [] });
   });
 });
 
@@ -934,7 +1069,7 @@ describe('edit_section', () => {
     expect(fake.client.updatePage).not.toHaveBeenCalled();
   });
 
-  it('refuses a section edit that removes most of the page, and writes it once confirmed with a reason', async () => {
+  it('refuses a section edit that removes most of the page, and stores it as a proposal once confirmed', async () => {
     fake.addPage(PAGE, [runbook]);
     const edit = { pageId: PAGE, baseVersion: 1, heading: 'Payments incident runbook', storage: '<p>Moved to the new runbook.</p>' };
     const refused = await actions.edit_section(edit, caller);
@@ -943,11 +1078,11 @@ describe('edit_section', () => {
     expect(fake.client.updatePage).not.toHaveBeenCalled();
 
     const out = await actions.edit_section({ ...edit, confirm_destructive: true, reason: 'Replaced by the new runbook' }, caller);
-    // It leaves a short note in place of the page: an agent's change is never lowered, so it is held (ruling).
-    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
-    expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
-    expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-      [`${PAGE}:2`, 'open', 'Replaced by the new runbook'],
+    // It leaves a short note in place of the page: an agent's change is never lowered, so it counts as a wipe.
+    expect(out).toMatchObject({ status: 'proposed' });
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
+    expect((await store.proposalsForPage(PAGE)).map((p) => [p.status, p.reason, p.report.level])).toEqual([
+      ['proposed', 'Replaced by the new runbook', 'wipe'],
     ]);
     expect(JSON.stringify([refused, out])).not.toContain(runbookText);
   });
@@ -983,29 +1118,18 @@ describe('edit_section', () => {
       );
     });
 
-    it('writes once confirmed with a reason, records it for review and tells the editor', async () => {
+    it('stores it as a proposal once confirmed with a reason, and tells the person who ran the agent', async () => {
       fake.addPage(PAGE, [page]);
       const out = await actions.edit_section(
         { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>', confirm_destructive: true, reason: 'Old steps' },
         caller,
       );
-      expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
-      expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
-      const [i] = await incidents();
-      expect(i).toMatchObject({ id: `${PAGE}:2`, status: 'open', agentReason: 'Old steps', report: { level: 'flag' } });
+      expect(out).toMatchObject({ status: 'proposed' });
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+      const [p] = await store.proposalsForPage(PAGE);
+      expect(p).toMatchObject({ status: 'proposed', reason: 'Old steps', report: { level: 'flag' } });
       expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
-      expect(String(fake.client.createFooterComment.mock.calls[0][1])).toMatch(/made by an AI agent through Edit Guard/);
-    });
-
-    it('posts no comment when the incident could not be recorded', async () => {
-      fake.addPage(PAGE, [page]);
-      vi.spyOn(store, 'put').mockRejectedValue(new Error('kvs down'));
-      const out = await actions.edit_section(
-        { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>', confirm_destructive: true, reason: 'Old steps' },
-        caller,
-      );
-      expect(out).toMatchObject({ status: 'written', version: 2 });
-      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
+      expect(String(fake.client.createFooterComment.mock.calls[0][1])).toMatch(/An AI agent working for .+ proposes a change/);
     });
 
     it('treats a filled expand replaced by an empty one as dropped', async () => {

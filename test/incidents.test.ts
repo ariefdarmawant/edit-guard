@@ -59,11 +59,16 @@ import {
   createMemoryStore,
   DEFAULT_SETTINGS,
   INCIDENT_TTL_SECONDS,
-  INTENT_TTL_SECONDS,
   WRITE_MARKER_TTL_SECONDS,
   messageHash,
 } from '../src/store/incidents';
-import type { AgentIntent, Incident, IncidentStore } from '../src/store/incidents';
+import type { Incident, IncidentStore } from '../src/store/incidents';
+import {
+  PROPOSAL_CHUNK_CHARS,
+  PROPOSAL_RECORD_TTL_SECONDS,
+  PROPOSAL_WINDOW_SECONDS,
+  type NewProposal,
+} from '../src/store/proposals';
 
 const report = {
   level: 'flag' as const,
@@ -267,16 +272,6 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect((await store.listPage({}, 2)).incidents.map((i) => i.id)).toEqual(['p2:20', 'p1:8']);
   });
 
-  it('an agent intent round-trips by incident id and can be deleted', async () => {
-    const intent: AgentIntent = { reason: 'archiving', accountId: 'u9', baseVersion: 4, report, at: '2026-11-30T10:00:00.000Z' };
-    expect(await store.getIntent('p1:5')).toBeUndefined();
-    await store.putIntent('p1:5', intent);
-    expect(await store.getIntent('p1:5')).toEqual(intent);
-    expect(await store.getIntent('p1:6')).toBeUndefined();
-    await store.deleteIntent('p1:5');
-    expect(await store.getIntent('p1:5')).toBeUndefined();
-  });
-
   it('settings default to flag only (autoRestore off), normal sensitivity, comments after auto-restores only, and round-trip (D2)', async () => {
     expect(await store.getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
     expect(DEFAULT_SETTINGS).toEqual({ autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
@@ -469,21 +464,6 @@ describe('memory store record TTLs', () => {
   });
 });
 
-describe('memory store intent TTL', () => {
-  it('an intent expires after INTENT_TTL_SECONDS, like the KVS one', async () => {
-    vi.useFakeTimers();
-    try {
-      const store = createMemoryStore();
-      await store.putIntent('p1:2', { reason: 'r', baseVersion: 1, report, at: '2026-11-30T10:00:00.000Z' });
-      vi.advanceTimersByTime(INTENT_TTL_SECONDS * 1000 - 1000);
-      expect(await store.getIntent('p1:2')).toBeDefined();
-      vi.advanceTimersByTime(2_000);
-      expect(await store.getIntent('p1:2')).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-});
 
 describe('KVS store specifics', () => {
   beforeEach(() => data.clear());
@@ -644,12 +624,6 @@ describe('KVS store specifics', () => {
     expect(setOptions.get('comment:p1:2')).toEqual({ ttl: { value: INCIDENT_TTL_SECONDS, unit: 'SECONDS' } });
   });
 
-  it('putIntent writes agent-intent:<id> with a TTL, and no other key', async () => {
-    await createKvsStore().putIntent('p1:5', { reason: 'r', baseVersion: 4, report, at: '2026-11-30T10:00:00.000Z' });
-    expect([...data.keys()]).toEqual(['agent-intent:p1:5']);
-    expect(setOptions.get('agent-intent:p1:5')).toEqual({ ttl: { value: INTENT_TTL_SECONDS, unit: 'SECONDS' } });
-  });
-
   it('space keys sort newest first', async () => {
     const store = createKvsStore();
     await store.put(inc({ version: 2 }));
@@ -714,6 +688,173 @@ describe('KVS store specifics', () => {
     const kvs = (await import('@forge/kvs')).kvs;
     const spy = vi.spyOn(kvs, 'set').mockRejectedValueOnce(new Error('boom'));
     await expect(createKvsStore().put(inc({ version: 2 }))).rejects.toThrow('boom');
+    spy.mockRestore();
+  });
+});
+
+/* ---- Proposals: an agent's confirmed destructive change, stored and not written (src/store/proposals.ts) ---- */
+
+const DAY_S = 86_400;
+const proposalReport = { ...report, level: 'wipe' as const, textRemovedRatio: 1, excerpt: 'Escalation steps', removedHeadings: ['Escalation'] };
+const newProposal = (over: Partial<NewProposal> = {}): NewProposal => ({
+  id: `p1:4:${'a1b2c3d4'}`,
+  pageId: 'p1',
+  spaceId: 's1',
+  baseVersion: 4,
+  report: proposalReport,
+  reason: 'Moved to the new runbook',
+  accountId: 'u-agent',
+  at: new Date().toISOString(),
+  tool: 'safe-update-page',
+  keeps: ['Summary'],
+  keepsTotal: 1,
+  status: 'proposed',
+  ...over,
+});
+
+describe.each(impls)('ProposalStore (%s)', (_name, make) => {
+  let store: IncidentStore;
+  beforeEach(() => {
+    data.clear();
+    store = make();
+  });
+
+  it('stores a proposal with its body and reads both back', async () => {
+    const stored = await store.putProposal(newProposal(), '<p>short</p>');
+    expect(stored).toMatchObject({ id: 'p1:4:a1b2c3d4', chunks: 1, bodyChars: 12, bodyHash: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(await store.getProposal('p1:4:a1b2c3d4')).toEqual(stored);
+    expect(await store.getProposalBody(stored)).toBe('<p>short</p>');
+  });
+
+  it('round-trips a 200 KB body with characters outside ASCII', async () => {
+    const body = ('<p>Zürich 東京 ' + '"quoted" & <b>bold</b> ' + '😀').repeat(9000).slice(0, 200_000);
+    const stored = await store.putProposal(newProposal(), body);
+    expect(stored.chunks).toBeGreaterThan(1);
+    expect(await store.getProposalBody(stored)).toBe(body);
+  });
+
+  it('lists the proposals of a page newest first, and of a space and of every space', async () => {
+    const old = await store.putProposal(newProposal({ id: 'p1:2:00000001', at: new Date(Date.now() - 60_000).toISOString() }), '<p/>');
+    const recent = await store.putProposal(newProposal({ id: 'p1:4:00000002' }), '<p/>');
+    await store.putProposal(newProposal({ id: 'p2:1:00000003', pageId: 'p2', spaceId: 's2' }), '<p/>');
+    expect((await store.proposalsForPage('p1')).map((p) => p.id)).toEqual([recent.id, old.id]);
+    expect((await store.listProposalPage({ spaceId: 's1' }, 10)).proposals.map((p) => p.id)).toEqual([recent.id, old.id]);
+    expect((await store.listProposalPage({}, 10)).proposals).toHaveLength(3);
+    const first = await store.listProposalPage({}, 2);
+    expect(first.proposals).toHaveLength(2);
+    expect((await store.listProposalPage({}, 2, first.cursor)).proposals).toHaveLength(1);
+  });
+
+  it('does not list a page whose id only starts with the same digits', async () => {
+    await store.putProposal(newProposal({ id: 'p12:1:00000001', pageId: 'p12' }), '<p/>');
+    expect(await store.proposalsForPage('p1')).toEqual([]);
+  });
+
+  it('updates the status only from the expected one, and clears the removed text once decided', async () => {
+    const p = await store.putProposal(newProposal(), '<p/>');
+    expect(await store.updateProposal(p.id, { status: 'declined', resolvedBy: 'u9' }, { expect: 'approved' })).toBe(false);
+    const out = await store.updateProposal(p.id, { status: 'declined', resolvedBy: 'u9', pageId: 'evil', baseVersion: 99 }, { expect: 'proposed' });
+    expect(out).toMatchObject({ status: 'declined', resolvedBy: 'u9', pageId: 'p1', baseVersion: 4 });
+    const read = await store.getProposal(p.id);
+    expect(read?.report.excerpt).toBe('');
+    expect(read?.report.removedHeadings).toEqual([]);
+    expect(read?.keeps).toEqual([]);
+    expect(read?.reason).toBe('Moved to the new runbook');
+    expect(await store.updateProposal('nope:1:00000000', { status: 'declined' }, { expect: 'proposed' })).toBeUndefined();
+  });
+
+  it('deletes the body, after which it reads as missing', async () => {
+    const p = await store.putProposal(newProposal(), '<p>body</p>');
+    await store.deleteProposalBody(p);
+    expect(await store.getProposalBody(p)).toBeUndefined();
+  });
+
+  it('gives one pending slot per page: the holder is named, and only the holder can release it', async () => {
+    expect(await store.takeProposalSlot('p1', 'p1:4:aaaaaaaa')).toBeUndefined();
+    expect(await store.takeProposalSlot('p1', 'p1:4:bbbbbbbb')).toBe('p1:4:aaaaaaaa');
+    expect(await store.pendingProposalId('p1')).toBe('p1:4:aaaaaaaa');
+    await store.releaseProposalSlot('p1', 'p1:4:bbbbbbbb');
+    expect(await store.pendingProposalId('p1')).toBe('p1:4:aaaaaaaa');
+    await store.releaseProposalSlot('p1', 'p1:4:aaaaaaaa');
+    expect(await store.pendingProposalId('p1')).toBeUndefined();
+    expect(await store.takeProposalSlot('p1', 'p1:4:bbbbbbbb')).toBeUndefined();
+  });
+
+  it('lets exactly one of two concurrent callers take the slot', async () => {
+    const [a, b] = await Promise.all([store.takeProposalSlot('p1', 'x:1:aaaaaaaa'), store.takeProposalSlot('p1', 'x:1:bbbbbbbb')]);
+    expect([a, b].filter((h) => h === undefined)).toHaveLength(1);
+  });
+});
+
+describe('ProposalStore on KVS: chunks, TTLs, integrity', () => {
+  beforeEach(() => data.clear());
+  const ttlOf = (k: string) => (setOptions.get(k) as { ttl?: { value: number; unit: string } } | undefined)?.ttl;
+
+  it('splits a 200 KB body into chunks that each stay well under the 240 KiB value limit, even escaped', async () => {
+    // The worst case for JSON: control characters are written as \u001f, six bytes each.
+    const body = '\u001f'.repeat(PROPOSAL_CHUNK_CHARS) + '<p>' + 'ü'.repeat(200_000 - PROPOSAL_CHUNK_CHARS - 3);
+    const p = await createKvsStore().putProposal(newProposal(), body);
+    const chunkKeys = [...data.keys()].filter((k) => k.startsWith('proposal-body:')).sort();
+    expect(chunkKeys).toHaveLength(p.chunks);
+    expect(p.chunks).toBe(Math.ceil(200_000 / PROPOSAL_CHUNK_CHARS));
+    for (const k of chunkKeys) expect(Buffer.byteLength(JSON.stringify(data.get(k)), 'utf8'), k).toBeLessThan(240 * 1024);
+    expect(await createKvsStore().getProposalBody(p)).toBe(body);
+  });
+
+  it('reads a body with a missing chunk, or one that does not match its hash, as missing', async () => {
+    const store = createKvsStore();
+    const body = 'x'.repeat(PROPOSAL_CHUNK_CHARS * 2 + 10);
+    const p = await store.putProposal(newProposal(), body);
+    data.set(`proposal-body:${p.id}:1`, 'y'.repeat(PROPOSAL_CHUNK_CHARS));
+    expect(await store.getProposalBody(p)).toBeUndefined();
+    data.delete(`proposal-body:${p.id}:1`);
+    expect(await store.getProposalBody(p)).toBeUndefined();
+  });
+
+  it('puts a TTL on every key: 7 days for the body and the slot, 14 days for the record and its index keys', async () => {
+    const store = createKvsStore();
+    await store.takeProposalSlot('p1', 'p1:4:a1b2c3d4');
+    await store.putProposal(newProposal(), 'x'.repeat(PROPOSAL_CHUNK_CHARS + 1));
+    const keys = [...data.keys()].sort();
+    expect(keys.map((k) => k.replace(/\d{13}/, 'T'))).toEqual([
+      'proposal-body:p1:4:a1b2c3d4:0',
+      'proposal-body:p1:4:a1b2c3d4:1',
+      'proposal-recent:T:p1:4:a1b2c3d4',
+      'proposal-slot:p1',
+      'proposal-space:s1:T:p1:4:a1b2c3d4',
+      'proposal:p1:4:a1b2c3d4',
+    ]);
+    for (const k of keys) {
+      const ttl = ttlOf(k);
+      expect(ttl?.unit, k).toBe('SECONDS');
+      const want = k.startsWith('proposal-body:') || k === 'proposal-slot:p1' ? PROPOSAL_WINDOW_SECONDS : PROPOSAL_RECORD_TTL_SECONDS;
+      expect(Math.abs((ttl?.value ?? 0) - want), k).toBeLessThan(60);
+    }
+    expect(PROPOSAL_WINDOW_SECONDS).toBe(7 * DAY_S);
+    expect(setOptions.get('proposal-slot:p1')).toMatchObject({ keyPolicy: 'FAIL_IF_EXISTS' });
+  });
+
+  it('an update keeps the record TTL counted from the proposal time', async () => {
+    const store = createKvsStore();
+    const at = new Date(Date.now() - 3 * DAY_S * 1000).toISOString();
+    const p = await store.putProposal(newProposal({ at }), '<p/>');
+    await store.updateProposal(p.id, { status: 'declined' }, { expect: 'proposed' });
+    expect(Math.abs((ttlOf(`proposal:${p.id}`)?.value ?? 0) - 11 * DAY_S)).toBeLessThan(60);
+  });
+
+  it('a slot past its expiry that KVS has not deleted yet is free', async () => {
+    const store = createKvsStore();
+    await store.takeProposalSlot('p1', 'p1:4:aaaaaaaa');
+    data.set('proposal-slot:p1', { id: 'p1:4:aaaaaaaa', expiresAt: Date.now() - 1000 });
+    expect(await store.pendingProposalId('p1')).toBeUndefined();
+    expect(await store.takeProposalSlot('p1', 'p1:4:bbbbbbbb')).toBeUndefined();
+    expect(await store.pendingProposalId('p1')).toBe('p1:4:bbbbbbbb');
+  });
+
+  it('rethrows a storage failure when taking the slot that is not a held slot', async () => {
+    const { kvs } = await import('@forge/kvs');
+    const spy = vi.spyOn(kvs, 'set').mockRejectedValueOnce(new Error('kvs down'));
+    await expect(createKvsStore().takeProposalSlot('p1', 'p1:4:aaaaaaaa')).rejects.toThrow('kvs down');
     spy.mockRestore();
   });
 });

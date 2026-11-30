@@ -1,9 +1,11 @@
-/* Pieces shared by the byline panel and the space page. Runs in the browser. */
+/* Pieces shared by the byline panel and the review pages. Runs in the browser. */
 import React from 'react';
 import { Lozenge, SectionMessage, type SectionMessageProps } from '@forge/react';
 import { invoke } from '@forge/bridge';
 import type { ActionResult, ActionStatus } from './resolvers';
 import type { IncidentStatus } from '../store/incidents';
+import type { ProposalStatus } from '../store/proposals';
+import { PROPOSAL_STATUS_LABELS } from './copy';
 
 export { when } from './copy';
 
@@ -20,6 +22,18 @@ export const StatusLozenge = ({ status }: { status: IncidentStatus }) => (
   <Lozenge appearance={STATUS[status].appearance}>{STATUS[status].label}</Lozenge>
 );
 
+const PROPOSAL_APPEARANCE: Record<ProposalStatus, 'moved' | 'inprogress' | 'success' | 'default' | 'removed'> = {
+  proposed: 'moved',
+  approved: 'success',
+  declined: 'default',
+  stale: 'inprogress',
+  expired: 'default',
+};
+
+export const ProposalLozenge = ({ status }: { status: ProposalStatus }) => (
+  <Lozenge appearance={PROPOSAL_APPEARANCE[status]}>{PROPOSAL_STATUS_LABELS[status]}</Lozenge>
+);
+
 /** Confluence's compare view for two versions of a page, site-relative. */
 export const compareUrl = (pageId: string, from: number, to: number) =>
   `/wiki/pages/diffpagesbyversion.action?pageId=${encodeURIComponent(pageId)}` +
@@ -29,6 +43,8 @@ const APPEARANCE: Record<ActionStatus, NonNullable<SectionMessageProps['appearan
   restored: 'success',
   kept: 'success',
   dismissed: 'success',
+  approved: 'success',
+  declined: 'success',
   'changed-since': 'warning',
   busy: 'information',
   'not-found': 'warning',

@@ -2,7 +2,7 @@ import { InvocationError, InvocationErrorCode } from '@forge/events';
 import { ForgeKvsAPIError, ForgeKvsError } from '@forge/kvs';
 import * as confluence from '../confluence/client';
 import { ConfluenceError, isRefusal } from '../confluence/client';
-import { scoreEdit, wipeShaped, type Level } from '../score/damage';
+import { scoreEdit, type Level } from '../score/damage';
 import {
   createKvsStore,
   type Incident,
@@ -12,6 +12,7 @@ import {
 import { CAP_COMMENT_TTL_SECONDS, CAP_NOTE, capClaimId, restoreCapReached } from './cap';
 import { isOwnWrite } from './markers';
 import { commentBody, sharesCapComment, shouldComment, type CommentKind } from './notify';
+import { APPROVE_PREFIX } from './proposals';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
 import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
 
@@ -109,8 +110,6 @@ type Line = {
   version?: number;
   level?: Level;
   action: Action;
-  /** The edit is a destructive change an agent confirmed through an Edit Guard tool. */
-  agent?: true;
   /** The page hit the restore cap, so this wipe was flagged instead of restored (src/guard/cap.ts). */
   capped?: true;
   restoredVersion?: number;
@@ -155,11 +154,7 @@ function outcomeLine(o: RestoreOutcome): Pick<Line, 'action' | 'restoredVersion'
   }
 }
 
-/**
- * A redelivered event continues an auto-restore that a crash interrupted, and the trigger restores a wipe
- * an agent's tool recorded first (an agent's confirmed wipe is restored like any other). A wipe flagged at
- * the restore cap stays for a person.
- */
+/** A redelivered event continues an auto-restore that a crash interrupted. A wipe flagged at the restore cap stays for a person. */
 const unfinishedAutoRestore = (i: Incident, s: SpaceSettings) =>
   i.status === 'open' &&
   i.report.level === 'wipe' &&
@@ -258,9 +253,10 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       retry(() => client.getPageVersion(pageId, version - 1, 'app')),
     ]);
     if (cur.status === 'rejected') throw cur.reason;
-    // Loop guard: the event carries no message, so it is read from the version itself (S3). The prefix
-    // alone proves nothing (anyone can type it): only a version Edit Guard marked before writing is skipped.
-    if (cur.value.message.startsWith(RESTORE_PREFIX)) {
+    // Loop guard: the event carries no message, so it is read from the version itself (S3). Edit Guard's
+    // own writes are its restores and the proposals a person approved. The prefix alone proves nothing
+    // (anyone can type it): only a version Edit Guard marked before writing is skipped.
+    if (cur.value.message.startsWith(RESTORE_PREFIX) || cur.value.message.startsWith(APPROVE_PREFIX)) {
       const message = cur.value.message;
       const author = { accountId: cur.value.authorId || e.editorId, accountType: e.editorType };
       if (await retry(() => isOwnWrite(store, pageId, version, message, author))) {
@@ -293,26 +289,14 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       report,
       status: 'open',
     };
-    // A destructive write an agent confirmed through an Edit Guard tool: the tool stored its intent before
-    // writing. The reason is recorded, and the write is handled like anyone's: the agent proposes, a person
-    // decides (a wipe is put back until a person keeps it).
-    const intent = await retry(() => store.getIntent(incident.id));
-    if (intent && (intent.accountId === undefined || intent.accountId === incident.editorId)) {
-      incident = { ...incident, agentReason: intent.reason };
-      // An agent's confirmed change is never lowered: a wipe left as a short note or a content-from-
-      // elsewhere macro is held as a wipe (the marks stay, so the card still says what it was).
-      if (wipeShaped(report) && report.level !== 'wipe') {
-        incident = { ...incident, report: { ...report, level: 'wipe' } };
-        level = 'wipe';
-      }
-    }
+    // An agent's confirmed change through Edit Guard's tools is a proposal and never reaches the page
+    // unless a person approves it (src/guard/proposals.ts). Any other write, an agent's through another
+    // route included, is scored here like anyone's.
     // The restore cap: a page put back RESTORE_CAP times within the hour is in a restore war, so this
-    // wipe goes to a person. Never for an agent's confirmed change: capping it would leave the agent's
-    // wipe in place. A failed count must not leave a wipe in place, so it reads as not reached.
+    // wipe goes to a person. A failed count must not leave a wipe in place, so it reads as not reached.
     const capped =
       level === 'wipe' &&
       settings.autoRestore &&
-      incident.agentReason === undefined &&
       (await retry(() => restoreCapReached(store, pageId)).catch(() => false));
     if (capped) incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
     // put() is idempotent by id (FAIL_IF_EXISTS, then a re-read), so retrying it is safe.
@@ -321,24 +305,20 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
     if (!stored) {
       const existing = await retry(() => store.get(incident.id));
       if (!existing || !unfinishedAutoRestore(existing, settings)) {
-        // Still open: an agent's tool recorded it first, or a copy crashed before telling the editor. The
-        // notification claim keeps it to one comment per incident.
+        // Still open: a copy crashed before telling the editor. The notification claim keeps it to one
+        // comment per incident.
         const notified =
           existing?.status === 'open' ? await notifyEditor('flagged', existing, settings, deps, retry) : {};
         info({ pageId, version, level, action: 'duplicate', ...notified });
         return;
       }
       incident = existing;
-      // Recorded by a crashed copy before the cap was reached: mark it now. Not an agent's change, which the
-      // tool recorded (and then dropped the intent, so `capped` did not see the reason).
-      if (capped && existing.agentReason === undefined && (await retry(() => store.update(incident.id, { restoreCapped: true, note: CAP_NOTE }, { expect: 'open' })))) {
+      // Recorded by a crashed copy before the cap was reached: mark it now.
+      if (capped && (await retry(() => store.update(incident.id, { restoreCapped: true, note: CAP_NOTE }, { expect: 'open' })))) {
         incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
       }
     }
-    const tags: Pick<Line, 'agent' | 'capped'> = {
-      ...(incident.agentReason !== undefined ? { agent: true } : {}),
-      ...(incident.restoreCapped ? { capped: true } : {}),
-    };
+    const tags: Pick<Line, 'capped'> = incident.restoreCapped ? { capped: true } : {};
 
     if (incident.report.level !== 'wipe' || !settings.autoRestore || incident.restoreCapped) {
       const notified = await notifyEditor('flagged', incident, settings, deps, retry);
