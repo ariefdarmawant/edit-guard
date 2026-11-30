@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
 import type { DamageReport } from '../score/damage';
 
@@ -24,9 +25,24 @@ export type Incident = {
   agentReason?: string;
   /** Why the status is what it is, when that is not obvious (for example a restore that raced an edit). */
   note?: string;
+  /** Account id of the person (or the user behind an agent) who restored, kept or dismissed the edit. */
+  resolvedBy?: string;
+  /** When that person or agent resolved it (ISO time). */
+  resolvedAt?: string;
+  /** When Edit Guard posted its page comment about this edit (ISO time). */
+  notifiedAt?: string;
 };
 
-export type SpaceSettings = { autoRestore: boolean; sensitivity: 'normal' | 'strict' };
+export type SpaceSettings = {
+  autoRestore: boolean;
+  sensitivity: 'normal' | 'strict';
+  /** Post a page comment that mentions the editor when Edit Guard restores or flags an edit. */
+  notify: boolean;
+  /** Account id of the space admin who last saved the settings. Set by the store, never by the caller. */
+  updatedBy?: string;
+  /** When the settings were last saved (ISO time). Set by the store. */
+  updatedAt?: string;
+};
 
 /**
  * A destructive write an agent confirmed through `safe-update-page`, stored under the incident id it
@@ -43,7 +59,7 @@ export type AgentIntent = {
   at: string;
 };
 
-export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: true, sensitivity: 'normal' };
+export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: true, sensitivity: 'normal', notify: true };
 
 export type UpdateOptions = {
   /** Status the caller believes the incident currently has. A mismatch refuses the update. */
@@ -83,7 +99,8 @@ export interface IncidentStore {
   /** Every incident of one page, newest (by `at`) first. */
   forPage(pageId: string): Promise<Incident[]>;
   getSettings(spaceId: string): Promise<SpaceSettings>;
-  setSettings(spaceId: string, s: SpaceSettings): Promise<void>;
+  /** Validates and stores the three settings, with `by` (the saving user) and the time as updatedBy/updatedAt. */
+  setSettings(spaceId: string, s: SpaceSettings, by?: string): Promise<void>;
   /**
    * Takes the right to write to this incident's page (restore, keep, dismiss) for CLAIM_TTL_SECONDS.
    * Exactly one of several concurrent callers gets true. Holders release it once their outcome is
@@ -100,6 +117,21 @@ export interface IncidentStore {
   putIntent(id: string, intent: AgentIntent): Promise<void>;
   getIntent(id: string): Promise<AgentIntent | undefined>;
   deleteIntent(id: string): Promise<void>;
+  /**
+   * Marks a page write Edit Guard is about to make (restore, keep, undo) with its exact version message,
+   * for WRITE_MARKER_TTL_SECONDS. The trigger skips a version carrying RESTORE_PREFIX only when it can
+   * consume a marker, so anyone else who writes that prefix is scored like any other editor.
+   */
+  putWriteMarker(pageId: string, message: string): Promise<void>;
+  /**
+   * True when `version` is Edit Guard's own write: a marker for this page and message exists (it is
+   * consumed, so no other version can use it), or this version consumed one before (a redelivered event).
+   */
+  consumeWriteMarker(pageId: string, version: number, message: string): Promise<boolean>;
+  /** Drops a marker whose write is known not to have landed. */
+  deleteWriteMarker(pageId: string, message: string): Promise<void>;
+  /** Takes the one right to post the page comment for an incident. True exactly once per incident. */
+  claimNotification(id: string): Promise<boolean>;
 }
 
 export type IncidentPage = { incidents: Incident[]; cursor?: string };
@@ -110,9 +142,23 @@ export const CLAIM_TTL_SECONDS = 120;
  * margin covers delayed delivery (live-doc snapshots arrive about 10 minutes late, docs/spikes.md S1).
  */
 export const INTENT_TTL_SECONDS = 1800;
+/** Incidents and their index keys expire this long after the incident time: they hold removed text. */
+export const INCIDENT_TTL_SECONDS = 90 * 86_400;
+/** How long a write marker waits for its version's event (seconds after the write, more for redelivery). */
+export const WRITE_MARKER_TTL_SECONDS = 600;
+/** How long a version that consumed a marker stays recognised, for duplicate or redelivered events. */
+const OWN_WRITE_TTL_SECONDS = 3600;
+/** A notification claim only needs to outlive redelivery of the event. */
+const NOTIFY_CLAIM_TTL_SECONDS = 86_400;
+const MIN_TTL_SECONDS = 60;
 
 const NEEDS_DECISION: ReadonlySet<IncidentStatus> = new Set(['open', 'changed-since']);
 const TERMINAL: ReadonlySet<IncidentStatus> = new Set(['restored', 'auto-restored', 'kept', 'dismissed']);
+/**
+ * Statuses a person or agent chose. The removed text and section titles are no longer needed once one is
+ * reached (auto-restored keeps them: Keep the edit instead still shows what the edit removed).
+ */
+const RESOLVED: ReadonlySet<IncidentStatus> = new Set(['restored', 'kept', 'dismissed']);
 const IMMUTABLE = ['id', 'pageId', 'spaceId'] as const;
 const QUERY_PAGE = 100;
 
@@ -124,17 +170,40 @@ function applyPatch(cur: Incident, patch: Partial<Incident>, opts?: UpdateOption
   for (const [k, v] of Object.entries(patch)) {
     if (v !== undefined && !(IMMUTABLE as readonly string[]).includes(k)) clean[k] = v;
   }
-  return { ...cur, ...clean } as Incident;
+  const next = { ...cur, ...clean } as Incident;
+  if (RESOLVED.has(next.status)) next.report = { ...next.report, excerpt: '', removedHeadings: [] };
+  return next;
 }
+
+/** Seconds until an incident expires: INCIDENT_TTL_SECONDS after its time, never more, at least a minute. */
+function incidentTtl(i: Incident, now = Date.now()): number {
+  const left = Math.ceil((epochOf(i) + INCIDENT_TTL_SECONDS * 1000 - now) / 1000);
+  return Math.min(INCIDENT_TTL_SECONDS, Math.max(MIN_TTL_SECONDS, left));
+}
+
+/** The stored form of settings: the three values and the audit fields, nothing a caller added. */
+function storedSettings(s: SpaceSettings, by: string | undefined): SpaceSettings {
+  return {
+    autoRestore: s.autoRestore,
+    sensitivity: s.sensitivity,
+    notify: s.notify,
+    ...(by ? { updatedBy: by } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+/** Messages hold characters a KVS key may not, and can be long: keys use their SHA-256. */
+const messageHash = (message: string) => createHash('sha256').update(message, 'utf8').digest('hex');
 
 function assertSettings(s: unknown): asserts s is SpaceSettings {
   const o = s as Partial<SpaceSettings> | null;
   if (
     !o ||
     typeof o.autoRestore !== 'boolean' ||
-    (o.sensitivity !== 'normal' && o.sensitivity !== 'strict')
+    (o.sensitivity !== 'normal' && o.sensitivity !== 'strict') ||
+    typeof o.notify !== 'boolean'
   ) {
-    throw new TypeError('invalid space settings: need autoRestore boolean and sensitivity normal|strict');
+    throw new TypeError('invalid space settings: need autoRestore boolean, sensitivity normal|strict, notify boolean');
   }
 }
 
@@ -148,33 +217,44 @@ function epochOf(i: Incident): number {
 const newestFirst = (a: Incident, b: Incident) => epochOf(b) - epochOf(a) || (a.id < b.id ? -1 : 1);
 
 export function createMemoryStore(): IncidentStore {
-  const incidents = new Map<string, Incident>();
+  const records = new Map<string, { incident: Incident; until: number }>();
   const settings = new Map<string, SpaceSettings>();
   const claims = new Map<string, number>();
+  const notified = new Set<string>();
   const intents = new Map<string, { intent: AgentIntent; until: number }>();
+  const markers = new Map<string, number>();
+  const ownWrites = new Map<string, { message: string; until: number }>();
+  /** Incidents that have not expired, like KVS keys past their TTL. */
+  const live = (): Incident[] =>
+    [...records.values()].filter((r) => r.until > Date.now()).map((r) => r.incident);
+  const find = (id: string) => {
+    const r = records.get(id);
+    return r && r.until > Date.now() ? r : undefined;
+  };
+  const markerKey = (pageId: string, message: string) => `${pageId}\u0000${message}`;
   const newest = (keep: (i: Incident) => boolean, limit: number, from = 0) =>
-    [...incidents.values()]
+    live()
       .filter(keep)
       .sort(newestFirst)
       .slice(from, from + limit)
       .map((i) => structuredClone(i));
   return {
     async put(i) {
-      epochOf(i);
-      if (incidents.has(i.id)) return false;
-      incidents.set(i.id, structuredClone(i));
+      const ttl = incidentTtl(i);
+      if (find(i.id)) return false;
+      records.set(i.id, { incident: structuredClone(i), until: Date.now() + ttl * 1000 });
       return true;
     },
     async get(id) {
-      const i = incidents.get(id);
-      return i && structuredClone(i);
+      const r = find(id);
+      return r && structuredClone(r.incident);
     },
     async update(id, patch, opts) {
-      const cur = incidents.get(id);
-      if (!cur) return undefined;
-      const next = applyPatch(cur, patch, opts);
+      const r = find(id);
+      if (!r) return undefined;
+      const next = applyPatch(r.incident, patch, opts);
       if (next === false) return false;
-      incidents.set(id, next);
+      r.incident = next;
       return structuredClone(next);
     },
     async listBySpace(spaceId, limit) {
@@ -187,16 +267,16 @@ export function createMemoryStore(): IncidentStore {
       const keep = (i: Incident) => spaceId === undefined || i.spaceId === spaceId;
       const from = Number(cursor ?? 0);
       const page = newest(keep, limit, from);
-      const total = [...incidents.values()].filter(keep).length;
+      const total = live().filter(keep).length;
       return { incidents: page, cursor: from + limit < total ? String(from + limit) : undefined };
     },
     async openForPage(pageId) {
-      return [...incidents.values()]
+      return live()
         .filter((i) => i.pageId === pageId && NEEDS_DECISION.has(i.status))
         .map((i) => structuredClone(i));
     },
     async forPage(pageId) {
-      return [...incidents.values()]
+      return live()
         .filter((i) => i.pageId === pageId)
         .sort(newestFirst)
         .map((i) => structuredClone(i));
@@ -204,9 +284,9 @@ export function createMemoryStore(): IncidentStore {
     async getSettings(spaceId) {
       return { ...(settings.get(spaceId) ?? DEFAULT_SETTINGS) };
     },
-    async setSettings(spaceId, s) {
+    async setSettings(spaceId, s, by) {
       assertSettings(s);
-      settings.set(spaceId, { ...s });
+      settings.set(spaceId, storedSettings(s, by));
     },
     async claimRestore(id) {
       const now = Date.now();
@@ -227,6 +307,26 @@ export function createMemoryStore(): IncidentStore {
     async deleteIntent(id) {
       intents.delete(id);
     },
+    async putWriteMarker(pageId, message) {
+      markers.set(markerKey(pageId, message), Date.now() + WRITE_MARKER_TTL_SECONDS * 1000);
+    },
+    async consumeWriteMarker(pageId, version, message) {
+      const own = ownWrites.get(`${pageId}:${version}`);
+      if (own && own.until > Date.now()) return own.message === message;
+      const key = markerKey(pageId, message);
+      if ((markers.get(key) ?? 0) <= Date.now()) return false;
+      ownWrites.set(`${pageId}:${version}`, { message, until: Date.now() + OWN_WRITE_TTL_SECONDS * 1000 });
+      markers.delete(key);
+      return true;
+    },
+    async deleteWriteMarker(pageId, message) {
+      markers.delete(markerKey(pageId, message));
+    },
+    async claimNotification(id) {
+      if (notified.has(id)) return false;
+      notified.add(id);
+      return true;
+    },
   };
 }
 
@@ -240,6 +340,12 @@ export function createMemoryStore(): IncidentStore {
  *   restore-claim:<pageId>:<version>               restore claim, FAIL_IF_EXISTS with a TTL; deleted by
  *                                                  its holder when done (see claimRestore)
  *   agent-intent:<pageId>:<version>                AgentIntent with a TTL (see AgentIntent)
+ *   write-marker:<pageId>:<sha256(message)>        a write Edit Guard is about to make, 10 min TTL
+ *   own-write:<pageId>:<version>                   { hash } of the marker that version consumed, 1 h TTL
+ *   notified:<pageId>:<version>                    notification claim, FAIL_IF_EXISTS, 1 day TTL
+ *
+ * Incident records and their space and recent keys expire INCIDENT_TTL_SECONDS (90 days) after the
+ * incident time. Every write of a record (put, update) passes the time left, so an update never extends it.
  *
  * The space and recent keys are deterministic for an incident (derived from `at` and `id`), so writing it twice is a
  * harmless overwrite. invertedEpochMs = 9999999999999 - epoch ms, zero-padded to 13 digits, so
@@ -260,6 +366,10 @@ const incKey = (id: string) => `inc:${id}`;
 const settingsKey = (spaceId: string) => `settings:${spaceId}`;
 const claimKey = (id: string) => `restore-claim:${id}`;
 const intentKey = (id: string) => `agent-intent:${id}`;
+const markerKey = (pageId: string, hash: string) => `write-marker:${pageId}:${hash}`;
+const ownWriteKey = (pageId: string, version: number) => `own-write:${pageId}:${version}`;
+const notifyKey = (id: string) => `notified:${id}`;
+const seconds = (value: number) => ({ value, unit: 'SECONDS' as const });
 const spacePrefix = (spaceId: string) => `space:${spaceId}:`;
 const RECENT_PREFIX = 'recent:';
 const MAX_EPOCH = 9_999_999_999_999;
@@ -314,7 +424,7 @@ export function createKvsStore(): IncidentStore {
     async put(i) {
       let stored = i;
       try {
-        await kvs.set(incKey(i.id), i, { keyPolicy: 'FAIL_IF_EXISTS' });
+        await kvs.set(incKey(i.id), i, { keyPolicy: 'FAIL_IF_EXISTS', ttl: seconds(incidentTtl(i)) });
       } catch (e) {
         // Do not depend on the exact error code for "already exists": re-read and decide.
         const existing = await get(i.id);
@@ -323,7 +433,8 @@ export function createKvsStore(): IncidentStore {
       }
       // Index the stored record: a losing put may carry another time (the tool and the trigger both
       // record an agent's confirmed write), and its own keys would list the incident twice.
-      await Promise.all([spaceKey(stored), recentKey(stored)].map((k) => kvs.set(k, stored.id)));
+      const ttl = seconds(incidentTtl(stored));
+      await Promise.all([spaceKey(stored), recentKey(stored)].map((k) => kvs.set(k, stored.id, { ttl })));
       return stored === i;
     },
     get,
@@ -332,7 +443,7 @@ export function createKvsStore(): IncidentStore {
       if (!cur) return undefined;
       const next = applyPatch(cur, patch, opts);
       if (next === false) return false;
-      await kvs.set(incKey(id), next);
+      await kvs.set(incKey(id), next, { ttl: seconds(incidentTtl(next)) });
       return next;
     },
     listBySpace: async (spaceId, limit) => (await listIndex(spacePrefix(spaceId), limit)).incidents,
@@ -348,9 +459,9 @@ export function createKvsStore(): IncidentStore {
     async getSettings(spaceId) {
       return { ...DEFAULT_SETTINGS, ...(await kvs.get<SpaceSettings>(settingsKey(spaceId))) };
     },
-    async setSettings(spaceId, s) {
+    async setSettings(spaceId, s, by) {
       assertSettings(s);
-      await kvs.set(settingsKey(spaceId), { autoRestore: s.autoRestore, sensitivity: s.sensitivity });
+      await kvs.set(settingsKey(spaceId), storedSettings(s, by));
     },
     async claimRestore(id) {
       try {
@@ -376,6 +487,38 @@ export function createKvsStore(): IncidentStore {
     getIntent: (id) => kvs.get<AgentIntent>(intentKey(id)),
     async deleteIntent(id) {
       await kvs.delete(intentKey(id));
+    },
+    async putWriteMarker(pageId, message) {
+      await kvs.set(markerKey(pageId, messageHash(message)), { at: new Date().toISOString() }, {
+        ttl: seconds(WRITE_MARKER_TTL_SECONDS),
+      });
+    },
+    async consumeWriteMarker(pageId, version, message) {
+      const hash = messageHash(message);
+      const own = await kvs.get<{ hash: string }>(ownWriteKey(pageId, version));
+      if (own) return own.hash === hash;
+      if ((await kvs.get(markerKey(pageId, hash))) === undefined) return false;
+      // Not atomic: two copies of one event may both get here, which is harmless (same version). A crash
+      // between the two writes leaves the marker until its TTL ends.
+      await kvs.set(ownWriteKey(pageId, version), { hash }, { ttl: seconds(OWN_WRITE_TTL_SECONDS) });
+      await kvs.delete(markerKey(pageId, hash));
+      return true;
+    },
+    async deleteWriteMarker(pageId, message) {
+      await kvs.delete(markerKey(pageId, messageHash(message)));
+    },
+    async claimNotification(id) {
+      try {
+        await kvs.set(
+          notifyKey(id),
+          { at: new Date().toISOString() },
+          { keyPolicy: 'FAIL_IF_EXISTS', ttl: seconds(NOTIFY_CLAIM_TTL_SECONDS) },
+        );
+        return true;
+      } catch (e) {
+        if ((await kvs.get(notifyKey(id))) === undefined) throw e;
+        return false;
+      }
     },
   };
 }

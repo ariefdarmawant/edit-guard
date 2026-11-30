@@ -174,7 +174,7 @@ describe('onPageUpdate', () => {
   });
 
   it('leaves a wipe open when auto-restore is off for the space', async () => {
-    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal' });
+    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', notify: true });
     const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
     await onPageUpdate(event(2), deps(client));
     expect(client.restoreVersion).not.toHaveBeenCalled();
@@ -187,7 +187,7 @@ describe('onPageUpdate', () => {
     const { client } = fakeClient([{ storage: forty.before }, { storage: forty.after }]);
     await onPageUpdate(event(2), deps(client));
     expect(await incidents()).toEqual([]);
-    await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'strict' });
+    await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'strict', notify: true });
     await onPageUpdate(event(2), deps(client));
     expect((await incidents()).map((i) => i.report.level)).toEqual(['flag']);
   });

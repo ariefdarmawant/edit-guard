@@ -35,6 +35,9 @@ export type UiDeps = {
 /** Where the call comes from: the byline of one page, or the space page of one space. */
 export type Scope = { pageId?: string; spaceId?: string };
 
+/** Who makes the call: the signed-in user (or the user behind an agent). Recorded for the audit trail. */
+export type Actor = { accountId?: string };
+
 export type PageStatus = {
   /** Incidents that still need a decision, newest first. */
   open: Incident[];
@@ -115,7 +118,7 @@ export const MESSAGES = {
   dismissNotAllowed: 'This edit was already handled, so there is nothing to dismiss.',
   notAdmin: 'Only space admins can change Edit Guard settings.',
   permissionCheckFailed: 'Edit Guard could not check your permissions. Try again in a moment.',
-  badSettings: 'Choose auto-restore on or off, and a sensitivity of normal or strict.',
+  badSettings: 'Choose auto-restore on or off, page comments on or off, and a sensitivity of normal or strict.',
   saved: 'Settings saved.',
 } as const;
 
@@ -375,7 +378,10 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     /** Space admins only, checked as the user with the space's permitted operations. */
-    async setSettings({ spaceId, settings }: { spaceId: string; settings: SpaceSettings }): Promise<SaveResult> {
+    async setSettings(
+      { spaceId, settings }: { spaceId: string; settings: SpaceSettings },
+      actor: Actor = {},
+    ): Promise<SaveResult> {
       let ops: Operation[];
       try {
         ops = await client.spaceOperations(spaceId);
@@ -397,13 +403,14 @@ export function createUiHandlers(deps: UiDeps) {
         return { ok: false, message: MESSAGES.notAdmin };
       }
       try {
-        await store.setSettings(spaceId, settings);
+        await store.setSettings(spaceId, settings, actor.accountId);
       } catch (e) {
         if (e instanceof TypeError) return { ok: false, message: MESSAGES.badSettings };
         throw e;
       }
       const saved = await store.getSettings(spaceId);
-      logAction({ action: 'settings', spaceId, result: 'saved', ...saved });
+      const { autoRestore, sensitivity, notify } = saved;
+      logAction({ action: 'settings', spaceId, result: 'saved', autoRestore, sensitivity, notify });
       return { ok: true, settings: saved, message: MESSAGES.saved };
     },
   };
@@ -412,6 +419,7 @@ export function createUiHandlers(deps: UiDeps) {
 /* Forge wiring: the UI resolver (byline and space page share it) and the byline title function. */
 
 type ForgeContext = {
+  accountId?: unknown;
   extension?: { content?: { id?: unknown }; space?: { id?: unknown; key?: unknown } };
 };
 
@@ -438,8 +446,13 @@ function need<T>(v: T | undefined, what: string): T {
 
 type Req = { payload?: Record<string, unknown>; context?: unknown };
 const resolver = new Resolver();
-const define = (name: string, fn: (payload: Record<string, unknown>, scope: Scope) => Promise<unknown>) =>
-  resolver.define(name, async ({ payload, context }: Req) => fn(payload ?? {}, await scopeOf(context)));
+const define = (
+  name: string,
+  fn: (payload: Record<string, unknown>, scope: Scope, actor: Actor) => Promise<unknown>,
+) =>
+  resolver.define(name, async ({ payload, context }: Req) =>
+    fn(payload ?? {}, await scopeOf(context), { accountId: str((context as ForgeContext | undefined)?.accountId) }),
+  );
 
 define('pageStatus', async (_p, s) => live().pageStatus({ pageId: need(s.pageId, 'a page') }));
 define('restore', async (p, s) => live().restore({ incidentId: String(p.incidentId ?? '') }, s));
@@ -449,8 +462,8 @@ define('spaceList', async (p, s) =>
   live().spaceList({ spaceId: need(s.spaceId, 'a space'), limit: Number(p.limit ?? DEFAULT_LIMIT) }),
 );
 define('getSettings', async (_p, s) => live().getSettings({ spaceId: need(s.spaceId, 'a space') }));
-define('setSettings', async (p, s) =>
-  live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }),
+define('setSettings', async (p, s, a) =>
+  live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }, a),
 );
 
 export const uiResolver = resolver.getDefinitions();

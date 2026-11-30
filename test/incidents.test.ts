@@ -54,7 +54,14 @@ vi.mock('@forge/kvs', () => {
   };
 });
 
-import { createKvsStore, createMemoryStore, DEFAULT_SETTINGS, INTENT_TTL_SECONDS } from '../src/store/incidents';
+import {
+  createKvsStore,
+  createMemoryStore,
+  DEFAULT_SETTINGS,
+  INCIDENT_TTL_SECONDS,
+  INTENT_TTL_SECONDS,
+  WRITE_MARKER_TTL_SECONDS,
+} from '../src/store/incidents';
 import type { AgentIntent, Incident, IncidentStore } from '../src/store/incidents';
 
 const report = {
@@ -170,9 +177,11 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
 
   it('setSettings rejects malformed input', async () => {
     const bad = [
-      { autoRestore: 'yes', sensitivity: 'normal' },
-      { autoRestore: true, sensitivity: 'loud' },
-      { autoRestore: true },
+      { autoRestore: 'yes', sensitivity: 'normal', notify: true },
+      { autoRestore: true, sensitivity: 'loud', notify: true },
+      { autoRestore: true, notify: true },
+      { autoRestore: true, sensitivity: 'normal' },
+      { autoRestore: true, sensitivity: 'normal', notify: 'yes' },
       null,
     ];
     for (const b of bad) await expect(store.setSettings('s1', b as never)).rejects.toThrow(TypeError);
@@ -264,12 +273,67 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect(await store.getIntent('p1:5')).toBeUndefined();
   });
 
-  it('settings default to autoRestore on, normal sensitivity, and round-trip', async () => {
-    expect(await store.getSettings('s1')).toEqual({ autoRestore: true, sensitivity: 'normal' });
-    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: true, sensitivity: 'normal' });
-    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict' });
-    expect(await store.getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict' });
+  it('settings default to autoRestore on, normal sensitivity, comments on, and round-trip', async () => {
+    expect(await store.getSettings('s1')).toEqual({ autoRestore: true, sensitivity: 'normal', notify: true });
+    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: true, sensitivity: 'normal', notify: true });
+    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', notify: false });
+    expect(await store.getSettings('s1')).toMatchObject({ autoRestore: false, sensitivity: 'strict', notify: false });
     expect(await store.getSettings('s2')).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it('setSettings records who saved them and when, and ignores audit fields from the caller', async () => {
+    const t0 = Date.now();
+    await store.setSettings(
+      's1',
+      { autoRestore: true, sensitivity: 'normal', notify: false, updatedBy: 'forged', updatedAt: '2000-01-01T00:00:00.000Z' },
+      'acct-admin',
+    );
+    const s = await store.getSettings('s1');
+    expect(s.updatedBy).toBe('acct-admin');
+    expect(Date.parse(s.updatedAt ?? '')).toBeGreaterThanOrEqual(t0 - 1000);
+    await store.setSettings('s1', { autoRestore: true, sensitivity: 'normal', notify: true });
+    expect((await store.getSettings('s1')).updatedBy).toBeUndefined();
+  });
+
+  it.each(['restored', 'kept', 'dismissed'] as const)(
+    'clears the removed text and section titles once a person resolves the incident (%s)',
+    async (status) => {
+      await store.put(inc({ version: 2, status: 'auto-restored', report: { ...report, removedHeadings: ['Mitigation'] } }));
+      const out = await store.update('p1:2', { status }, { expect: 'auto-restored' });
+      expect(out && out.report).toMatchObject({ excerpt: '', removedHeadings: [], level: 'flag', textRemovedRatio: 0.6 });
+      expect((await store.get('p1:2'))?.report).toMatchObject({ excerpt: '', removedHeadings: [] });
+    },
+  );
+
+  it.each(['open', 'changed-since', 'auto-restored'] as const)('keeps the removed text while the status is %s', async (status) => {
+    await store.put(inc({ version: 2, report: { ...report, removedHeadings: ['Mitigation'] } }));
+    await store.update('p1:2', { status });
+    expect((await store.get('p1:2'))?.report).toMatchObject({ excerpt: 'gone', removedHeadings: ['Mitigation'] });
+  });
+
+  it('a write marker is consumed once by the version it marks, and that version stays recognised', async () => {
+    const msg = 'Restored by Edit Guard (edit 4 removed 100% of text)';
+    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(false);
+    await store.putWriteMarker('p1', msg);
+    expect(await store.consumeWriteMarker('p2', 5, msg)).toBe(false);
+    expect(await store.consumeWriteMarker('p1', 5, msg + ' ')).toBe(false);
+    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(true);
+    // A redelivered event of the same version is still Edit Guard's own write.
+    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(true);
+    // Another version with the same message is not: the marker is gone.
+    expect(await store.consumeWriteMarker('p1', 6, msg)).toBe(false);
+  });
+
+  it('a deleted write marker is not consumed', async () => {
+    await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
+    await store.deleteWriteMarker('p1', 'Restored by Edit Guard (x)');
+    expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
+  });
+
+  it('claimNotification grants one notification per incident', async () => {
+    expect(await store.claimNotification('p1:2')).toBe(true);
+    expect(await store.claimNotification('p1:2')).toBe(false);
+    expect(await store.claimNotification('p1:3')).toBe(true);
   });
 
   it('returns a copy of defaults so callers cannot mutate them', async () => {
@@ -289,6 +353,38 @@ describe('memory store specifics', () => {
       expect(await store.claimRestore('p1:2')).toBe(false);
       vi.advanceTimersByTime(2_000);
       expect(await store.claimRestore('p1:2')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('memory store record TTLs', () => {
+  it('an incident disappears 90 days after its time, from every read', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(Date.UTC(2026, 10, 29, 10, 0, 0));
+      const store = createMemoryStore();
+      await store.put(inc({ version: 2 }));
+      vi.advanceTimersByTime(INCIDENT_TTL_SECONDS * 1000 - 60_000);
+      expect(await store.get('p1:2')).toBeDefined();
+      vi.advanceTimersByTime(120_000);
+      expect(await store.get('p1:2')).toBeUndefined();
+      expect(await store.listBySpace('s1', 10)).toEqual([]);
+      expect(await store.forPage('p1')).toEqual([]);
+      expect(await store.update('p1:2', { status: 'kept' })).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a write marker expires after WRITE_MARKER_TTL_SECONDS', async () => {
+    vi.useFakeTimers();
+    try {
+      const store = createMemoryStore();
+      await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
+      vi.advanceTimersByTime(WRITE_MARKER_TTL_SECONDS * 1000 + 1000);
+      expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
     } finally {
       vi.useRealTimers();
     }
@@ -333,7 +429,7 @@ describe('KVS store specifics', () => {
   it('uses one record key, one space key and one recent key per incident, and a settings key', async () => {
     const store = createKvsStore();
     await store.put(inc({ version: 2 }));
-    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict' });
+    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', notify: true });
     const keys = [...data.keys()].sort();
     expect(keys).toHaveLength(4);
     expect(keys[0]).toBe('inc:p1:2');
@@ -342,6 +438,49 @@ describe('KVS store specifics', () => {
     expect(keys[3]).toMatch(/^space:s1:\d{13}:p1:2$/);
     expect(data.get(keys[1])).toBe('p1:2');
     expect(data.get(keys[3])).toBe('p1:2');
+  });
+
+  it('writes the record and both index keys with a TTL that ends 90 days after the incident time', async () => {
+    const store = createKvsStore();
+    const at = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    await store.put(inc({ version: 2, at }));
+    const left = 80 * 86_400;
+    for (const k of data.keys()) {
+      const ttl = (setOptions.get(k) as { ttl?: { value: number; unit: string } }).ttl;
+      expect(ttl?.unit, k).toBe('SECONDS');
+      expect(Math.abs((ttl?.value ?? 0) - left), k).toBeLessThan(60);
+    }
+    // An update keeps the same end, it does not restart the 90 days.
+    await store.update('p1:2', { status: 'dismissed' });
+    const ttl = (setOptions.get('inc:p1:2') as { ttl: { value: number } }).ttl;
+    expect(Math.abs(ttl.value - left)).toBeLessThan(60);
+  });
+
+  it('caps the TTL at 90 days for an incident time in the future', async () => {
+    const store = createKvsStore();
+    await store.put(inc({ version: 2, at: new Date(Date.now() + 86_400_000).toISOString() }));
+    expect((setOptions.get('inc:p1:2') as { ttl: { value: number } }).ttl.value).toBe(INCIDENT_TTL_SECONDS);
+  });
+
+  it('keys a write marker by page and a hash of the message, with a 10 minute TTL', async () => {
+    const store = createKvsStore();
+    await store.putWriteMarker('4423681', 'Restored by Edit Guard (edit 4 removed 100% of text, 1 table)');
+    const [key] = [...data.keys()];
+    expect(key).toMatch(/^write-marker:4423681:[0-9a-f]{64}$/);
+    expect(setOptions.get(key)).toEqual({ ttl: { value: WRITE_MARKER_TTL_SECONDS, unit: 'SECONDS' } });
+    expect(WRITE_MARKER_TTL_SECONDS).toBe(600);
+    expect(await store.consumeWriteMarker('4423681', 5, 'Restored by Edit Guard (edit 4 removed 100% of text, 1 table)')).toBe(true);
+    expect(data.has(key)).toBe(false);
+  });
+
+  it('settings saved before notify existed read as notify on', async () => {
+    data.set('settings:s1', { autoRestore: false, sensitivity: 'strict' });
+    expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', notify: true });
+  });
+
+  it('claimNotification writes notified:<id> with FAIL_IF_EXISTS', async () => {
+    await createKvsStore().claimNotification('p1:2');
+    expect(setOptions.get('notified:p1:2')).toMatchObject({ keyPolicy: 'FAIL_IF_EXISTS' });
   });
 
   it('putIntent writes agent-intent:<id> with a TTL, and no other key', async () => {
