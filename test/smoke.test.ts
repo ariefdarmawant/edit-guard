@@ -29,9 +29,17 @@ describe('app skeleton', () => {
     }
   });
 
-  it('the MCP module lists the four Edit Guard tools, each an action, and the spike action is gone', () => {
+  it('the MCP module lists the seven Edit Guard tools, each an action, and the spike action is gone', () => {
     const manifest = readFileSync(new URL('../manifest.yml', import.meta.url), 'utf8');
-    const tools = ['get-page', 'safe-update-page', 'list-flagged-edits', 'restore-page'];
+    const tools = [
+      'get-page',
+      'edit-section',
+      'append-to-page',
+      'replace-text',
+      'safe-update-page',
+      'list-flagged-edits',
+      'restore-page',
+    ];
     const mcp = manifest.split(/^  rovo:mcp:\n/m)[1]?.split(/^  \S/m)[0] ?? '';
     expect([...mcp.matchAll(/^ {8}- ([\w-]+)$/gm)].map((m) => m[1])).toEqual(tools);
     const actions = manifest.split(/^  action:\n/m)[1]?.split(/^  \S/m)[0] ?? '';
