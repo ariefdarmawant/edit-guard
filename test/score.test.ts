@@ -382,6 +382,63 @@ describe('scoreEdit report: removed section titles (A7)', () => {
   });
 });
 
+describe('scoreEdit: how tables are judged (noise cut, fix round 1)', () => {
+  const both = ['normal', 'strict'] as const;
+  const para = '<p>' + 'The platform team reviews open incidents every Monday and assigns an owner to each. '.repeat(4) + '</p>';
+  const row = (cells: string[]) => `<tr>${cells.map((c) => `<td><p>${c}</p></td>`).join('')}</tr>`;
+  const statusTable = (rows: string[][]) =>
+    `<table><tbody><tr><th><p>Incident</p></th><th><p>State</p></th><th><p>Owner</p></th></tr>${rows.map(row).join('')}</tbody></table>`;
+  const week1 = [['INC-101', 'Open', 'Alice'], ['INC-102', 'Open', 'Dmitri'], ['INC-103', 'Closed', 'Priya']];
+  const week2 = [['INC-101', 'Closed', 'Bob'], ['INC-102', 'Open', 'Dmitri'], ['INC-103', 'Closed', 'Priya']];
+
+  it.each(both)('never counts a kept table as lost: one row rewritten in a weekly status table (%s)', (s) => {
+    const report = scoreEdit(para + statusTable(week1), para + statusTable(week2), s);
+    expect(report.textRemovedRatio).toBe(0);
+    expect(report.lost.tables).toBe(0);
+    expect(report.level).toBe('ignore');
+  });
+
+  it.each(both)("the reviewer's case: a one-row table, 'Open / Alice' changed to 'Closed / Bob' (%s)", (s) => {
+    const t = (state: string, owner: string) => `<table><tbody>${row([state, owner])}</tbody></table>`;
+    const report = scoreEdit(para + t('Open', 'Alice'), para + t('Closed', 'Bob'), s);
+    expect(report.lost.tables).toBe(0);
+    expect(report.level).toBe('ignore');
+  });
+
+  it('never counts a kept table as lost, even with every cell rewritten', () => {
+    const rewritten = week1.map(([id]) => [id.replace('INC', 'BUG'), 'Triaged', 'Unassigned']);
+    expect(scoreEdit(para + statusTable(week1), para + statusTable(rewritten), 'strict').lost.tables).toBe(0);
+  });
+
+  it('counts only the missing table when one table is deleted and another kept with new cells', () => {
+    const other = '<table><tbody><tr><td><p>Escalation phone bridge</p></td><td><p>+1 555 0100 extension 4471</p></td></tr></tbody></table>';
+    const report = scoreEdit(para + statusTable(week1) + other, para + statusTable(week2), 'normal');
+    expect(report.lost.tables).toBe(1);
+  });
+
+  const symbols = '<table><tbody><tr><td><p>-</p></td><td><p>\u2713</p></td></tr><tr><td><p>\u2713</p></td><td><p>-</p></td></tr></tbody></table>';
+  const imagesOnly =
+    '<table><tbody><tr><td><ac:image><ri:attachment ri:filename="a.png" /></ac:image></td></tr></tbody></table>';
+  const macroOnly =
+    '<table><tbody><tr><td><ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">OPS-1</ac:parameter></ac:structured-macro></td></tr></tbody></table>';
+
+  it.each([
+    ['only symbols', symbols],
+    ['only an image', imagesOnly],
+    ['only a macro', macroOnly],
+  ])('counts a deleted table with no words (%s) as lost, and flags losing it', (_name, t) => {
+    for (const s of both) {
+      const report = scoreEdit(para + t, para, s);
+      expect(report.lost.tables).toBe(1);
+      expect(report.level).toBe('flag');
+    }
+  });
+
+  it('does not count a kept table with no words as lost', () => {
+    expect(scoreEdit(para + symbols, para + symbols.replace('-', '\u2713'), 'strict').lost.tables).toBe(0);
+  });
+});
+
 describe('scoreEdit: noise cut (N1), on the demo pages', () => {
   const body = (title: string) => {
     const page = demo.pages.find((p) => p.title === title);

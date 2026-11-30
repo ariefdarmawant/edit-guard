@@ -249,7 +249,7 @@ Deployed to development as **5.4.0** (minor: one new module, no scope change; th
 
 Scorer (`src/score/damage.ts`, named constants with a reason each):
 
-- A table counts as lost only when at least half of its own text is gone (`TABLE_LOST_TEXT_RATIO` 0.5), wherever a lost table counts: every table lost, the structural count, and a table or image lost with 25% of the text. `analyzeStorage` now records which blocks sit in each table (`tableBlocks`). The after-version's words are matched once each, the text outside tables first, so words the kept prose shares cannot stand in for a deleted table. A table with no text is never counted as lost.
+- How tables are judged (as changed in fix round 1, below): a table can count as lost only when the number of tables drops. Of a drop by n, at most n tables are lost: first missing tables whose words are mostly (at least half, `TABLE_LOST_TEXT_RATIO` 0.5) not found in the after-version, then, for the rest of n, tables that had no words (only symbols, images or macros). A kept table never counts, however its cells changed; text it lost counts in the text ratio. This applies wherever a lost table counts: every table lost, the structural count, and a table or image lost with 25% of the text. `analyzeStorage` records which blocks sit in each table (`tableBlocks`). The after-version's words are matched once each, the text outside tables first, so words the kept prose shares cannot stand in for a deleted table.
 - A lost link is half a structural loss, rounded down after summing (`LINK_LOSS_WEIGHT`).
 - "Lost every image" flags only on a page that had 2 or more (`LOST_ALL_IMAGES_MIN`).
 - Section rule (`SECTION_LOSS`): 2 headings lost with 25% of the text flags at both levels; strict also flags 1 heading with 15%.
@@ -270,12 +270,24 @@ All-spaces page (`confluence:globalPage`, key `edit-guard-all-spaces`, title "Ed
 - Every row passes the as-user view check (a failed check leaves the row out). Every action from this page re-checks the incident's page as the user first; a page the user cannot view is answered as not found, with no write and no permission call.
 - Space names: one as-user v2 `GET /wiki/api/v2/spaces?ids=...&limit=n` per 100 ids [`ids` and the scope `read:space:confluence` from the v2 reference page; the response fields `key` and `name` are an assumption, unverified live]. If it fails, the rows still list, marked "Unknown space".
 
-Not checked live yet (no site access in this run): where Confluence puts the global page (the guide says Apps in the top navigation [unverified]), that `context.moduleKey` reaches the resolver (it is in the `@forge/bridge` FullContext type), the spaces call, and the new sensitivity and comments copy on the space page.
+Checked live by the controller on 5.4.0:
+
+- The all-spaces page is in the left sidebar under Apps > Your apps > "Edit Guard (Development)" (not the top navigation, as the guide first said). It listed rows from both test spaces with their space names, newest first, with Restore, Keep the edit instead, Compare and Dismiss as each status allows, and no settings. So `context.moduleKey` reaches the resolver and the spaces call returns names.
+- On the EGSPIKE runbook, with the space on the default comments setting: deleting only Triage logged level `ignore`; deleting Detection and Triage logged level `flag`, action `flagged`, and no page comment was posted.
+
+Not checked live: the new sensitivity and comments copy on the space page, and the legacy `notify: false` space reading as "Never".
+
+### Fix round 1 (review)
+
+- A kept table whose cells were rewritten counted as lost on 5.4.0 (the reviewer's case: one table kept, a row "Open / Alice" changed to "Closed / Bob", flagged at both levels with 0% of text removed). Now only a drop in the number of tables can lose one (rule above).
+- A deleted table with no words (only "-" or a check mark, or only images or macros) scored ignore on 5.4.0, counted as text-less. Now it counts as lost when the number of tables drops.
+- Tests: the reviewer's case at both levels, a kept table with every cell rewritten, one table deleted while another is kept with new cells (1 lost), deleted tables of symbols, an image or a macro (lost, flag at both levels), a kept word-less table (not lost). The brief's cases still pass (table to a bullet list: ignore; table deleted with its text: flag).
+- Known edge: a drop in the count is matched to tables by their words, so if a table with words is turned into a list on a page that also has a word-less table that stays, the word-less table is counted as lost.
 
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
-- **Padding passes the scorer.** A wipe that leaves empty headings, an empty table or filler text can stay under the thresholds (headings are counted, not their content; a table counts by whether its words survive; text is a share of characters).
+- **Padding passes the scorer.** A wipe that leaves empty headings, an empty table or filler text can stay under the thresholds (headings are counted, not their content; a table counts only when the number of tables drops; text is a share of characters).
 - **Auto-restore puts back content someone removed on purpose.** To remove sensitive text for good: choose Keep the edit instead, then delete the older versions that hold the text from page history (the current version cannot be deleted). Keep clears Edit Guard's excerpt and section titles (src/store/incidents.ts, `RESOLVED`).
 - **A confirmed agent write is the agent vouching for itself.** The reason is recorded and shown as not checked; nothing verifies it.
 - **Pages the app cannot see are not protected.** If a page is restricted to specific people and Edit Guard is not among them (Confluence lists "Edit Guard - Can edit" in the Share dialog for pages the app created; for other restricted pages it is presumably absent unless added [assumption, not tested]), observed: the app gets **no event** for edits, and an **app-side read of the page fails**. A manual one-click restore as the user (who can see the page) is **unverified**: the spike's app-side guard threw before it ran. Fix for the user: add Edit Guard to the page's restrictions. Owner step 4; S1 and S2.

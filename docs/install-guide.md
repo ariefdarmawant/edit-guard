@@ -54,11 +54,11 @@ The same page has three settings, for space admins only:
 
 - **Restore wiped pages automatically**, on by default.
 - **Page comments**: when Edit Guard adds a comment that mentions the editor. "Only after Edit Guard restores a page automatically" is the default. "Also when Edit Guard flags an edit for review" comments on flags too, for example "Edit Guard flagged edit N by @you: it removed 58% of text, 3 headings. Review it from Edit Guard on this page." "Never" turns comments off. Spaces set up before this setting existed keep comments off if they had switched them off, and otherwise get the default.
-- **Sensitivity.** Normal flags an edit that removes half of the text, two sections with a quarter of the text, or three headings, tables, images or macros; two removed links count as one. Strict flags at 30% of the text, one section with 15% of the text, or two such items. At both levels an edit is flagged too when it removes every table, or every image of a page that had two or more. A table counts as removed only when at least half of its text is gone, so turning a table into a list is not flagged. Removing a few dead links or a page's one image is not flagged either.
+- **Sensitivity.** Normal flags an edit that removes half of the text, two sections with a quarter of the text, or three headings, tables, images or macros; two removed links count as one. Strict flags at 30% of the text, one section with 15% of the text, or two such items. At both levels an edit is flagged too when it removes every table, or every image of a page that had two or more. A table counts as removed only when the page has fewer tables and its words are gone, so editing a table that stays, or turning one into a list, is not flagged. Removing a few dead links or a page's one image is not flagged either.
 
 ### e. Every space in one list (about 30 seconds)
 
-1. Open Apps in the Confluence top navigation and choose Edit Guard.
+1. In the left sidebar, open Apps, then Your apps, and choose Edit Guard (on a development install it reads "Edit Guard (Development)").
 2. The list shows the edits of every space, newest first, with the space each one is in, and the same Restore, Compare, Keep the edit instead and Dismiss buttons. It lists only pages you can view; edits on other pages are left out entirely. There are no settings here; they stay on each space's Edit Guard page.
 
 ## 4. Optional: AI agent tools through MCP
@@ -106,6 +106,7 @@ Find the page id in the page URL (the number after `/pages/`). Then ask:
 - **The MCP tools need an org admin** to switch on "Expose tools to MCP-compatible apps", and Rovo active on the organization. `rovo:mcp` is a Preview module.
 - **Confluence pages only.** No Jira issues, blog posts, whiteboards, databases or comments.
 - **Moving content counts as removing it.** Moving half a page to a child page is flagged, because Edit Guard sees one page at a time. The restore is one click and the edit can be dismissed.
+- **How tables are judged.** A table counts as removed only when the page has fewer tables after the edit, and then only a missing table whose words are mostly (at least half) not found anywhere on the page, or that had no words at all (only symbols, images or macros). Editing the cells of a table that stays never counts as removing it; text it loses still counts toward the share of text removed.
 
 Support: `<SUPPORT_EMAIL>`
 
@@ -132,6 +133,6 @@ Clean-site check (not yet done; needs a second demo site that has never seen the
 - [ ] Provision a new site with `forge site provision` or take a fresh free site, and enable Rovo.
 - [ ] Open the install link from a signed-out browser and install. Note any permission or admin screen the guide does not mention.
 - [ ] Wait two minutes. Run section 2 (the demo pages button) and section 3 exactly as written, with no other knowledge.
-- [ ] Check the byline wording, the Space apps menu path, the Apps menu path to the all-spaces page and the button names against what the guide says.
+- [ ] Check the byline wording, the Space apps menu path, the sidebar path to the all-spaces page (Apps, Your apps) and the button names against what the guide says.
 - [ ] Do the admin step and the Claude Code steps in section 4 as written, on production tool names.
 - [ ] Fix every sentence that did not match what appeared.

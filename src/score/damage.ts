@@ -7,8 +7,8 @@ export type DamageReport = {
   /** Share of the before-text that is gone: max(0, before - after) / before. */
   textRemovedRatio: number;
   /**
-   * Per-element decreases only; additions never show up here. `tables` counts only tables whose text is
-   * mostly gone (TABLE_LOST_TEXT_RATIO), so a table turned into a list is not in it.
+   * Per-element decreases only; additions never show up here. `tables` counts only missing tables whose
+   * words are mostly gone, or that had none (tableLoss), so a table turned into a list is not in it.
    */
   lost: Omit<StorageStats, 'textChars'>;
   /** Up to 200 chars of the largest block that was present before and is missing after. */
@@ -36,7 +36,7 @@ const FLAG_RATIO: Record<Sensitivity, number> = { normal: 0.5, strict: 0.3 };
 const FLAG_STRUCTURAL_LOSSES: Record<Sensitivity, number> = { normal: 3, strict: 2 };
 /** Half a structural loss per link: pruning dead links is routine, and a link alone holds little content. */
 const LINK_LOSS_WEIGHT = 0.5;
-/** A table is lost only when this share of its own text is gone: a table turned into a list keeps its words. */
+/** A missing table is lost only when this share of its words is gone: a table turned into a list keeps them. */
 const TABLE_LOST_TEXT_RATIO = 0.5;
 /** Losing every image flags only from this many: dropping a page's one screenshot is a routine edit. */
 const LOST_ALL_IMAGES_MIN = 2;
@@ -88,13 +88,18 @@ function words(block: string): string[] {
 }
 
 /**
- * How many of the before-version's tables are lost, and how many had text at all. A table is lost when at
- * least TABLE_LOST_TEXT_RATIO of its text (in characters of its words) is missing from the after-version.
- * The after-version's words are matched once each, text outside tables first, so words the kept prose
- * also uses cannot stand in for a deleted table. A table without text is never counted as lost.
+ * How many of the before-version's tables are lost. Only a drop in the number of tables can lose one: a
+ * kept table never counts, however its cells changed (text it lost still counts in the text ratio). When
+ * the number drops by n, at most n tables are lost: first those with words of which at least
+ * TABLE_LOST_TEXT_RATIO (in characters) is missing from the after-version, then, for what is left of n,
+ * tables with no words at all (only symbols, images or macros), which cannot be told apart by their text.
+ * A table whose words all survive (turned into a list, say) is not lost. The after-version's words are
+ * matched once each, text outside tables first, so words the kept prose also uses cannot stand in for a
+ * deleted table.
  */
-function tableLoss(a: StorageAnalysis, b: StorageAnalysis): { lost: number; withText: number } {
-  if (a.tableBlocks.length === 0) return { lost: 0, withText: 0 };
+function tableLoss(a: StorageAnalysis, b: StorageAnalysis): number {
+  const dropped = decrease(a.stats.tables, b.stats.tables);
+  if (dropped === 0) return 0;
   const pool = new Map<string, number>();
   for (const block of b.blocks) for (const w of words(block)) pool.set(w, (pool.get(w) ?? 0) + 1);
   const claim = (w: string): boolean => {
@@ -121,16 +126,19 @@ function tableLoss(a: StorageAnalysis, b: StorageAnalysis): { lost: number; with
     total.set(i, all);
     missing.set(i, gone);
   }
-  let lost = 0;
-  let withText = 0;
+  let mostlyGone = 0;
+  let wordless = 0;
   for (const t of a.tableBlocks) {
     const all = t.reduce((sum, i) => sum + (total.get(i) ?? 0), 0);
-    if (all === 0) continue;
-    withText++;
+    if (all === 0) {
+      wordless++;
+      continue;
+    }
     const gone = t.reduce((sum, i) => sum + (missing.get(i) ?? 0), 0);
-    if (gone >= all * TABLE_LOST_TEXT_RATIO) lost++;
+    if (gone >= all * TABLE_LOST_TEXT_RATIO) mostlyGone++;
   }
-  return { lost, withText };
+  const withWords = Math.min(dropped, mostlyGone);
+  return withWords + Math.min(dropped - withWords, wordless);
 }
 
 /** Largest block of `before` that has no remaining counterpart in `after`. */
@@ -149,10 +157,10 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // page, and a restore is cheap and undoable.
   const textRemovedRatio =
     a.stats.textChars === 0 ? 0 : decrease(a.stats.textChars, b.stats.textChars) / a.stats.textChars;
-  const tables = tableLoss(a, b);
+  const lostTables = tableLoss(a, b);
   const lost = {
     images: decrease(a.stats.images, b.stats.images),
-    tables: tables.lost,
+    tables: lostTables,
     macros: decrease(a.stats.macros, b.stats.macros),
     headings: decrease(a.stats.headings, b.stats.headings),
     links: decrease(a.stats.links, b.stats.links),
@@ -170,7 +178,7 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // Below the same 40-char floor a text ratio is noise: a stub that shrinks is not a risky edit.
   const substantialText = a.stats.textChars >= WIPE_MIN_BEFORE_CHARS;
   const lostAllImages = a.stats.images >= LOST_ALL_IMAGES_MIN && b.stats.images === 0;
-  const lostAllTables = tables.withText > 0 && tables.lost === tables.withText;
+  const lostAllTables = a.stats.tables > 0 && lostTables === a.stats.tables;
   const sectionsLost = SECTION_LOSS[sensitivity].some(
     (r) => lost.headings >= r.headings && textRemovedRatio >= r.textRatio,
   );

@@ -126,8 +126,8 @@ function Settings() {
             />
             <Text size="small" color="color.text.subtle">
               At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2
-              or more. A table counts as removed only when most of its text is gone, so turning a table into a list is
-              not flagged.
+              or more. A table counts as removed only when the page has fewer tables and its words are gone, so editing
+              a table that stays, or turning one into a list, is not flagged.
             </Text>
           </Stack>
           {message ? (
