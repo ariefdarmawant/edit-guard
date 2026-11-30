@@ -96,8 +96,15 @@ let sleep: ReturnType<typeof vi.fn>;
 let log: ReturnType<typeof vi.spyOn>;
 let error: ReturnType<typeof vi.spyOn>;
 
-beforeEach(() => {
+/**
+ * A new install is flag only (D2). Most tests here are about restoring, so they run on a site whose admin
+ * turned auto-restore on in the site default; a space's own settings still win.
+ */
+const AUTO_RESTORE_SITE = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' } as const;
+
+beforeEach(async () => {
   store = createMemoryStore();
+  await store.setSiteSettings(AUTO_RESTORE_SITE);
   sleep = vi.fn(async () => {});
   log = vi.spyOn(console, 'log').mockImplementation(() => {});
   error = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -180,6 +187,28 @@ describe('onPageUpdate', () => {
     expect(client.restoreVersion.mock.calls.length).toBe(calls);
     expect(lines().map((l) => l.action).sort()).toEqual(['duplicate', 'error']);
     expect(await store.claimRestore(`${PAGE}:2`)).toBe(false);
+  });
+
+  it('a new install, with nothing saved anywhere, flags a wipe and restores nothing (D2)', async () => {
+    store = createMemoryStore();
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    expect(client.createFooterComment).not.toHaveBeenCalled();
+    const [i] = await incidents();
+    expect(i).toMatchObject({ status: 'open' });
+    expect(i.report.level).toBe('wipe');
+  });
+
+  it('a space with its own settings keeps them over the site default (D1)', async () => {
+    await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+    const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(2), deps(client));
+    expect(client.restoreVersion).not.toHaveBeenCalled();
+    await store.clearSettings(String(SPACE));
+    const again = fakeClient([{ storage: emptied.before }, { storage: emptied.after }, { storage: emptied.before }, { storage: emptied.after }]);
+    await onPageUpdate(event(4), deps(again.client));
+    expect(again.client.restoreVersion).toHaveBeenCalledTimes(1);
   });
 
   it('leaves a wipe open when auto-restore is off for the space', async () => {
@@ -586,6 +615,7 @@ describe('onPageUpdate', () => {
       expect((await store.get(`${PAGE}:2`))?.status).toBe('auto-restored');
 
       store = createMemoryStore();
+      await store.setSiteSettings(AUTO_RESTORE_SITE);
       await store.putWriteMarker(PAGE, 2, { message: SPOOF, writer: 'app' });
       const own = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF, authorId: APP }]);
       await onPageUpdate(appEvent(2), deps(own.client));

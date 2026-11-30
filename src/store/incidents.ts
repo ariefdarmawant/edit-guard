@@ -78,7 +78,25 @@ export type AgentIntent = {
   at: string;
 };
 
-export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' };
+/**
+ * The built-in default, for a space with no settings of its own on a site with no saved site default: flag
+ * only. A new install restores nothing until an admin turns auto-restore on (site page, space page, or the
+ * demo pages button).
+ */
+export const DEFAULT_SETTINGS: SpaceSettings = { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' };
+
+/** Where a space's settings come from: its own, the site default a Confluence admin saved, or the built-in one. */
+export type SettingsSource = 'space' | 'site' | 'default';
+
+export type ResolvedSettings = {
+  /** The settings in force for the space. */
+  settings: SpaceSettings;
+  source: SettingsSource;
+  /** The site default (saved, or the built-in one), for the space page to show. */
+  site: SpaceSettings;
+  /** Whether a Confluence admin saved a site default. */
+  siteSaved: boolean;
+};
 
 export type UpdateOptions = {
   /** Status the caller believes the incident currently has. A mismatch refuses the update. */
@@ -117,12 +135,21 @@ export interface IncidentStore {
   openForPage(pageId: string): Promise<Incident[]>;
   /** Every incident of one page, newest (by `at`) first. */
   forPage(pageId: string): Promise<Incident[]>;
+  /** The settings in force for a space: its own, else the site default, else DEFAULT_SETTINGS. */
   getSettings(spaceId: string): Promise<SpaceSettings>;
+  /** The settings in force for a space, where they come from, and the site default. */
+  resolveSettings(spaceId: string): Promise<ResolvedSettings>;
   /**
    * Validates and stores the three settings, with `by` (the saving user) and the time as updatedBy/updatedAt.
    * Writes `comments` only, never the old `notify` boolean that getSettings still reads.
    */
   setSettings(spaceId: string, s: SpaceSettings, by?: string): Promise<void>;
+  /** Drops a space's own settings, so it uses the site default again. Idempotent. */
+  clearSettings(spaceId: string): Promise<void>;
+  /** The site default a Confluence admin saved, or DEFAULT_SETTINGS (`saved` false). */
+  getSiteSettings(): Promise<{ settings: SpaceSettings; saved: boolean }>;
+  /** Validates and stores the site default, with `by` and the time, like setSettings. */
+  setSiteSettings(s: SpaceSettings, by?: string): Promise<void>;
   /**
    * Takes the right to write to this incident's page (restore, keep, dismiss) for CLAIM_TTL_SECONDS.
    * Exactly one of several concurrent callers gets true. Holders release it once their outcome is
@@ -285,6 +312,13 @@ function readSettings(raw: unknown): SpaceSettings {
   };
 }
 
+/** Settings in force from a space's stored record and the stored site default (either may be absent). */
+function resolve(own: unknown, site: unknown): ResolvedSettings {
+  const siteSettings = site == null ? { ...DEFAULT_SETTINGS } : readSettings(site);
+  if (own != null) return { settings: readSettings(own), source: 'space', site: siteSettings, siteSaved: site != null };
+  return { settings: { ...siteSettings }, source: site == null ? 'default' : 'site', site: siteSettings, siteSaved: site != null };
+}
+
 function epochOf(i: Incident): number {
   const t = Date.parse(i.at);
   if (Number.isNaN(t)) throw new TypeError(`incident ${i.id}: "at" is not a valid date`);
@@ -297,6 +331,7 @@ const newestFirst = (a: Incident, b: Incident) => epochOf(b) - epochOf(a) || (a.
 export function createMemoryStore(): IncidentStore {
   const records = new Map<string, { incident: Incident }>();
   const settings = new Map<string, SpaceSettings>();
+  let siteSettings: SpaceSettings | undefined;
   const claims = new Map<string, number>();
   const intents = new Map<string, { intent: AgentIntent; until: number }>();
   const markers = new Map<string, WriteMarker>();
@@ -361,11 +396,25 @@ export function createMemoryStore(): IncidentStore {
         .map((i) => structuredClone(i));
     },
     async getSettings(spaceId) {
-      return readSettings(settings.get(spaceId));
+      return resolve(settings.get(spaceId), siteSettings).settings;
+    },
+    async resolveSettings(spaceId) {
+      return resolve(settings.get(spaceId), siteSettings);
     },
     async setSettings(spaceId, s, by) {
       assertSettings(s);
       settings.set(spaceId, storedSettings(s, by));
+    },
+    async clearSettings(spaceId) {
+      settings.delete(spaceId);
+    },
+    async getSiteSettings() {
+      const r = resolve(undefined, siteSettings);
+      return { settings: r.site, saved: r.siteSaved };
+    },
+    async setSiteSettings(s, by) {
+      assertSettings(s);
+      siteSettings = storedSettings(s, by);
     },
     async claimRestore(id) {
       const now = Date.now();
@@ -431,7 +480,10 @@ export function createMemoryStore(): IncidentStore {
  *   space:<spaceId>:<invertedEpochMs>:<id>         one entry per incident, value = incident id
  *   recent:<invertedEpochMs>:<id>                  one entry per incident, value = incident id (all
  *                                                  spaces; incidents recorded before it existed have none)
- *   settings:<spaceId>                             SpaceSettings
+ *   settings:<spaceId>                             SpaceSettings of a space that has its own
+ *   site-settings                                  SpaceSettings: the site default a Confluence admin saved,
+ *                                                  for spaces without their own (no space key can collide:
+ *                                                  every space key starts with settings:)
  *   restore-claim:<pageId>:<version>               restore claim, FAIL_IF_EXISTS with a TTL; deleted by
  *                                                  its holder when done (see claimRestore)
  *   agent-intent:<pageId>:<version>                AgentIntent with a TTL (see AgentIntent)
@@ -470,6 +522,7 @@ export function createMemoryStore(): IncidentStore {
  */
 const incKey = (id: string) => `inc:${id}`;
 const settingsKey = (spaceId: string) => `settings:${spaceId}`;
+const SITE_SETTINGS_KEY = 'site-settings';
 const claimKey = (id: string) => `restore-claim:${id}`;
 const intentKey = (id: string) => `agent-intent:${id}`;
 const markerKey = (pageId: string, version: number) => `write-marker:${pageId}:${version}`;
@@ -512,6 +565,11 @@ async function scanPage(pageId: string): Promise<Incident[]> {
 }
 
 export function createKvsStore(): IncidentStore {
+  // Both read at once: every page event reads its settings, and most spaces will use the site default.
+  const resolveSettings = async (spaceId: string) => {
+    const [own, site] = await Promise.all([kvs.get<unknown>(settingsKey(spaceId)), kvs.get<unknown>(SITE_SETTINGS_KEY)]);
+    return resolve(own, site);
+  };
   const get = async (id: string) => {
     const i = await kvs.get<Incident>(incKey(id));
     return i && !isExpired(i) ? i : undefined;
@@ -576,12 +634,22 @@ export function createKvsStore(): IncidentStore {
     async forPage(pageId) {
       return (await scanPage(pageId)).sort(newestFirst);
     },
-    async getSettings(spaceId) {
-      return readSettings(await kvs.get<unknown>(settingsKey(spaceId)));
-    },
+    getSettings: async (spaceId) => (await resolveSettings(spaceId)).settings,
+    resolveSettings,
     async setSettings(spaceId, s, by) {
       assertSettings(s);
       await kvs.set(settingsKey(spaceId), storedSettings(s, by));
+    },
+    async clearSettings(spaceId) {
+      await kvs.delete(settingsKey(spaceId));
+    },
+    async getSiteSettings() {
+      const r = resolve(undefined, await kvs.get<unknown>(SITE_SETTINGS_KEY));
+      return { settings: r.site, saved: r.siteSaved };
+    },
+    async setSiteSettings(s, by) {
+      assertSettings(s);
+      await kvs.set(SITE_SETTINGS_KEY, storedSettings(s, by));
     },
     async claimRestore(id) {
       try {

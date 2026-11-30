@@ -328,6 +328,25 @@ export const pageOperations = (pageId: string) =>
 export const spaceOperations = (spaceId: string) =>
   operations(route`/wiki/api/v2/spaces/${spaceId}/operations`, `operations of space ${spaceId}`);
 
+/**
+ * Whether the invoking user is a Confluence admin of the site: v1 current user with `expand=operations`
+ * lists `administer` on `application` for them (needs `read:confluence-user`). The Cloud reference shows
+ * the operations field but not that targetType; developers report it on the Atlassian developer
+ * community [unverified live on this site]. Any failure throws, so a missing scope or an outage never
+ * reads as yes or no.
+ */
+export async function isSiteAdmin(): Promise<boolean> {
+  const res = await api.asUser().requestConfluence(route`/wiki/rest/api/user/current?expand=operations`, {
+    headers: { Accept: 'application/json' },
+  });
+  check(res, 'current user');
+  const ops = ((await res.json()) as { operations?: unknown })?.operations;
+  return (
+    Array.isArray(ops) &&
+    ops.some((o) => o?.operation === 'administer' && o?.targetType === 'application')
+  );
+}
+
 /** The numeric id (as a string) of a space key, looked up as the invoking user. */
 export async function spaceIdByKey(key: string): Promise<string | undefined> {
   const res = await api.asUser().requestConfluence(route`/wiki/api/v2/spaces?keys=${key}`, {

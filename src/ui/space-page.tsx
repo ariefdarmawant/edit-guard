@@ -1,24 +1,22 @@
 /* Space page: every damaging edit Edit Guard found in this space, and the space's settings. */
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import ForgeReconciler, {
   Box,
   Heading,
   Inline,
-  Label,
   LoadingButton,
-  RadioGroup,
   SectionMessage,
   Spinner,
   Stack,
   Text,
-  Toggle,
   xcss,
 } from '@forge/react';
-import type { CommentsSetting, SpaceSettings } from '../store/incidents';
-import type { ActionResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
+import type { SpaceSettings } from '../store/incidents';
+import type { ActionResult, ClearResult, DemoResult, SaveResult, SettingsView, SpaceRow } from './resolvers';
 import { call, failed, ResultMessage } from './common';
-import { COMMENT_OPTIONS, SENSITIVITY_OPTIONS } from './copy';
+import { settingsSourceText } from './copy';
 import { ReviewTable, type ReviewList } from './review-table';
+import { LastChanged, SettingsForm } from './settings-form';
 
 const LIMIT = 100;
 
@@ -32,49 +30,65 @@ const panel = xcss({
 
 const loadSpaceList = async (): Promise<ReviewList> => ({ rows: await call<SpaceRow[]>('spaceList', { limit: LIMIT }) });
 
-const commentsOf = (value: string): CommentsSetting =>
-  COMMENT_OPTIONS.find((o) => o.value === value)?.value ?? 'auto-restores';
+/** Where this space's settings come from, who last changed them, and "Use the site default". */
+function Source({ view, onCleared }: { view: SettingsView; onCleared: () => void }) {
+  const [clearing, setClearing] = useState(false);
+  const [message, setMessage] = useState<ClearResult | undefined>();
+  const clear = async () => {
+    setClearing(true);
+    setMessage(undefined);
+    try {
+      const r = await call<ClearResult>('useSiteDefault');
+      setMessage(r);
+      if (r.ok) onCleared();
+    } catch {
+      setMessage({ ok: false, message: failed().message });
+    } finally {
+      setClearing(false);
+    }
+  };
+  return (
+    <Stack space="space.100">
+      <Text>{settingsSourceText(view.source)}</Text>
+      {view.source === 'space' ? (
+        <LastChanged settings={view.settings} />
+      ) : (
+        <LastChanged settings={view.site} prefix="The site default was last changed by" />
+      )}
+      {message ? <SectionMessage appearance={message.ok ? 'success' : 'error'}>{message.message}</SectionMessage> : null}
+      {view.source === 'space' && view.canEdit ? (
+        <Inline>
+          <LoadingButton isLoading={clearing} onClick={() => void clear()}>
+            Use the site default
+          </LoadingButton>
+        </Inline>
+      ) : null}
+    </Stack>
+  );
+}
 
 function Settings() {
   const [view, setView] = useState<SettingsView | undefined>();
-  const [draft, setDraft] = useState<SpaceSettings | undefined>();
-  const [saving, setSaving] = useState(false);
-  const [message, setMessage] = useState<{ ok: boolean; text: string } | undefined>();
+  const [error, setError] = useState(false);
 
-  useEffect(() => {
+  const load = useCallback(() => {
     call<SettingsView>('getSettings').then(
       (v) => {
         setView(v);
-        setDraft(v.settings);
+        setError(false);
       },
-      () => setMessage({ ok: false, text: 'Edit Guard could not load the settings for this space.' }),
+      () => setError(true),
     );
   }, []);
+  useEffect(load, [load]);
 
-  if (!view || !draft) {
-    return message ? <SectionMessage appearance="error">{message.text}</SectionMessage> : <Spinner label="Loading" />;
+  if (!view) {
+    return error ? (
+      <SectionMessage appearance="error">Edit Guard could not load the settings for this space.</SectionMessage>
+    ) : (
+      <Spinner label="Loading" />
+    );
   }
-
-  const dirty =
-    draft.autoRestore !== view.settings.autoRestore ||
-    draft.sensitivity !== view.settings.sensitivity ||
-    draft.comments !== view.settings.comments;
-  const save = async () => {
-    setSaving(true);
-    setMessage(undefined);
-    try {
-      const r = await call<SaveResult>('setSettings', { settings: draft });
-      if (r.ok) {
-        setView({ ...view, settings: r.settings });
-        setDraft(r.settings);
-      }
-      setMessage({ ok: r.ok, text: r.message });
-    } catch {
-      setMessage({ ok: false, text: 'Edit Guard could not save the settings. Try again in a moment.' });
-    } finally {
-      setSaving(false);
-    }
-  };
 
   return (
     <Stack space="space.400">
@@ -84,83 +98,35 @@ function Settings() {
           {!view.canEdit ? (
             <SectionMessage appearance="information">Only space admins can change these settings.</SectionMessage>
           ) : null}
-          <Stack space="space.050">
-            <Inline space="space.100" alignBlock="center">
-              <Toggle
-                id="auto-restore"
-                isChecked={draft.autoRestore}
-                isDisabled={!view.canEdit || saving}
-                onChange={() => setDraft({ ...draft, autoRestore: !draft.autoRestore })}
-              />
-              <Label labelFor="auto-restore">Restore wiped pages automatically</Label>
-            </Inline>
-            <Text size="small" color="color.text.subtle">
-              When an edit empties a page or removes almost all of it, Edit Guard puts the previous version back at
-              once. Anyone who can edit the page can keep the edit instead.
-            </Text>
-          </Stack>
-          <Stack space="space.050">
-            <Label labelFor="comments">Page comments</Label>
-            <RadioGroup
-              name="comments"
-              options={COMMENT_OPTIONS}
-              value={draft.comments}
-              isDisabled={!view.canEdit || saving}
-              onChange={(e) => setDraft({ ...draft, comments: commentsOf(e.target.value) })}
-            />
-            <Text size="small" color="color.text.subtle">
-              The comment mentions the person who made the edit, so Confluence tells them, and says what was removed in
-              counts only, never the text.
-            </Text>
-          </Stack>
-          <Stack space="space.050">
-            <Label labelFor="sensitivity">Sensitivity</Label>
-            <RadioGroup
-              name="sensitivity"
-              options={SENSITIVITY_OPTIONS}
-              value={draft.sensitivity}
-              isDisabled={!view.canEdit || saving}
-              onChange={(e) =>
-                setDraft({ ...draft, sensitivity: e.target.value === 'strict' ? 'strict' : 'normal' })
-              }
-            />
-            <Text size="small" color="color.text.subtle">
-              At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2
-              or more. A table counts as removed only when the page has fewer tables and its words are gone, so editing
-              a table that stays, or turning one into a list, is not flagged.
-            </Text>
-          </Stack>
-          {message ? (
-            <SectionMessage appearance={message.ok ? 'success' : 'error'}>{message.text}</SectionMessage>
-          ) : null}
-          <Inline>
-            <LoadingButton
-              appearance="primary"
-              isLoading={saving}
-              isDisabled={!view.canEdit || !dirty}
-              onClick={() => void save()}
-            >
-              Save settings
-            </LoadingButton>
-          </Inline>
+          <Source view={view} onCleared={load} />
+          <SettingsForm
+            settings={view.settings}
+            canEdit={view.canEdit}
+            saveLabel="Save settings"
+            saveNote={view.source === 'space' ? undefined : 'Saving gives this space its own settings.'}
+            onSave={(settings: SpaceSettings) => call<SaveResult>('setSettings', { settings })}
+            onSaved={load}
+          />
         </Stack>
       </Box>
-      {view.canEdit ? <DemoPages /> : null}
+      {view.canEdit ? <DemoPages onSettingsChanged={load} /> : null}
     </Stack>
   );
 }
 
 const DEMO_APPEARANCE = { done: 'success', partial: 'warning', 'not-permitted': 'error', error: 'error' } as const;
 
-/** Space admins only: adds the four demo pages to this space, as the admin. */
-function DemoPages() {
+/** Space admins only: adds the four demo pages to this space, as the admin, and turns on automatic restore here. */
+function DemoPages({ onSettingsChanged }: { onSettingsChanged: () => void }) {
   const [running, setRunning] = useState(false);
   const [result, setResult] = useState<DemoResult | undefined>();
   const add = async () => {
     setRunning(true);
     setResult(undefined);
     try {
-      setResult(await call<DemoResult>('addDemoPages'));
+      const r = await call<DemoResult>('addDemoPages');
+      setResult(r);
+      if (r.autoRestore === 'turned-on') onSettingsChanged();
     } catch {
       setResult({ status: 'error', message: failed().message, created: [], skipped: [], failed: [] });
     } finally {
@@ -173,13 +139,14 @@ function DemoPages() {
         <Heading size="small">Demo pages</Heading>
         <Text>
           Adds four sample pages to this space, created as you: a payments runbook, an API reference, an onboarding
-          guide and release notes. Wipe or cut one to see Edit Guard at work. A page whose title is already in the
-          space is left as it is.
+          guide and release notes. It also turns on automatic restore in this space, keeping its other settings. Wipe
+          or cut one of the pages to see Edit Guard at work. A page whose title is already in the space is left as it
+          is.
         </Text>
         {result ? <SectionMessage appearance={DEMO_APPEARANCE[result.status]}>{result.message}</SectionMessage> : null}
         <Inline>
           <LoadingButton isLoading={running} onClick={() => void add()}>
-            Add demo pages to this space
+            Add demo pages and turn on automatic restore
           </LoadingButton>
         </Inline>
       </Stack>

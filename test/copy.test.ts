@@ -9,6 +9,7 @@ import {
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
+  settingsSourceText,
   ELSEWHERE_TEXT,
   STUB_TEXT,
   when,
@@ -27,14 +28,14 @@ describe('auto-restore sentence', () => {
   it('keeps the version number and the time apart, so they do not read as one number', () => {
     const tail = autoRestoredTail({ prevVersion: 12, at: new Date(NOW - 16 * 60_000).toISOString(), report }, NOW);
     expect(tail).toBe(
-      ', 16 min ago, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12, so nothing was lost.',
+      ', 16 min ago, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12. The edit is still in the page history.',
     );
     expect(tail).not.toMatch(/\d+ \d+/);
   });
 
   it('names the version the restore created, so history readers can match it (B4)', () => {
     const tail = autoRestoredTail({ prevVersion: 12, restoredVersion: 14, at: new Date(NOW).toISOString(), report }, NOW);
-    expect(tail).toBe(', just now, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12 as version 14, so nothing was lost.');
+    expect(tail).toBe(', just now, removed 100% of text, 1 table, 1 heading. Edit Guard put back version 12 as version 14. The edit is still in the page history.');
   });
 });
 
@@ -118,5 +119,15 @@ describe('round 2 copy (C1, C3)', () => {
 describe('fix round 1 copy', () => {
   it('names a page replaced by content shown from elsewhere', () => {
     expect(ELSEWHERE_TEXT).toBe('The page was replaced by a macro that shows content from elsewhere.');
+  });
+});
+
+describe('settingsSourceText (D1)', () => {
+  it('says where a space\'s settings come from, and what the built-in default does', () => {
+    expect(settingsSourceText('space')).toBe('This space has its own settings.');
+    expect(settingsSourceText('site')).toBe('This space uses the site default, set by a Confluence admin.');
+    expect(settingsSourceText('default')).toBe(
+      "This space uses the site default. No Confluence admin has changed it, so it is Edit Guard's built-in one: flag only, no automatic restore.",
+    );
   });
 });

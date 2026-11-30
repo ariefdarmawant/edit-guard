@@ -10,6 +10,7 @@ import {
   type Incident,
   type IncidentStatus,
   type IncidentStore,
+  type ResolvedSettings,
   type SpaceSettings,
 } from '../store/incidents';
 // Bundled into the function: the same four pages scripts/seed-demo.ts creates.
@@ -35,6 +36,7 @@ export type UiClient = Pick<
   | 'viewPage'
   | 'pageOperations'
   | 'spaceOperations'
+  | 'isSiteAdmin'
   | 'pageTitleTaken'
   | 'createPage'
   | 'spacesById'
@@ -136,8 +138,13 @@ export type AllSpacesRow = SpaceRow & {
 /** `more` is true when the read cap stopped the list before `limit` rows the user can view were found. */
 export type AllSpacesList = { rows: AllSpacesRow[]; more?: true };
 
-export type SettingsView = { settings: SpaceSettings; canEdit: boolean };
+/** A space's settings in force, where they come from, the site default, and whether the user may change them. */
+export type SettingsView = ResolvedSettings & { canEdit: boolean };
 export type SaveResult = { ok: true; settings: SpaceSettings; message: string } | { ok: false; message: string };
+/** "Use the site default" on the space page. */
+export type ClearResult = { ok: boolean; message: string };
+/** The site default for the Confluence admin page: `saved` false means the built-in default is in force. */
+export type SiteSettingsView = { settings: SpaceSettings; saved: boolean; canEdit: boolean };
 
 /** What "Add demo pages to this space" did. Titles are the demo pages' own, never page content. */
 export type DemoResult = {
@@ -146,6 +153,8 @@ export type DemoResult = {
   created: string[];
   skipped: string[];
   failed: string[];
+  /** What the button did to the space's auto-restore setting; absent when it was refused before that. */
+  autoRestore?: 'turned-on' | 'already-on' | 'failed';
 };
 
 const AUTO_WINDOW_MS = 24 * 3_600_000;
@@ -185,6 +194,9 @@ export const MESSAGES = {
   dismissed: 'Dismissed. The page stays as it is.',
   dismissNotAllowed: 'This edit was already handled, so there is nothing to dismiss.',
   notAdmin: 'Only space admins can change Edit Guard settings.',
+  notSiteAdmin: 'Only Confluence admins can change the site default.',
+  siteSaved: 'Site default saved. Spaces without their own settings use it.',
+  usingSiteDefault: 'This space now uses the site default.',
   permissionCheckFailed: 'Edit Guard could not check your permissions. Try again in a moment.',
   badSettings: 'Choose auto-restore on or off, when Edit Guard comments on the page, and a sensitivity of normal or strict.',
   saved: 'Settings saved.',
@@ -193,6 +205,9 @@ export const MESSAGES = {
   demoAllThere: (n: number) => `The ${n} demo pages are already in this space, so nothing was added.`,
   demoSkipped: (titles: string[]) => `Already here, left as they are: ${titles.join(', ')}.`,
   demoFailed: (titles: string[]) => `Could not add: ${titles.join(', ')}. Try again in a moment.`,
+  demoAutoRestoreOn: 'Edit Guard also turned on automatic restore in this space, so a wiped page is put back at once.',
+  demoAutoRestoreAlreadyOn: 'Automatic restore is on in this space.',
+  demoAutoRestoreFailed: 'Edit Guard could not turn on automatic restore. Turn it on in the settings below.',
 } as const;
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -413,6 +428,24 @@ export function createUiHandlers(deps: UiDeps) {
     // Operation names only, to check live which ones a non-admin gets.
     logAction({ action, spaceId, result: 'not-permitted', operations: ops.map((o) => `${o.operation}:${o.targetType}`) });
     return false;
+  }
+
+  /**
+   * The demo button's second half: auto-restore on for the space, its other settings as they are in force
+   * (its own, or the site default it used), saved as the space's own by the user. Already on: nothing is
+   * written, so who last changed the settings stays true.
+   */
+  async function turnOnAutoRestore(spaceId: string, actor: Actor): Promise<'turned-on' | 'already-on' | 'failed'> {
+    try {
+      const current = await store.getSettings(spaceId);
+      if (current.autoRestore) return 'already-on';
+      const { sensitivity, comments } = current;
+      await store.setSettings(spaceId, { autoRestore: true, sensitivity, comments }, actor.accountId);
+      return 'turned-on';
+    } catch (e) {
+      logError('demo-pages-auto-restore', undefined, e);
+      return 'failed';
+    }
   }
 
   /**
@@ -641,8 +674,8 @@ export function createUiHandlers(deps: UiDeps) {
     },
 
     async getSettings({ spaceId }: { spaceId: string }): Promise<SettingsView> {
-      const [settings, canEdit] = await Promise.all([
-        store.getSettings(spaceId),
+      const [resolved, canEdit] = await Promise.all([
+        store.resolveSettings(spaceId),
         client.spaceOperations(spaceId).then(
           (ops) => can(ops, 'administer', 'space'),
           (e) => {
@@ -651,7 +684,61 @@ export function createUiHandlers(deps: UiDeps) {
           },
         ),
       ]);
-      return { settings, canEdit };
+      return { ...resolved, canEdit };
+    },
+
+    /** "Use the site default": space admins only. Drops the space's own settings. */
+    async useSiteDefault({ spaceId }: { spaceId: string }): Promise<ClearResult> {
+      const admin = await spaceAdmin(spaceId, 'settings');
+      if (admin === undefined) return { ok: false, message: MESSAGES.permissionCheckFailed };
+      if (!admin) return { ok: false, message: MESSAGES.notAdmin };
+      await store.clearSettings(spaceId);
+      logAction({ action: 'settings', spaceId, result: 'site-default' });
+      return { ok: true, message: MESSAGES.usingSiteDefault };
+    },
+
+    /** The site default, for the Confluence admin page. canEdit is the server's own admin check. */
+    async getSiteSettings(): Promise<SiteSettingsView> {
+      const [site, canEdit] = await Promise.all([
+        store.getSiteSettings(),
+        client.isSiteAdmin().catch((e) => {
+          logError('site-settings-permission-check', undefined, e);
+          return false;
+        }),
+      ]);
+      return { ...site, canEdit };
+    },
+
+    /**
+     * Confluence admins only, checked here as the user (administer application), whoever the module was
+     * shown to: the global settings page is not the only way to call this resolver.
+     */
+    async setSiteSettings({ settings }: { settings: SpaceSettings }, actor: Actor = {}): Promise<SaveResult> {
+      if (!actor.accountId) {
+        logAction({ action: 'site-settings', result: 'unknown-user' });
+        return { ok: false, message: MESSAGES.noUser };
+      }
+      let admin: boolean;
+      try {
+        admin = await client.isSiteAdmin();
+      } catch (e) {
+        logError('site-settings', undefined, e);
+        return { ok: false, message: MESSAGES.permissionCheckFailed };
+      }
+      if (!admin) {
+        logAction({ action: 'site-settings', result: 'not-permitted' });
+        return { ok: false, message: MESSAGES.notSiteAdmin };
+      }
+      try {
+        await store.setSiteSettings(settings, actor.accountId);
+      } catch (e) {
+        if (e instanceof TypeError) return { ok: false, message: MESSAGES.badSettings };
+        throw e;
+      }
+      const { settings: saved } = await store.getSiteSettings();
+      const { autoRestore, sensitivity, comments } = saved;
+      logAction({ action: 'site-settings', result: 'saved', autoRestore, sensitivity, comments });
+      return { ok: true, settings: saved, message: MESSAGES.siteSaved };
     },
 
     /** Space admins only, checked as the user with the space's permitted operations. */
@@ -679,7 +766,7 @@ export function createUiHandlers(deps: UiDeps) {
      * pages in this space as the user, one after another in the file's order, and skips any title that
      * is already there. Safe to click twice. One log line with counts.
      */
-    async addDemoPages({ spaceId }: { spaceId: string }): Promise<DemoResult> {
+    async addDemoPages({ spaceId }: { spaceId: string }, actor: Actor = {}): Promise<DemoResult> {
       const none = { created: [], skipped: [], failed: [] };
       const admin = await spaceAdmin(spaceId, 'demo-pages');
       if (admin === undefined) return { status: 'error', message: MESSAGES.permissionCheckFailed, ...none };
@@ -690,20 +777,36 @@ export function createUiHandlers(deps: UiDeps) {
       const out: Pick<DemoResult, 'created' | 'skipped' | 'failed'> = { created: [], skipped: [], failed: [] };
       for (const page of pages) out[await addDemoPage(spaceId, page, retry)].push(page.title);
 
+      const autoRestore = await turnOnAutoRestore(spaceId, actor);
+
       const { created, skipped, failed } = out;
-      const status = failed.length ? 'partial' : 'done';
-      const message =
-        !created.length && !failed.length
-          ? MESSAGES.demoAllThere(skipped.length)
+      const status = failed.length || autoRestore === 'failed' ? 'partial' : 'done';
+      const message = [
+        ...(!created.length && !failed.length
+          ? [MESSAGES.demoAllThere(skipped.length)]
           : [
               created.length ? MESSAGES.demoAdded(created) : '',
               skipped.length ? MESSAGES.demoSkipped(skipped) : '',
               failed.length ? MESSAGES.demoFailed(failed) : '',
-            ]
-              .filter(Boolean)
-              .join(' ');
-      logAction({ action: 'demo-pages', spaceId, result: status, created: created.length, skipped: skipped.length, failed: failed.length });
-      return { status, message, ...out };
+            ]),
+        {
+          'turned-on': MESSAGES.demoAutoRestoreOn,
+          'already-on': MESSAGES.demoAutoRestoreAlreadyOn,
+          failed: MESSAGES.demoAutoRestoreFailed,
+        }[autoRestore],
+      ]
+        .filter(Boolean)
+        .join(' ');
+      logAction({
+        action: 'demo-pages',
+        spaceId,
+        result: status,
+        created: created.length,
+        skipped: skipped.length,
+        failed: failed.length,
+        autoRestore,
+      });
+      return { status, message, ...out, autoRestore };
     },
   };
 }
@@ -766,7 +869,11 @@ define('getSettings', async (_p, s) => live().getSettings({ spaceId: need(s.spac
 define('setSettings', async (p, s, a) =>
   live().setSettings({ spaceId: need(s.spaceId, 'a space'), settings: p.settings as SpaceSettings }, a),
 );
-define('addDemoPages', async (_p, s) => live().addDemoPages({ spaceId: need(s.spaceId, 'a space') }));
+define('useSiteDefault', async (_p, s) => live().useSiteDefault({ spaceId: need(s.spaceId, 'a space') }));
+define('addDemoPages', async (_p, s, a) => live().addDemoPages({ spaceId: need(s.spaceId, 'a space') }, a));
+// The site default: any module may read it; saving checks Confluence admin as the user (setSiteSettings).
+define('getSiteSettings', async () => live().getSiteSettings());
+define('setSiteSettings', async (p, _s, a) => live().setSiteSettings({ settings: p.settings as SpaceSettings }, a));
 
 export const uiResolver = resolver.getDefinitions();
 

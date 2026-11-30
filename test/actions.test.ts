@@ -91,6 +91,10 @@ function fakeConfluence() {
     createPage: vi.fn(async (_spaceId: string, _title: string, _storage: string): Promise<{ id: string }> => {
       throw new Error('not used by MCP');
     }),
+    // The site default is not an MCP tool either.
+    isSiteAdmin: vi.fn(async (): Promise<boolean> => {
+      throw new Error('not used by MCP');
+    }),
     createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
     updateFooterComment: vi.fn(async (_id: string, _storage: string, version: number, _as: 'app') => ({ version })),
   } satisfies McpClient & { getPageVersion: unknown; createFooterComment: unknown };
@@ -114,8 +118,10 @@ let actions: ReturnType<typeof createMcpActions>;
 
 const deps = (): McpDeps => ({ client: fake.client, store, sleep: async () => {}, now: () => NOW });
 
-beforeEach(() => {
+beforeEach(async () => {
   store = createMemoryStore();
+  // A new install is flag only (D2); these tests run on a site whose admin turned auto-restore on.
+  await store.setSiteSettings({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
   fake = fakeConfluence();
   log = vi.spyOn(console, 'log').mockImplementation(() => {});
   error = vi.spyOn(console, 'error').mockImplementation(() => {});

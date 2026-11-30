@@ -25,6 +25,7 @@ import {
   createPage,
   getCurrent,
   getPageVersion,
+  isSiteAdmin,
   pageOperations,
   pageTitleTaken,
   restoreVersion,
@@ -380,6 +381,38 @@ describe('pageOperations and spaceOperations', () => {
   it('ignores a malformed body instead of granting anything', async () => {
     requestConfluence.mockResolvedValue(res(200, { operations: 'all' }));
     expect(await pageOperations('1')).toEqual([]);
+  });
+});
+
+describe('isSiteAdmin (D1)', () => {
+  it('asks for the current user with operations, as the user, and is true for administer application', async () => {
+    requestConfluence.mockResolvedValue(
+      res(200, {
+        accountId: 'acct-admin',
+        operations: [
+          { operation: 'use', targetType: 'application' },
+          { operation: 'administer', targetType: 'application' },
+        ],
+      }),
+    );
+    expect(await isSiteAdmin()).toBe(true);
+    expect(requestConfluence).toHaveBeenCalledWith('user', '/wiki/rest/api/user/current?expand=operations', expect.anything());
+  });
+
+  it('is false without administer application, or with operations of another target', async () => {
+    requestConfluence.mockResolvedValueOnce(res(200, { operations: [{ operation: 'use', targetType: 'application' }] }));
+    expect(await isSiteAdmin()).toBe(false);
+    requestConfluence.mockResolvedValueOnce(res(200, { operations: [{ operation: 'administer', targetType: 'space' }] }));
+    expect(await isSiteAdmin()).toBe(false);
+    requestConfluence.mockResolvedValueOnce(res(200, {}));
+    expect(await isSiteAdmin()).toBe(false);
+  });
+
+  it('throws on any failure, so a missing scope or an outage never reads as an answer', async () => {
+    requestConfluence.mockResolvedValueOnce(res(403));
+    await expect(isSiteAdmin()).rejects.toBeInstanceOf(NotPermitted);
+    requestConfluence.mockResolvedValueOnce(res(503));
+    await expect(isSiteAdmin()).rejects.toMatchObject({ status: 503 });
   });
 });
 

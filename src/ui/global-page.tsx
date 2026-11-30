@@ -18,8 +18,8 @@ function App() {
         <Heading size="large">Edit Guard</Heading>
         <Text>
           Edits in every space that removed a lot of a page, newest first. Only pages you can view are listed.
-          Restore puts back the version before the edit, as a new version, so nothing is overwritten. Settings are
-          on each space's Edit Guard page.
+          Restore puts back the version before the edit, as a new version, so nothing is overwritten. Each space's
+          settings are on its Edit Guard page; the site default is under Edit Guard in Confluence administration.
         </Text>
       </Stack>
       {result ? <ResultMessage result={result} /> : null}

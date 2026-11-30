@@ -277,14 +277,51 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect(await store.getIntent('p1:5')).toBeUndefined();
   });
 
-  it('settings default to autoRestore on, normal sensitivity, comments after auto-restores only, and round-trip', async () => {
-    expect(await store.getSettings('s1')).toEqual({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
-    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
+  it('settings default to flag only (autoRestore off), normal sensitivity, comments after auto-restores only, and round-trip (D2)', async () => {
+    expect(await store.getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+    expect(DEFAULT_SETTINGS).toEqual({ autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
     for (const comments of ['off', 'all', 'auto-restores'] as const) {
       await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', comments });
       expect(await store.getSettings('s1')).toMatchObject({ autoRestore: false, sensitivity: 'strict', comments });
     }
     expect(await store.getSettings('s2')).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it('a space without its own settings uses the site default, and says where its settings come from (D1)', async () => {
+    expect(await store.resolveSettings('s1')).toEqual({ settings: DEFAULT_SETTINGS, source: 'default', site: DEFAULT_SETTINGS, siteSaved: false });
+    await store.setSiteSettings({ autoRestore: true, sensitivity: 'strict', comments: 'all' }, 'acct-site-admin');
+    const site = await store.getSiteSettings();
+    expect(site).toEqual({
+      settings: { autoRestore: true, sensitivity: 'strict', comments: 'all', updatedBy: 'acct-site-admin', updatedAt: expect.any(String) },
+      saved: true,
+    });
+    expect(await store.getSettings('s1')).toEqual(site.settings);
+    expect(await store.resolveSettings('s1')).toEqual({ settings: site.settings, source: 'site', site: site.settings, siteSaved: true });
+    await store.setSettings('s2', { autoRestore: false, sensitivity: 'normal', comments: 'off' }, 'acct-space-admin');
+    const own = await store.resolveSettings('s2');
+    expect(own).toMatchObject({ settings: { autoRestore: false, comments: 'off', updatedBy: 'acct-space-admin' }, source: 'space', siteSaved: true });
+    expect(own.site).toEqual(site.settings);
+  });
+
+  it('clearSettings puts a space back on the site default (D1)', async () => {
+    await store.setSiteSettings({ autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' }, 'acct-site-admin');
+    await store.setSettings('s1', { autoRestore: false, sensitivity: 'strict', comments: 'off' });
+    await store.clearSettings('s1');
+    expect(await store.resolveSettings('s1')).toMatchObject({ source: 'site', settings: { autoRestore: true, sensitivity: 'normal' } });
+    await store.clearSettings('s1');
+    expect((await store.resolveSettings('s1')).source).toBe('site');
+  });
+
+  it('setSiteSettings validates like setSettings and ignores audit fields from the caller (D1)', async () => {
+    await expect(store.setSiteSettings({ autoRestore: 'yes' } as never)).rejects.toThrow(TypeError);
+    expect(await store.getSiteSettings()).toEqual({ settings: DEFAULT_SETTINGS, saved: false });
+    await store.setSiteSettings(
+      { autoRestore: true, sensitivity: 'normal', comments: 'off', updatedBy: 'forged', updatedAt: '2000-01-01T00:00:00.000Z' },
+      'acct-site-admin',
+    );
+    const { settings } = await store.getSiteSettings();
+    expect(settings.updatedBy).toBe('acct-site-admin');
+    expect(settings.updatedAt).not.toBe('2000-01-01T00:00:00.000Z');
   });
 
   it('setSettings records who saved them and when, and ignores audit fields from the caller', async () => {
@@ -373,8 +410,11 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
 
   it('returns a copy of defaults so callers cannot mutate them', async () => {
     const s = await store.getSettings('s1');
-    s.autoRestore = false;
-    expect((await store.getSettings('s1')).autoRestore).toBe(true);
+    s.autoRestore = true;
+    expect((await store.getSettings('s1')).autoRestore).toBe(false);
+    const site = await store.getSiteSettings();
+    site.settings.autoRestore = true;
+    expect((await store.getSiteSettings()).settings.autoRestore).toBe(false);
   });
 });
 
@@ -539,6 +579,25 @@ describe('KVS store specifics', () => {
   it('a stored comments value wins over an old notify field next to it', async () => {
     data.set('settings:s1', { autoRestore: true, sensitivity: 'normal', notify: false, comments: 'all' });
     expect((await createKvsStore().getSettings('s1')).comments).toBe('all');
+  });
+
+  it('keeps the site default under its own key, apart from every space key (D1)', async () => {
+    await createKvsStore().setSiteSettings({ autoRestore: true, sensitivity: 'normal', comments: 'off' }, 'acct-site-admin');
+    expect([...data.keys()]).toEqual(['site-settings']);
+    expect(data.get('site-settings')).toEqual({
+      autoRestore: true,
+      sensitivity: 'normal',
+      comments: 'off',
+      updatedBy: 'acct-site-admin',
+      updatedAt: expect.any(String),
+    });
+    await createKvsStore().clearSettings('s1');
+    expect([...data.keys()]).toEqual(['site-settings']);
+  });
+
+  it('a space saved before the site default existed keeps its own settings (D2)', async () => {
+    data.set('settings:s1', { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' });
+    expect(await createKvsStore().resolveSettings('s1')).toMatchObject({ source: 'space', settings: { autoRestore: true } });
   });
 
   it('writes only the new comments field', async () => {

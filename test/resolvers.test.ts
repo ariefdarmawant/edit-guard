@@ -29,6 +29,8 @@ function fakeConfluence() {
   const pages = new Map<string, FakePage>();
   const state = {
     spaceAdmin: false,
+    /** Confluence admin of the whole site (administer application), for the site default. */
+    siteAdmin: false,
     beforeRestore: undefined as undefined | ((pageId: string) => void),
     /** Page titles in the space, for the demo pages button. */
     titles: new Set<string>(),
@@ -82,6 +84,7 @@ function fakeConfluence() {
       return new Map(ids.filter((id) => known[id]).map((id) => [id, known[id]] as const));
     }),
     updateFooterComment: vi.fn(async (_id: string, _storage: string, version: number, _as: 'app') => ({ version })),
+    isSiteAdmin: vi.fn(async () => state.siteAdmin),
     spaceOperations: vi.fn(async (_id: string) =>
       state.spaceAdmin
         ? [
@@ -637,13 +640,55 @@ describe('spaceList', () => {
 });
 
 describe('settings', () => {
-  const DEFAULTS = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' };
+  const DEFAULTS = { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' };
   const ADMIN = { accountId: 'acct-admin' };
 
-  it('getSettings returns the settings and whether the user may change them', async () => {
-    expect(await ui.getSettings({ spaceId: SPACE })).toEqual({ settings: DEFAULTS, canEdit: false });
+  it('getSettings returns the settings, where they come from, the site default and whether the user may change them', async () => {
+    expect(await ui.getSettings({ spaceId: SPACE })).toEqual({
+      settings: DEFAULTS,
+      source: 'default',
+      site: DEFAULTS,
+      siteSaved: false,
+      canEdit: false,
+    });
     fake.state.spaceAdmin = true;
     expect((await ui.getSettings({ spaceId: SPACE })).canEdit).toBe(true);
+  });
+
+  it('getSettings shows the site default for a space without its own, and the space\'s own once saved (D1)', async () => {
+    await store.setSiteSettings({ autoRestore: true, sensitivity: 'strict', comments: 'all' }, 'acct-site-admin');
+    expect(await ui.getSettings({ spaceId: SPACE })).toMatchObject({
+      settings: { autoRestore: true, sensitivity: 'strict', comments: 'all', updatedBy: 'acct-site-admin' },
+      source: 'site',
+      siteSaved: true,
+    });
+    fake.state.spaceAdmin = true;
+    await ui.setSettings({ spaceId: SPACE, settings: { autoRestore: false, sensitivity: 'normal', comments: 'off' } }, ADMIN);
+    expect(await ui.getSettings({ spaceId: SPACE })).toMatchObject({
+      settings: { autoRestore: false, comments: 'off', updatedBy: 'acct-admin' },
+      source: 'space',
+      site: { autoRestore: true, updatedBy: 'acct-site-admin' },
+    });
+  });
+
+  it('useSiteDefault drops the space\'s own settings, for space admins only (D1)', async () => {
+    await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'strict', comments: 'off' }, 'acct-admin');
+    expect(await ui.useSiteDefault({ spaceId: SPACE })).toEqual({ ok: false, message: 'Only space admins can change Edit Guard settings.' });
+    expect((await store.resolveSettings(SPACE)).source).toBe('space');
+    fake.state.spaceAdmin = true;
+    expect(await ui.useSiteDefault({ spaceId: SPACE })).toEqual({
+      ok: true,
+      message: 'This space now uses the site default.',
+    });
+    expect((await store.resolveSettings(SPACE)).source).toBe('default');
+    expect(logged()).toContain(JSON.stringify({ action: 'settings', spaceId: SPACE, result: 'site-default' }));
+  });
+
+  it('useSiteDefault says so when the permission check fails, and keeps the space\'s settings (D1)', async () => {
+    await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'strict', comments: 'off' });
+    fake.client.spaceOperations.mockRejectedValueOnce(new ConfluenceError('HTTP 503', 503));
+    expect(await ui.useSiteDefault({ spaceId: SPACE })).toMatchObject({ ok: false, message: 'Edit Guard could not check your permissions. Try again in a moment.' });
+    expect((await store.resolveSettings(SPACE)).source).toBe('space');
   });
 
   it('setSettings by a user who is not a space admin is refused and stores nothing', async () => {
@@ -699,14 +744,115 @@ describe('settings', () => {
   });
 });
 
+describe('site settings (D1)', () => {
+  const SITE_ADMIN = { accountId: 'acct-site-admin' };
+  const ON = { autoRestore: true, sensitivity: 'strict' as const, comments: 'all' as const };
+
+  it('getSiteSettings returns the built-in default until one is saved, and whether the user is a Confluence admin', async () => {
+    expect(await ui.getSiteSettings()).toEqual({
+      settings: { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' },
+      saved: false,
+      canEdit: false,
+    });
+    fake.state.siteAdmin = true;
+    expect((await ui.getSiteSettings()).canEdit).toBe(true);
+  });
+
+  it('getSiteSettings answers canEdit false, and logs, when the admin check fails', async () => {
+    fake.client.isSiteAdmin.mockRejectedValueOnce(new NotPermitted('current user'));
+    expect((await ui.getSiteSettings()).canEdit).toBe(false);
+    expect(JSON.parse(logged())).toMatchObject({ action: 'site-settings-permission-check', result: 'error', status: 403 });
+  });
+
+  it('setSiteSettings by a Confluence admin saves, with who and when, and applies to spaces without their own', async () => {
+    fake.state.siteAdmin = true;
+    const r = await ui.setSiteSettings({ settings: { ...ON, updatedBy: 'forged' } }, SITE_ADMIN);
+    expect(r).toMatchObject({
+      ok: true,
+      message: 'Site default saved. Spaces without their own settings use it.',
+      settings: { ...ON, updatedBy: 'acct-site-admin', updatedAt: expect.any(String) },
+    });
+    expect(await store.getSettings(SPACE)).toMatchObject(ON);
+    expect(JSON.parse(logged())).toEqual({ action: 'site-settings', result: 'saved', autoRestore: true, sensitivity: 'strict', comments: 'all' });
+  });
+
+  it('setSiteSettings is checked on the server: anyone who is not a Confluence admin is refused, a space admin included', async () => {
+    fake.state.spaceAdmin = true;
+    const r = await ui.setSiteSettings({ settings: ON }, SITE_ADMIN);
+    expect(r).toEqual({ ok: false, message: 'Only Confluence admins can change the site default.' });
+    expect(await store.getSiteSettings()).toMatchObject({ saved: false });
+    expect(JSON.parse(logged())).toEqual({ action: 'site-settings', result: 'not-permitted' });
+  });
+
+  it('setSiteSettings saves nothing when the admin check fails', async () => {
+    fake.state.siteAdmin = true;
+    fake.client.isSiteAdmin.mockRejectedValueOnce(new ConfluenceError('HTTP 503', 503));
+    const r = await ui.setSiteSettings({ settings: ON }, SITE_ADMIN);
+    expect(r).toEqual({ ok: false, message: 'Edit Guard could not check your permissions. Try again in a moment.' });
+    expect(await store.getSiteSettings()).toMatchObject({ saved: false });
+  });
+
+  it('setSiteSettings refuses a caller with no account id before any check', async () => {
+    fake.state.siteAdmin = true;
+    const r = await ui.setSiteSettings({ settings: ON }, {});
+    expect(r).toMatchObject({ ok: false, message: expect.stringContaining('could not tell who you are') });
+    expect(fake.client.isSiteAdmin).not.toHaveBeenCalled();
+    expect(await store.getSiteSettings()).toMatchObject({ saved: false });
+  });
+
+  it('setSiteSettings rejects malformed settings with a plain message', async () => {
+    fake.state.siteAdmin = true;
+    const r = await ui.setSiteSettings({ settings: { autoRestore: 'yes' } as never }, SITE_ADMIN);
+    expect(r).toMatchObject({ ok: false, message: expect.stringContaining('Choose auto-restore on or off') });
+  });
+});
+
 describe('addDemoPages (B5)', () => {
   const titles = demoData.pages.map((p) => p.title);
+  const TURNED_ON = 'Edit Guard also turned on automatic restore in this space, so a wiped page is put back at once.';
+  const ALREADY_ON = 'Automatic restore is on in this space.';
+
+  it('turns on automatic restore in the space, keeping its other settings, saved as the user (D3)', async () => {
+    fake.state.spaceAdmin = true;
+    await store.setSiteSettings({ autoRestore: false, sensitivity: 'strict', comments: 'all' }, 'acct-site-admin');
+    await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(await store.resolveSettings(SPACE)).toMatchObject({
+      source: 'space',
+      settings: { autoRestore: true, sensitivity: 'strict', comments: 'all', updatedBy: ME.accountId },
+    });
+    expect(await store.getSettings(OTHER_SPACE)).toMatchObject({ autoRestore: false });
+  });
+
+  it('leaves the settings alone, and says auto-restore is on, when it already is (D3)', async () => {
+    fake.state.spaceAdmin = true;
+    await store.setSettings(SPACE, { autoRestore: true, sensitivity: 'normal', comments: 'off' }, 'acct-earlier');
+    const r = await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(r.autoRestore).toBe('already-on');
+    expect(r.message.endsWith(ALREADY_ON)).toBe(true);
+    expect((await store.getSettings(SPACE)).updatedBy).toBe('acct-earlier');
+  });
+
+  it('adds the pages and says so when automatic restore could not be turned on (D3)', async () => {
+    fake.state.spaceAdmin = true;
+    vi.spyOn(store, 'setSettings').mockRejectedValueOnce(new Error('kvs down'));
+    const r = await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(r).toMatchObject({ status: 'partial', created: titles, autoRestore: 'failed' });
+    expect(r.message).toBe(
+      `Added 4 demo pages to this space: ${titles.join(', ')}. Edit Guard could not turn on automatic restore. Turn it on in the settings below.`,
+    );
+  });
+
+  it('turns nothing on for a user who is not a space admin (D3)', async () => {
+    const r = await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(r.status).toBe('not-permitted');
+    expect((await store.resolveSettings(SPACE)).source).toBe('default');
+  });
 
   it('creates the four demo pages in the space as the user, with the bundled storage bodies', async () => {
     fake.state.spaceAdmin = true;
-    const r = await ui.addDemoPages({ spaceId: SPACE });
-    expect(r).toMatchObject({ status: 'done', created: titles, skipped: [], failed: [] });
-    expect(r.message).toBe(`Added 4 demo pages to this space: ${titles.join(', ')}.`);
+    const r = await ui.addDemoPages({ spaceId: SPACE }, ME);
+    expect(r).toMatchObject({ status: 'done', created: titles, skipped: [], failed: [], autoRestore: 'turned-on' });
+    expect(r.message).toBe(`Added 4 demo pages to this space: ${titles.join(', ')}. ${TURNED_ON}`);
     expect(fake.client.createPage.mock.calls).toEqual(demoData.pages.map((p) => [SPACE, p.title, p.body]));
   });
 
@@ -716,7 +862,7 @@ describe('addDemoPages (B5)', () => {
     const r = await ui.addDemoPages({ spaceId: SPACE });
     expect(r).toMatchObject({ status: 'done', created: [titles[1], titles[3]], skipped: [titles[0], titles[2]], failed: [] });
     expect(r.message).toBe(
-      `Added 2 demo pages to this space: ${titles[1]}, ${titles[3]}. Already here, left as they are: ${titles[0]}, ${titles[2]}.`,
+      `Added 2 demo pages to this space: ${titles[1]}, ${titles[3]}. Already here, left as they are: ${titles[0]}, ${titles[2]}. ${TURNED_ON}`,
     );
     expect(fake.client.createPage).toHaveBeenCalledTimes(2);
   });
@@ -726,7 +872,7 @@ describe('addDemoPages (B5)', () => {
     await ui.addDemoPages({ spaceId: SPACE });
     const r = await ui.addDemoPages({ spaceId: SPACE });
     expect(r).toMatchObject({ status: 'done', created: [], skipped: titles });
-    expect(r.message).toBe('The 4 demo pages are already in this space, so nothing was added.');
+    expect(r.message).toBe(`The 4 demo pages are already in this space, so nothing was added. ${ALREADY_ON}`);
     expect(fake.client.createPage).toHaveBeenCalledTimes(4);
   });
 
@@ -750,7 +896,7 @@ describe('addDemoPages (B5)', () => {
     const r = await ui.addDemoPages({ spaceId: SPACE });
     expect(r).toMatchObject({ status: 'partial', created: titles.slice(1), skipped: [], failed: [titles[0]] });
     expect(r.message).toBe(
-      `Added 3 demo pages to this space: ${titles.slice(1).join(', ')}. Could not add: ${titles[0]}. Try again in a moment.`,
+      `Added 3 demo pages to this space: ${titles.slice(1).join(', ')}. Could not add: ${titles[0]}. Try again in a moment. ${TURNED_ON}`,
     );
   });
 
@@ -784,7 +930,15 @@ describe('addDemoPages (B5)', () => {
   it('logs one line with counts only', async () => {
     fake.state.spaceAdmin = true;
     await ui.addDemoPages({ spaceId: SPACE });
-    expect(JSON.parse(logged())).toEqual({ action: 'demo-pages', spaceId: SPACE, result: 'done', created: 4, skipped: 0, failed: 0 });
+    expect(JSON.parse(logged())).toEqual({
+      action: 'demo-pages',
+      spaceId: SPACE,
+      result: 'done',
+      created: 4,
+      skipped: 0,
+      failed: 0,
+      autoRestore: 'turned-on',
+    });
     expect(logged()).not.toContain(demoData.pages[0].body.slice(0, 40));
   });
 });

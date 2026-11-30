@@ -1,5 +1,5 @@
 /* Pure UI copy helpers, kept free of UI Kit imports so they can be unit tested. */
-import type { CommentsSetting, Incident, IncidentStatus, SpaceSettings } from '../store/incidents';
+import type { CommentsSetting, Incident, IncidentStatus, SettingsSource, SpaceSettings } from '../store/incidents';
 import { lossSummary } from '../score/summary';
 
 const MINUTE = 60_000;
@@ -25,7 +25,7 @@ export const autoRestoredTail = (
   now = Date.now(),
 ): string =>
   `, ${when(i.at, now)}, removed ${lossSummary(i.report)}. Edit Guard put back version ${i.prevVersion}` +
-  `${i.restoredVersion === undefined ? '' : ` as version ${i.restoredVersion}`}, so nothing was lost.`;
+  `${i.restoredVersion === undefined ? '' : ` as version ${i.restoredVersion}`}. The edit is still in the page history.`;
 
 /** "Put back version 12 as version 15.", so history readers can match the two; "" while the new one is unknown. */
 export const restoredAsText = (i: Pick<Incident, 'prevVersion' | 'restoredVersion'>): string =>
@@ -63,6 +63,16 @@ export const STUB_TEXT = 'The page was replaced by a short note.';
 
 /** An edit that replaced the page with an include, a Jira list or the like (src/score/damage.ts `elsewhere`). */
 export const ELSEWHERE_TEXT = 'The page was replaced by a macro that shows content from elsewhere.';
+
+const SOURCE: Record<SettingsSource, string> = {
+  space: 'This space has its own settings.',
+  site: 'This space uses the site default, set by a Confluence admin.',
+  default:
+    "This space uses the site default. No Confluence admin has changed it, so it is Edit Guard's built-in one: flag only, no automatic restore.",
+};
+
+/** Where a space's settings come from, for the space page (src/store/incidents.ts `resolveSettings`). */
+export const settingsSourceText = (source: SettingsSource): string => SOURCE[source];
 
 type Option<T extends string> = { name: string; value: T; label: string };
 

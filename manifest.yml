@@ -289,6 +289,16 @@ modules:
       render: native
       resolver:
         function: ui-resolver
+  confluence:globalSettings:
+    # The site default for auto-restore, comments and sensitivity, for spaces without their own settings.
+    # Saving checks Confluence admin as the user in the resolver (setSiteSettings), whoever the page is
+    # shown to.
+    - key: edit-guard-site-settings
+      title: Edit Guard
+      resource: site-settings
+      render: native
+      resolver:
+        function: ui-resolver
   rovo:mcp:
     - key: edit-guard-mcp
       name: Edit Guard
@@ -328,6 +338,8 @@ resources:
     path: src/ui/space-page.tsx
   - key: global-page
     path: src/ui/global-page.tsx
+  - key: site-settings
+    path: src/ui/site-settings.tsx
 permissions:
   scopes:
     - read:confluence-content.summary
@@ -337,6 +349,9 @@ permissions:
     # v2 POST /footer-comments: the page comment that mentions the editor after a restore or flag.
     - write:comment:confluence
     - read:space:confluence
+    # v1 GET /user/current?expand=operations: whether the user saving the site default is a Confluence
+    # admin (src/confluence/client.ts isSiteAdmin).
+    - read:confluence-user
     - storage:app
 app:
   runtime:
