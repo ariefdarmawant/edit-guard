@@ -228,7 +228,7 @@ export async function createFooterComment(pageId: string, storage: string, as: '
   return { id: String(id) };
 }
 
-/** Creates a page at the top of a space, as the invoking user. */
+/** Creates a page in a space, as the invoking user (no parent given: where Confluence puts it is unverified live). */
 export async function createPage(spaceId: string, title: string, storage: string): Promise<{ id: string }> {
   const res = await api.asUser().requestConfluence(route`/wiki/api/v2/pages`, {
     method: 'POST',
