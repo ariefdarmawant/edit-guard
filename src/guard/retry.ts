@@ -2,8 +2,11 @@ import { ForgeKvsAPIError } from '@forge/kvs';
 import { ConfluenceError } from '../confluence/client';
 
 export type Sleep = (ms: number) => Promise<void>;
-/** Runs `fn`, retrying transient Confluence and KVS failures. One retrier shares one wait budget. */
-export type Retry = <T>(fn: () => Promise<T>) => Promise<T>;
+/**
+ * Runs `fn`, retrying transient Confluence and KVS failures (or, with `retryIf`, only those it accepts).
+ * One retrier shares one wait budget.
+ */
+export type Retry = <T>(fn: () => Promise<T>, retryIf?: (e: unknown) => boolean) => Promise<T>;
 
 export const MAX_ATTEMPTS = 3;
 const BASE_DELAY_MS = 500;
@@ -30,12 +33,12 @@ export const isTransient = (e: unknown): boolean =>
 
 export function retrier(sleep: Sleep, budgetMs = WAIT_BUDGET_MS): Retry {
   let left = budgetMs;
-  return async <T>(fn: () => Promise<T>): Promise<T> => {
+  return async <T>(fn: () => Promise<T>, retryIf: (e: unknown) => boolean = isTransient): Promise<T> => {
     for (let attempt = 1; ; attempt++) {
       try {
         return await fn();
       } catch (e) {
-        if (!isTransient(e) || attempt >= MAX_ATTEMPTS) throw e;
+        if (!isTransient(e) || !retryIf(e) || attempt >= MAX_ATTEMPTS) throw e;
         // Retry-After wins when present; otherwise exponential backoff with jitter so parallel
         // handlers hitting the same rate limit do not retry in lockstep.
         const delay =

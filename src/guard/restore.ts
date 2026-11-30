@@ -1,19 +1,24 @@
 import * as confluence from '../confluence/client';
 import { isNotWritten } from '../confluence/client';
 import { lossSummary } from '../score/summary';
-import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
+import { createKvsStore, type Incident, type IncidentStore, type Writer } from '../store/incidents';
+import { markerFor, writerMatches } from './markers';
 import { realSleep, retrier, type Retry, type Sleep } from './retry';
 
 export { lossSummary };
 
 /**
  * Every restore the app makes carries this prefix. The update handler skips a version that does only when
- * it also finds the write marker stored before that write (IncidentStore.putWriteMarker): anyone can type
- * the prefix.
+ * the write marker stored for that version matches its message and author (src/guard/markers.ts): anyone
+ * can type the prefix.
  */
 export const RESTORE_PREFIX = 'Restored by Edit Guard';
-/** Message of the restore that puts a newer edit back after Edit Guard's restore overwrote it. */
-export const UNDO_MESSAGE = `${RESTORE_PREFIX} (undo: a newer edit landed during restore)`;
+/**
+ * Message of the restore that puts a newer edit back after Edit Guard's restore (version
+ * `restoredVersion`) overwrote it. The version number keeps two undos on one page apart.
+ */
+export const undoMessage = (restoredVersion: number): string =>
+  `${RESTORE_PREFIX} (undo of version ${restoredVersion}: a newer edit landed during the restore)`;
 
 const NOTE_UNDONE =
   'A newer edit landed while Edit Guard was restoring, so the restore was undone and the newer edit is back.';
@@ -51,13 +56,17 @@ export const restoreMessage = (i: Pick<Incident, 'version' | 'report'>): string 
   `${RESTORE_PREFIX} (edit ${i.version} removed ${lossSummary(i.report)})`;
 
 /**
- * Restores `target` only while `latest` is the page's latest version, retried as one step. If an
- * earlier attempt landed but its response was lost (5xx, timeout), the next attempt finds `message` on
- * a newer latest version and returns that instead of restoring twice. Undefined: `latest` is stale.
+ * Restores `target` only while `latest` is the page's latest version, retried as one step. Undefined:
+ * `latest` is stale, so a person should look.
  *
- * Before the first write it stores a write marker for `message`, so the trigger knows the version as
- * Edit Guard's own; no marker, no write. The marker is dropped again when no write can have landed (none
- * was sent, or every one was answered 4xx); otherwise it stays for its short TTL.
+ * Before the write it stores a write marker for version `latest + 1` (message and writer: the app's own
+ * account for `as: 'app'`, user `by` for `as: 'user'`); no marker, no write. Once Confluence answers, the
+ * marker is bound to the version that was written and its author. It is dropped when no write can have
+ * landed (none was sent, or every one was answered 4xx); after a 5xx or timeout it stays for its TTL.
+ *
+ * A newer latest version carrying `message` is taken as this write having landed behind a lost response
+ * only when this call sent a write that may have landed or a marker exists for that version, and its
+ * author is the expected writer. Anyone can write that message, so otherwise it is "changed since".
  */
 async function restoreOverLatest(
   { client, store }: Pick<RestoreDeps, 'client' | 'store'>,
@@ -67,28 +76,39 @@ async function restoreOverLatest(
   target: number,
   message: string,
   as: 'app' | 'user',
+  by?: string,
 ): Promise<number | undefined> {
+  const writer: Writer = as;
+  const expected = latest + 1;
   let marked = false;
   let mayHaveLanded = false;
   const dropMarker = async () => {
-    if (marked && !mayHaveLanded) await store.deleteWriteMarker(pageId, message).catch(() => undefined);
+    if (marked && !mayHaveLanded) await store.deleteWriteMarker(pageId, expected).catch(() => undefined);
   };
   let out: number | undefined;
   try {
     out = await retry(async () => {
       const cur = await client.getCurrent(pageId, as);
-      if (cur.version > latest && cur.message === message) return cur.version;
+      if (cur.version > latest && cur.message === message) {
+        const sent = mayHaveLanded || (await markerFor(store, pageId, cur.version, message)) !== undefined;
+        const ours = sent && (await writerMatches(store, { writer, accountId: by }, { accountId: cur.authorId }));
+        return ours ? cur.version : undefined;
+      }
       if (cur.version !== latest) return undefined;
       if (!marked) {
-        await store.putWriteMarker(pageId, message);
+        const accountId = as === 'app' ? await store.getAppAccountId() : by;
+        await store.putWriteMarker(pageId, expected, { message, writer, accountId });
         marked = true;
       }
+      let res: Awaited<ReturnType<RestoreClient['restoreVersion']>>;
       try {
-        return (await client.restoreVersion(pageId, target, message, as)).newVersion;
+        res = await client.restoreVersion(pageId, target, message, as);
       } catch (e) {
         if (!isNotWritten(e)) mayHaveLanded = true;
         throw e;
       }
+      await bindMarker(store, pageId, expected, res, message, writer, by, as);
+      return res.newVersion;
     });
   } catch (e) {
     await dropMarker();
@@ -96,6 +116,38 @@ async function restoreOverLatest(
   }
   if (out === undefined) await dropMarker();
   return out;
+}
+
+/**
+ * After a write landed: remember the app's account (from its own restore), and move the marker to the
+ * version actually written with its actual author. Best effort: the write has landed, so a failure here
+ * must not make the caller retry it.
+ */
+async function bindMarker(
+  store: RestoreDeps['store'],
+  pageId: string,
+  expected: number,
+  res: { newVersion: number; authorId?: string; authorType?: string },
+  message: string,
+  writer: Writer,
+  by: string | undefined,
+  as: 'app' | 'user',
+): Promise<void> {
+  try {
+    if (as === 'app' && res.authorType === 'app' && res.authorId) {
+      if ((await store.getAppAccountId()) !== res.authorId) await store.setAppAccountId(res.authorId);
+    }
+    const accountId = res.authorId ?? by;
+    const current = await store.getWriteMarker(pageId, expected);
+    if (res.newVersion !== expected) {
+      await store.putWriteMarker(pageId, res.newVersion, { message, writer, accountId });
+      await store.deleteWriteMarker(pageId, expected);
+    } else if (accountId && current?.accountId !== accountId) {
+      await store.putWriteMarker(pageId, expected, { message, writer, accountId });
+    }
+  } catch {
+    // Without the binding the marker still names the writer kind; the trigger falls back to that.
+  }
 }
 
 /** Who resolved an incident and when, for a person's or agent's decision; nothing for Edit Guard's own. */
@@ -132,6 +184,7 @@ export async function restoreIncident(
     incident.prevVersion,
     restoreMessage(incident),
     as,
+    by,
   );
   if (restoredVersion === undefined) {
     return { kind: 'changed-since', recorded: await write({ status: 'changed-since' }) };
@@ -152,8 +205,9 @@ export async function restoreIncident(
     incident.pageId,
     restoredVersion,
     newerVersion,
-    UNDO_MESSAGE,
+    undoMessage(restoredVersion),
     as,
+    by,
   );
   const recorded = await write({
     status: 'changed-since',
@@ -222,6 +276,7 @@ export async function keepIncident(
     incident.version,
     keepMessage(incident.version),
     as,
+    by,
   );
   if (keptVersion === undefined) return { kind: 'changed-since' };
   if (keptVersion === latest + 1) {
@@ -237,8 +292,9 @@ export async function keepIncident(
     incident.pageId,
     keptVersion,
     newerVersion,
-    UNDO_MESSAGE,
+    undoMessage(keptVersion),
     as,
+    by,
   );
   return { kind: 'raced', keptVersion, newerVersion, undoVersion };
 }

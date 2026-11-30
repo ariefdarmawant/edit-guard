@@ -126,7 +126,7 @@ describe('restoreVersion', () => {
   it('posts the v1 restore body and returns the new version number', async () => {
     requestConfluence.mockResolvedValue(res(200, restoreFixture));
     const out = await restoreVersion('98765', 3, 'Edit Guard: restored v3', 'app');
-    expect(out).toEqual({ newVersion: 5 });
+    expect(out).toMatchObject({ newVersion: 5 });
     const [as, path, init] = requestConfluence.mock.calls[0];
     expect(as).toBe('app');
     expect(String(path)).toBe('/wiki/rest/api/content/98765/version');
@@ -135,6 +135,15 @@ describe('restoreVersion', () => {
     expect(JSON.parse(init.body)).toEqual({
       operationKey: 'restore',
       params: { versionNumber: 3, message: 'Edit Guard: restored v3', restoreTitle: false },
+    });
+  });
+
+  it("returns the new version's author from the live response, so the app learns its own account", async () => {
+    requestConfluence.mockResolvedValue(res(200, liveRestore));
+    expect(await restoreVersion('4423681', 3, 'm', 'app')).toEqual({
+      newVersion: liveRestore.number,
+      authorId: liveRestore.by.accountId,
+      authorType: 'app',
     });
   });
 
@@ -321,6 +330,6 @@ describe('live-recorded responses (Task 1 spike)', () => {
 
   it('parses a real v1 restore response', async () => {
     requestConfluence.mockResolvedValue(res(200, liveRestore));
-    expect(await restoreVersion('4423681', 3, 'Restored by Edit Guard (spike)', 'app')).toEqual({ newVersion: 6 });
+    expect(await restoreVersion('4423681', 3, 'Restored by Edit Guard (spike)', 'app')).toMatchObject({ newVersion: 6 });
   });
 });

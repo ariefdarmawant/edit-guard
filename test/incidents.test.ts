@@ -61,6 +61,7 @@ import {
   INCIDENT_TTL_SECONDS,
   INTENT_TTL_SECONDS,
   WRITE_MARKER_TTL_SECONDS,
+  messageHash,
 } from '../src/store/incidents';
 import type { AgentIntent, Incident, IncidentStore } from '../src/store/incidents';
 
@@ -311,23 +312,28 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect((await store.get('p1:2'))?.report).toMatchObject({ excerpt: 'gone', removedHeadings: ['Mitigation'] });
   });
 
-  it('a write marker is consumed once by the version it marks, and that version stays recognised', async () => {
+  it('a write marker is bound to one page and version, and holds the message hash and writer', async () => {
     const msg = 'Restored by Edit Guard (edit 4 removed 100% of text)';
-    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(false);
-    await store.putWriteMarker('p1', msg);
-    expect(await store.consumeWriteMarker('p2', 5, msg)).toBe(false);
-    expect(await store.consumeWriteMarker('p1', 5, msg + ' ')).toBe(false);
-    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(true);
-    // A redelivered event of the same version is still Edit Guard's own write.
-    expect(await store.consumeWriteMarker('p1', 5, msg)).toBe(true);
-    // Another version with the same message is not: the marker is gone.
-    expect(await store.consumeWriteMarker('p1', 6, msg)).toBe(false);
+    expect(await store.getWriteMarker('p1', 5)).toBeUndefined();
+    await store.putWriteMarker('p1', 5, { message: msg, writer: 'app' });
+    expect(await store.getWriteMarker('p1', 5)).toMatchObject({ hash: messageHash(msg), writer: 'app' });
+    expect((await store.getWriteMarker('p1', 5))?.accountId).toBeUndefined();
+    expect(await store.getWriteMarker('p1', 6)).toBeUndefined();
+    expect(await store.getWriteMarker('p2', 5)).toBeUndefined();
+    await store.putWriteMarker('p1', 5, { message: msg, writer: 'user', accountId: 'acct-person' });
+    expect(await store.getWriteMarker('p1', 5)).toMatchObject({ writer: 'user', accountId: 'acct-person' });
   });
 
-  it('a deleted write marker is not consumed', async () => {
-    await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
-    await store.deleteWriteMarker('p1', 'Restored by Edit Guard (x)');
-    expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
+  it('a deleted write marker is gone', async () => {
+    await store.putWriteMarker('p1', 3, { message: 'Restored by Edit Guard (x)', writer: 'app' });
+    await store.deleteWriteMarker('p1', 3);
+    expect(await store.getWriteMarker('p1', 3)).toBeUndefined();
+  });
+
+  it("remembers the app's own account id", async () => {
+    expect(await store.getAppAccountId()).toBeUndefined();
+    await store.setAppAccountId('712020:app');
+    expect(await store.getAppAccountId()).toBe('712020:app');
   });
 
   it('claimNotification grants one notification per incident', async () => {
@@ -378,13 +384,16 @@ describe('memory store record TTLs', () => {
     }
   });
 
-  it('a write marker expires after WRITE_MARKER_TTL_SECONDS', async () => {
+  it('a write marker expires after its TTL', async () => {
     vi.useFakeTimers();
     try {
       const store = createMemoryStore();
-      await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
+      await store.putWriteMarker('p1', 3, { message: 'Restored by Edit Guard (x)', writer: 'app' });
       vi.advanceTimersByTime(WRITE_MARKER_TTL_SECONDS * 1000 + 1000);
-      expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
+      expect(await store.getWriteMarker('p1', 3)).toBeUndefined();
+      await store.putWriteMarker('p1', 3, { message: 'Restored by Edit Guard (x)', writer: 'app' }, 3600);
+      vi.advanceTimersByTime(WRITE_MARKER_TTL_SECONDS * 1000 + 1000);
+      expect(await store.getWriteMarker('p1', 3)).toBeDefined();
     } finally {
       vi.useRealTimers();
     }
@@ -462,30 +471,26 @@ describe('KVS store specifics', () => {
     expect((setOptions.get('inc:p1:2') as { ttl: { value: number } }).ttl.value).toBe(INCIDENT_TTL_SECONDS);
   });
 
-  it('keys a write marker by page and a hash of the message, with a 10 minute TTL', async () => {
+  it('keys a write marker by page and version, with a 10 minute TTL by default', async () => {
     const store = createKvsStore();
-    await store.putWriteMarker('4423681', 'Restored by Edit Guard (edit 4 removed 100% of text, 1 table)');
-    const [key] = [...data.keys()];
-    expect(key).toMatch(/^write-marker:4423681:[0-9a-f]{64}$/);
-    expect(setOptions.get(key)).toEqual({ ttl: { value: WRITE_MARKER_TTL_SECONDS, unit: 'SECONDS' } });
+    await store.putWriteMarker('4423681', 5, { message: 'Restored by Edit Guard (edit 4 removed 100% of text, 1 table)', writer: 'app' });
+    expect([...data.keys()]).toEqual(['write-marker:4423681:5']);
+    expect(setOptions.get('write-marker:4423681:5')).toEqual({ ttl: { value: WRITE_MARKER_TTL_SECONDS, unit: 'SECONDS' } });
     expect(WRITE_MARKER_TTL_SECONDS).toBe(600);
-    expect(await store.consumeWriteMarker('4423681', 5, 'Restored by Edit Guard (edit 4 removed 100% of text, 1 table)')).toBe(true);
-    expect(data.has(key)).toBe(false);
-  });
-
-  it('settings saved before notify existed read as notify on', async () => {
-    data.set('settings:s1', { autoRestore: false, sensitivity: 'strict' });
-    expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', notify: true });
   });
 
   // KVS deletes expired keys lazily (up to 48 h later, developer.atlassian.com storage reference), so a
   // read can still return them: the store checks the expiry itself.
   it('ignores a write marker past its expiry that KVS has not deleted yet', async () => {
     const store = createKvsStore();
-    await store.putWriteMarker('p1', 'Restored by Edit Guard (x)');
-    const [key] = [...data.keys()];
-    data.set(key, { at: '2026-01-01T00:00:00.000Z', expiresAt: Date.now() - 1000 });
-    expect(await store.consumeWriteMarker('p1', 3, 'Restored by Edit Guard (x)')).toBe(false);
+    await store.putWriteMarker('p1', 3, { message: 'Restored by Edit Guard (x)', writer: 'app' });
+    data.set('write-marker:p1:3', { ...(data.get('write-marker:p1:3') as object), expiresAt: Date.now() - 1000 });
+    expect(await store.getWriteMarker('p1', 3)).toBeUndefined();
+  });
+
+  it('settings saved before notify existed read as notify on', async () => {
+    data.set('settings:s1', { autoRestore: false, sensitivity: 'strict' });
+    expect(await createKvsStore().getSettings('s1')).toEqual({ autoRestore: false, sensitivity: 'strict', notify: true });
   });
 
   it('does not return an incident past its 90 days that KVS has not deleted yet', async () => {

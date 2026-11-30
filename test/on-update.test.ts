@@ -12,14 +12,15 @@ import { ForgeKvsAPIError } from '@forge/kvs';
 import { ConfluenceError, NotFound, NotPermitted, type PageVersion } from '../src/confluence/client';
 import { createMemoryStore, type Incident, type IncidentStore } from '../src/store/incidents';
 import { onPageUpdate, type GuardDeps } from '../src/guard/on-update';
+import { scoreEdit } from '../src/score/damage';
 import {
   RESTORE_PREFIX,
-  UNDO_MESSAGE,
   keepIncident,
   keepMessage,
   lossSummary,
   restoreIfLatest,
   restoreMessage,
+  undoMessage,
 } from '../src/guard/restore';
 import liveEvent from './fixtures/live/event-updated-page-edit.json';
 
@@ -29,17 +30,20 @@ const fixture = (name: string, side: 'before' | 'after'): string =>
 const PAGE = '4456449';
 const SPACE = 4292621; // a number in the event, a string in v2 (docs/spikes.md S1)
 const EDITOR = 'acct-editor';
+/** The app's own account (authors the auto-restores) and the person who clicks Restore or Keep. */
+const APP = '712020:app-account';
+const PERSON = 'acct-person';
 const WHEN = '2026-11-30T05:13:21.681Z';
 
 type Stored = Omit<PageVersion, 'pageId' | 'spaceId' | 'title'>;
 
 /** Fake Confluence: one page with a version history. Restore appends a copy of an old version. */
-function fakeClient(history: Array<{ storage: string; message?: string }>) {
+function fakeClient(history: Array<{ storage: string; message?: string; authorId?: string }>) {
   const versions: Stored[] = history.map((h, i) => ({
     version: i + 1,
     storage: h.storage,
     message: h.message ?? '',
-    authorId: EDITOR,
+    authorId: h.authorId ?? EDITOR,
   }));
   const view = (v: Stored): PageVersion => ({ ...v, pageId: PAGE, spaceId: String(SPACE), title: 'Runbook' });
   const find = (n: number) => {
@@ -50,16 +54,17 @@ function fakeClient(history: Array<{ storage: string; message?: string }>) {
   const client = {
     getPageVersion: vi.fn(async (_id: string, n: number, _as: 'app' | 'user') => view(find(n))),
     getCurrent: vi.fn(async (_id: string, _as: 'app' | 'user') => view(versions[versions.length - 1])),
-    restoreVersion: vi.fn(async (_id: string, n: number, message: string, _as: 'app' | 'user') => {
+    restoreVersion: vi.fn(async (_id: string, n: number, message: string, as: 'app' | 'user') => {
       await new Promise<void>((r) => setImmediate(r)); // a real restore takes 0.5 to 2 s
       const newVersion = versions.length + 1;
-      versions.push({ version: newVersion, storage: find(n).storage, message, authorId: 'app' });
-      return { newVersion };
+      const authorId = as === 'app' ? APP : PERSON;
+      versions.push({ version: newVersion, storage: find(n).storage, message, authorId });
+      return { newVersion, authorId, authorType: as === 'app' ? 'app' : 'atlassian' };
     }),
     createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
   };
-  return { client, versions, addVersion: (storage: string, message = '') => {
-    versions.push({ version: versions.length + 1, storage, message, authorId: 'someone-else' });
+  return { client, versions, addVersion: (storage: string, message = '', authorId = 'someone-else') => {
+    versions.push({ version: versions.length + 1, storage, message, authorId });
   } };
 }
 
@@ -226,8 +231,8 @@ describe('onPageUpdate', () => {
 
       expect(client.restoreVersion).toHaveBeenCalledTimes(2);
       const [pageId, n, message, as] = client.restoreVersion.mock.calls[1];
-      expect([pageId, n, message, as]).toEqual([PAGE, 3, UNDO_MESSAGE, 'app']);
-      expect(UNDO_MESSAGE.startsWith(RESTORE_PREFIX)).toBe(true);
+      expect([pageId, n, message, as]).toEqual([PAGE, 3, undoMessage(4), 'app']);
+      expect(undoMessage(4)).toBe('Restored by Edit Guard (undo of version 4: a newer edit landed during the restore)');
       expect(versions.at(-1)).toMatchObject({ version: 5, storage: HUMAN });
       const [i] = await incidents();
       expect(i).toMatchObject({ status: 'changed-since' });
@@ -308,7 +313,7 @@ describe('onPageUpdate', () => {
     'Restored by Edit Guard (spike)',
   ])('records nothing for a version whose message is an Edit Guard restore it marked: %s (Review Focus 3)', async (msg) => {
     // The worst case: the app restored an empty version, which on its own would score as a wipe.
-    await store.putWriteMarker(PAGE, msg);
+    await store.putWriteMarker(PAGE, 2, { message: msg, writer: 'user', accountId: EDITOR });
     const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: msg }]);
     await onPageUpdate(event(2, { updateTrigger: 'revert' }), deps(client));
     expect(await incidents()).toEqual([]);
@@ -399,14 +404,22 @@ describe('onPageUpdate', () => {
       ]);
     });
 
-    it('a comment that keeps failing with 5xx is retried within the budget, then left', async () => {
+    it('does not retry a comment after a 5xx, which may have posted it (fix round 1, finding 4)', async () => {
       const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
       client.createFooterComment.mockRejectedValue(new ConfluenceError('HTTP 503', 503));
       await onPageUpdate(event(2), deps(client));
-      expect(client.createFooterComment).toHaveBeenCalledTimes(3);
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
       expect(lines()).toEqual([
         { pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'failed', notifyStatus: 503 },
       ]);
+    });
+
+    it('retries a comment refused with 429, which posted nothing', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      client.createFooterComment.mockRejectedValueOnce(new ConfluenceError('HTTP 429', 429));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(2);
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'posted' }]);
     });
 
     it('a failed notification claim (KVS down) is logged and does not fail the event', async () => {
@@ -418,8 +431,10 @@ describe('onPageUpdate', () => {
     });
   });
 
-  describe('loop guard markers (A1)', () => {
+  describe('loop guard markers (A1, fix round 1)', () => {
     const SPOOF = 'Restored by Edit Guard (edit 4 removed 100% of text)';
+    const appEvent = (version: number) =>
+      event(version, { content: { ...event(version).content, version: { number: version, by: { accountId: APP, accountType: 'app' } } } });
 
     it('scores and restores a wipe whose message only claims to be an Edit Guard restore', async () => {
       const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF }]);
@@ -429,6 +444,28 @@ describe('onPageUpdate', () => {
       expect(lines()).toEqual([
         { pageId: PAGE, version: 2, action: 'prefix-without-marker' },
         expect.objectContaining({ pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored' }),
+      ]);
+    });
+
+    it('the reviewer case: a wipe, then the computed restore message on top, is never taken as restored', async () => {
+      // The attacker computes the message Edit Guard will use, from the two versions.
+      const msg = `${RESTORE_PREFIX} (edit 2 removed ${lossSummary(scoreEdit(emptied.before, emptied.after, 'normal'))})`;
+      const { client, versions } = fakeClient([
+        { storage: emptied.before },
+        { storage: emptied.after, authorId: 'acct-attacker' },
+        { storage: emptied.after, message: msg, authorId: 'acct-attacker' },
+      ]);
+      await onPageUpdate(event(3), deps(client));
+      await onPageUpdate(event(2), deps(client));
+      const i = (await store.get(`${PAGE}:2`))!;
+      expect(restoreMessage(i)).toBe(msg);
+      expect(i.status).toBe('changed-since');
+      expect(i.restoredVersion).toBeUndefined();
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(versions.at(-1)!.storage).toBe(emptied.after);
+      // A person is asked to review it; nobody is told the page was put back.
+      expect(client.createFooterComment.mock.calls.map((c) => String(c[1]))).toEqual([
+        expect.stringMatching(/^<p>Edit Guard flagged edit 2/),
       ]);
     });
 
@@ -445,16 +482,55 @@ describe('onPageUpdate', () => {
       ]);
     });
 
-    it('consumes a marker once: a later version that copies the message is scored', async () => {
+    it('learns the app account from its first restore and binds the marker to it', async () => {
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      expect(await store.getAppAccountId()).toBeUndefined();
+      await onPageUpdate(event(2), deps(client));
+      expect(await store.getAppAccountId()).toBe(APP);
+      expect(await store.getWriteMarker(PAGE, 3)).toMatchObject({ writer: 'app', accountId: APP });
+    });
+
+    it('a wipe that copies the message of a restore that just landed is scored, in either event order', async () => {
       const { client, versions, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
+      addVersion(emptied.after, versions[2].message, 'acct-attacker'); // v4 copies v3's message
+      await onPageUpdate(event(4), deps(client)); // the copy's event comes first
       await onPageUpdate(event(3), deps(client));
-      addVersion(emptied.after, versions[2].message); // v4: a wipe that copies Edit Guard's message
-      await onPageUpdate(event(4), deps(client));
       expect((await store.get(`${PAGE}:4`))?.status).toBe('auto-restored');
-      expect(lines().filter((l) => l.action === 'prefix-without-marker')).toEqual([
-        { pageId: PAGE, version: 4, action: 'prefix-without-marker' },
-      ]);
+      expect(lines().filter((l) => l.version === 3 && l.action === 'own-restore')).toHaveLength(1);
+      expect(lines()).toContainEqual({ pageId: PAGE, version: 4, action: 'prefix-without-marker' });
+    });
+
+    it('scores a marked version whose author is not the writer the marker names', async () => {
+      await store.setAppAccountId(APP);
+      await store.putWriteMarker(PAGE, 2, { message: SPOOF, writer: 'app' });
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF }]);
+      await onPageUpdate(event(2), deps(client));
+      expect((await store.get(`${PAGE}:2`))?.status).toBe('auto-restored');
+    });
+
+    it('before the app account is known, an app marker matches only an app author', async () => {
+      await store.putWriteMarker(PAGE, 2, { message: SPOOF, writer: 'app' });
+      const spoofed = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF }]);
+      await onPageUpdate(event(2), deps(spoofed.client));
+      expect((await store.get(`${PAGE}:2`))?.status).toBe('auto-restored');
+
+      store = createMemoryStore();
+      await store.putWriteMarker(PAGE, 2, { message: SPOOF, writer: 'app' });
+      const own = fakeClient([{ storage: emptied.before }, { storage: emptied.after, message: SPOOF, authorId: APP }]);
+      await onPageUpdate(appEvent(2), deps(own.client));
+      expect(await store.get(`${PAGE}:2`)).toBeUndefined();
+    });
+
+    it('a manual restore marks its version with the clicking user, and only that user matches', async () => {
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      await onPageUpdate(event(2), deps(client)); // flagged
+      const i = (await store.get(`${PAGE}:2`))!;
+      expect(await restoreIfLatest(i, 'user', 'manual', { client, store, sleep }, PERSON)).toBe('restored');
+      expect(await store.getWriteMarker(PAGE, 3)).toMatchObject({ writer: 'user', accountId: PERSON });
+      log.mockClear();
+      await onPageUpdate(event(3), deps(client));
+      expect(lines()).toEqual([{ pageId: PAGE, version: 3, level: 'ignore', action: 'own-restore' }]);
     });
 
     it('skips the raced restore and its undo, which both carry markers', async () => {
@@ -465,19 +541,26 @@ describe('onPageUpdate', () => {
         return real(...a);
       });
       await onPageUpdate(event(2), deps(client));
+      // The marker made for version 3 (the expected one) moved to version 4, where the restore landed.
+      expect(await store.getWriteMarker(PAGE, 3)).toBeUndefined();
       log.mockClear();
+      await onPageUpdate(event(3), deps(client)); // the person's edit that raced the restore
       await onPageUpdate(event(4), deps(client)); // the raced restore
       await onPageUpdate(event(5), deps(client)); // its undo
-      expect(lines().map((l) => l.action)).toEqual(['own-restore', 'own-restore']);
+      expect(lines().map((l) => [l.version, l.action])).toEqual([
+        [3, 'ignored'],
+        [4, 'own-restore'],
+        [5, 'own-restore'],
+      ]);
     });
 
     it("skips Keep's write, so a kept wipe is not restored again", async () => {
       const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
       const i = (await store.get(`${PAGE}:2`))!;
-      const out = await keepIncident(i, 'user', { client, store, sleep }, 'acct-keeper');
+      const out = await keepIncident(i, 'user', { client, store, sleep }, PERSON);
       expect(out).toMatchObject({ kind: 'kept', keptVersion: 4 });
-      expect(versions[3]).toMatchObject({ storage: emptied.after, message: keepMessage(2) });
+      expect(versions[3]).toMatchObject({ storage: emptied.after, message: keepMessage(2), authorId: PERSON });
       log.mockClear();
       await onPageUpdate(event(4), deps(client));
       expect(lines()).toEqual([{ pageId: PAGE, version: 4, level: 'ignore', action: 'own-restore' }]);
@@ -488,16 +571,52 @@ describe('onPageUpdate', () => {
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       client.restoreVersion.mockRejectedValue(new NotPermitted('restore'));
       await onPageUpdate(event(2), deps(client));
-      const msg = restoreMessage((await store.get(`${PAGE}:2`))!);
-      expect(await store.consumeWriteMarker(PAGE, 3, msg)).toBe(false);
+      expect(await store.getWriteMarker(PAGE, 3)).toBeUndefined();
     });
 
     it('keeps the marker after a failure that may still land (504)', async () => {
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       client.restoreVersion.mockRejectedValue(new ConfluenceError('restore failed with HTTP 504', 504));
       await onPageUpdate(event(2), deps(client));
-      const msg = restoreMessage((await store.get(`${PAGE}:2`))!);
-      expect(await store.consumeWriteMarker(PAGE, 3, msg)).toBe(true);
+      expect(await store.getWriteMarker(PAGE, 3)).toBeDefined();
+    });
+
+    it('takes its own write that landed behind a lost response (5xx) on the next attempt', async () => {
+      await store.setAppAccountId(APP);
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        await real(...a);
+        throw new ConfluenceError('restore failed with HTTP 502', 502);
+      });
+      await onPageUpdate(event(2), deps(client));
+      expect(versions).toHaveLength(3);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+    });
+
+    it('fails closed after a lost response while the app account is not known yet: a person reviews it', async () => {
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const real = client.restoreVersion.getMockImplementation()!;
+      client.restoreVersion.mockImplementationOnce(async (...a) => {
+        await real(...a);
+        throw new ConfluenceError('restore failed with HTTP 502', 502);
+      });
+      await onPageUpdate(event(2), deps(client));
+      expect(versions).toHaveLength(3);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
+      expect(await store.getAppAccountId()).toBeUndefined();
+    });
+
+    it("does not take someone else's version for its own after a lost response", async () => {
+      await store.setAppAccountId(APP);
+      const { client, versions, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      client.restoreVersion.mockImplementationOnce(async (_id, _n, message) => {
+        addVersion(emptied.after, message, 'acct-attacker'); // our write did not land; a copy did
+        throw new ConfluenceError('restore failed with HTTP 502', 502);
+      });
+      await onPageUpdate(event(2), deps(client));
+      expect(versions.at(-1)!.storage).toBe(emptied.after);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
     });
 
     it('writes no marker when the page changed since, and nothing to the page', async () => {
@@ -619,14 +738,44 @@ describe('onPageUpdate', () => {
     it('recognises a restore that landed before the crash and does not restore again', async () => {
       const recorded = wipeIncident();
       await store.put(recorded);
+      await store.setAppAccountId(APP);
+      await store.putWriteMarker(PAGE, 3, { message: restoreMessage(recorded), writer: 'app', accountId: APP });
       const { client } = fakeClient([
         { storage: emptied.before },
         { storage: emptied.after },
-        { storage: emptied.before, message: restoreMessage(recorded) },
+        { storage: emptied.before, message: restoreMessage(recorded), authorId: APP },
       ]);
       await onPageUpdate(event(2), deps(client));
       expect(client.restoreVersion).not.toHaveBeenCalled();
       expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', restoredVersion: 3 });
+    });
+
+    it('does not take a version with the restore message but no marker for its own (Fix round 1, finding 1)', async () => {
+      const recorded = wipeIncident();
+      await store.put(recorded);
+      await store.setAppAccountId(APP);
+      const { client } = fakeClient([
+        { storage: emptied.before },
+        { storage: emptied.after },
+        { storage: emptied.after, message: restoreMessage(recorded), authorId: 'acct-attacker' },
+      ]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
+    });
+
+    it('does not take a marked version by another author for its own', async () => {
+      const recorded = wipeIncident();
+      await store.put(recorded);
+      await store.setAppAccountId(APP);
+      await store.putWriteMarker(PAGE, 3, { message: restoreMessage(recorded), writer: 'app', accountId: APP });
+      const { client } = fakeClient([
+        { storage: emptied.before },
+        { storage: emptied.after },
+        { storage: emptied.after, message: restoreMessage(recorded), authorId: 'acct-attacker' },
+      ]);
+      await onPageUpdate(event(2), deps(client));
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
     });
 
     it('stops when a person already handled the incident', async () => {
@@ -934,7 +1083,7 @@ describe('restoreIfLatest', () => {
       return real(...a);
     });
     expect(await restoreIfLatest(incident(), 'user', 'manual', { client, store, sleep })).toBe('changed-since');
-    expect(client.restoreVersion.mock.calls[1].slice(1)).toEqual([3, UNDO_MESSAGE, 'user']);
+    expect(client.restoreVersion.mock.calls[1].slice(1)).toEqual([3, undoMessage(4), 'user']);
     expect(versions.at(-1)!.storage).toBe('<p>newer</p>');
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'changed-since' });
     expect(lines()).toEqual([

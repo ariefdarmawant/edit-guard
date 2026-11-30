@@ -9,6 +9,7 @@ import {
   type IncidentStore,
   type SpaceSettings,
 } from '../store/incidents';
+import { isOwnWrite } from './markers';
 import { commentBody, type CommentKind } from './notify';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
 import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
@@ -27,6 +28,8 @@ type PageEvent = {
   /** A number in the event payload; stored as a string to match the v2 API (docs/spikes.md S1). */
   spaceId?: string;
   editorId?: string;
+  /** `atlassian` for a person, `app` for an app account. */
+  editorType?: string;
   /** Incident time: the event's own timestamp, so a redelivered event yields the same record. */
   at?: string;
   /** How often Forge has redelivered this event at the app's request (`retryContext.retryCount`). */
@@ -53,6 +56,7 @@ function parse(event: unknown): PageEvent | undefined {
     version,
     spaceId: str(e.content?.space?.id),
     editorId: str(e.content?.version?.by?.accountId),
+    editorType: str(e.content?.version?.by?.accountType),
     at: date(e.eventCreatedDate) ?? date(e.content?.version?.when),
     retryCount: Number.isInteger(e.retryContext?.retryCount) ? e.retryContext.retryCount : 0,
   };
@@ -186,7 +190,9 @@ async function notifyEditor(
   if (!settings.notify) return {};
   try {
     if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };
-    await retry(() => client.createFooterComment(incident.pageId, commentBody(kind, incident), 'app'));
+    // Only a 429 is retried: after a 5xx or a timeout the comment may have been posted.
+    const rateLimited = (e: unknown) => e instanceof ConfluenceError && e.status === 429;
+    await retry(() => client.createFooterComment(incident.pageId, commentBody(kind, incident), 'app'), rateLimited);
     return { notify: 'posted' };
   } catch (err) {
     return { notify: 'failed', notifyStatus: statusOf(err) };
@@ -230,7 +236,8 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
     // alone proves nothing (anyone can type it): only a version Edit Guard marked before writing is skipped.
     if (cur.value.message.startsWith(RESTORE_PREFIX)) {
       const message = cur.value.message;
-      if (await retry(() => store.consumeWriteMarker(pageId, version, message))) {
+      const author = { accountId: cur.value.authorId || e.editorId, accountType: e.editorType };
+      if (await retry(() => isOwnWrite(store, pageId, version, message, author))) {
         info({ pageId, version, level: 'ignore', action: 'own-restore' });
         return;
       }

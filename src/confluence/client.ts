@@ -149,13 +149,17 @@ export async function getCurrent(pageId: string, as: As): Promise<PageVersion> {
   return toPageVersion(pageId, (await res.json()) as PageResponse);
 }
 
-/** Restores `version` as a new latest version. Keeps the current title (`restoreTitle: false`). */
+/**
+ * Restores `version` as a new latest version. Keeps the current title (`restoreTitle: false`). Returns
+ * the new version's number and its author from the response's `by` (docs/spikes.md S2): for an app
+ * restore that is the app's own account, `authorType: 'app'`.
+ */
 export async function restoreVersion(
   pageId: string,
   version: number,
   message: string,
   as: As,
-): Promise<{ newVersion: number }> {
+): Promise<{ newVersion: number; authorId?: string; authorType?: string }> {
   const res = await request(as)(route`/wiki/rest/api/content/${pageId}/version`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
@@ -165,11 +169,13 @@ export async function restoreVersion(
     }),
   });
   check(res, `restore page ${pageId} to v${version}`);
-  const body = (await res.json()) as { number?: number };
+  const body = (await res.json()) as { number?: number; by?: { accountId?: unknown; accountType?: unknown } };
   if (typeof body?.number !== 'number') {
     throw new ConfluenceError(`restore page ${pageId}: response has no version number`);
   }
-  return { newVersion: body.number };
+  const authorId = typeof body.by?.accountId === 'string' && body.by.accountId ? body.by.accountId : undefined;
+  const authorType = typeof body.by?.accountType === 'string' ? body.by.accountType : undefined;
+  return { newVersion: body.number, ...(authorId ? { authorId } : {}), ...(authorType ? { authorType } : {}) };
 }
 
 /**

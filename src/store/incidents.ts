@@ -116,23 +116,37 @@ export interface IncidentStore {
   getIntent(id: string): Promise<AgentIntent | undefined>;
   deleteIntent(id: string): Promise<void>;
   /**
-   * Marks a page write Edit Guard is about to make (restore, keep, undo) with its exact version message,
-   * for WRITE_MARKER_TTL_SECONDS. The trigger skips a version carrying RESTORE_PREFIX only when it can
-   * consume a marker, so anyone else who writes that prefix is scored like any other editor.
+   * Marks a page write Edit Guard makes (restore, keep, undo) as the version it will be: page, version
+   * number, a hash of the exact message and who will author it. Stored before the write for
+   * WRITE_MARKER_TTL_SECONDS (or `ttlSeconds`), replacing any marker for that version. The trigger skips
+   * a version carrying RESTORE_PREFIX only when all of these match (src/guard/markers.ts).
    */
-  putWriteMarker(pageId: string, message: string): Promise<void>;
-  /**
-   * True when `version` is Edit Guard's own write: a marker for this page and message exists (it is
-   * consumed, so no other version can use it), or this version consumed one before (a redelivered event).
-   */
-  consumeWriteMarker(pageId: string, version: number, message: string): Promise<boolean>;
-  /** Drops a marker whose write is known not to have landed. */
-  deleteWriteMarker(pageId: string, message: string): Promise<void>;
+  putWriteMarker(pageId: string, version: number, m: NewWriteMarker, ttlSeconds?: number): Promise<void>;
+  /** The live marker of one version, if any. */
+  getWriteMarker(pageId: string, version: number): Promise<WriteMarker | undefined>;
+  /** Drops a marker whose write is known not to have landed, or that names the wrong version. */
+  deleteWriteMarker(pageId: string, version: number): Promise<void>;
+  /** The app's own account id, learned from the author of its first restore. */
+  getAppAccountId(): Promise<string | undefined>;
+  setAppAccountId(accountId: string): Promise<void>;
   /** Takes the one right to post the page comment for an incident. True exactly once per incident. */
   claimNotification(id: string): Promise<boolean>;
 }
 
 export type IncidentPage = { incidents: Incident[]; cursor?: string };
+
+/** Who authors a write Edit Guard makes: the app itself (auto-restore) or the user it acts for. */
+export type Writer = 'app' | 'user';
+export type NewWriteMarker = { message: string; writer: Writer; accountId?: string };
+export type WriteMarker = {
+  /** SHA-256 of the exact version message (hex). */
+  hash: string;
+  writer: Writer;
+  /** The author's account id, when known; for the app it may be learned only after its first write. */
+  accountId?: string;
+  /** Epoch ms. Checked on read: KVS may return a key past its TTL (see isExpired). */
+  expiresAt: number;
+};
 
 export const CLAIM_TTL_SECONDS = 120;
 /**
@@ -144,8 +158,6 @@ export const INTENT_TTL_SECONDS = 1800;
 export const INCIDENT_TTL_SECONDS = 90 * 86_400;
 /** How long a write marker waits for its version's event (seconds after the write, more for redelivery). */
 export const WRITE_MARKER_TTL_SECONDS = 600;
-/** How long a version that consumed a marker stays recognised, for duplicate or redelivered events. */
-const OWN_WRITE_TTL_SECONDS = 3600;
 /** A notification claim only needs to outlive redelivery of the event. */
 const NOTIFY_CLAIM_TTL_SECONDS = 86_400;
 const MIN_TTL_SECONDS = 60;
@@ -199,8 +211,8 @@ function storedSettings(s: SpaceSettings, by: string | undefined): SpaceSettings
   };
 }
 
-/** Messages hold characters a KVS key may not, and can be long: keys use their SHA-256. */
-const messageHash = (message: string) => createHash('sha256').update(message, 'utf8').digest('hex');
+/** Markers keep a hash, not the message: it is enough to compare, and shorter. */
+export const messageHash = (message: string) => createHash('sha256').update(message, 'utf8').digest('hex');
 
 function assertSettings(s: unknown): asserts s is SpaceSettings {
   const o = s as Partial<SpaceSettings> | null;
@@ -229,8 +241,8 @@ export function createMemoryStore(): IncidentStore {
   const claims = new Map<string, number>();
   const notified = new Set<string>();
   const intents = new Map<string, { intent: AgentIntent; until: number }>();
-  const markers = new Map<string, number>();
-  const ownWrites = new Map<string, { message: string; until: number }>();
+  const markers = new Map<string, WriteMarker>();
+  let appAccountId: string | undefined;
   /** Incidents that have not expired, like KVS keys past their TTL. */
   const live = (): Incident[] =>
     [...records.values()].filter((r) => !isExpired(r.incident)).map((r) => r.incident);
@@ -238,7 +250,6 @@ export function createMemoryStore(): IncidentStore {
     const r = records.get(id);
     return r && !isExpired(r.incident) ? r : undefined;
   };
-  const markerKey = (pageId: string, message: string) => `${pageId}\u0000${message}`;
   const newest = (keep: (i: Incident) => boolean, limit: number, from = 0) =>
     live()
       .filter(keep)
@@ -314,20 +325,21 @@ export function createMemoryStore(): IncidentStore {
     async deleteIntent(id) {
       intents.delete(id);
     },
-    async putWriteMarker(pageId, message) {
-      markers.set(markerKey(pageId, message), Date.now() + WRITE_MARKER_TTL_SECONDS * 1000);
+    async putWriteMarker(pageId, version, m, ttlSeconds = WRITE_MARKER_TTL_SECONDS) {
+      markers.set(`${pageId}:${version}`, toMarker(m, ttlSeconds));
     },
-    async consumeWriteMarker(pageId, version, message) {
-      const own = ownWrites.get(`${pageId}:${version}`);
-      if (own && own.until > Date.now()) return own.message === message;
-      const key = markerKey(pageId, message);
-      if ((markers.get(key) ?? 0) <= Date.now()) return false;
-      ownWrites.set(`${pageId}:${version}`, { message, until: Date.now() + OWN_WRITE_TTL_SECONDS * 1000 });
-      markers.delete(key);
-      return true;
+    async getWriteMarker(pageId, version) {
+      const m = markers.get(`${pageId}:${version}`);
+      return m && m.expiresAt > Date.now() ? { ...m } : undefined;
     },
-    async deleteWriteMarker(pageId, message) {
-      markers.delete(markerKey(pageId, message));
+    async deleteWriteMarker(pageId, version) {
+      markers.delete(`${pageId}:${version}`);
+    },
+    async getAppAccountId() {
+      return appAccountId;
+    },
+    async setAppAccountId(accountId) {
+      appAccountId = accountId;
     },
     async claimNotification(id) {
       if (notified.has(id)) return false;
@@ -347,8 +359,9 @@ export function createMemoryStore(): IncidentStore {
  *   restore-claim:<pageId>:<version>               restore claim, FAIL_IF_EXISTS with a TTL; deleted by
  *                                                  its holder when done (see claimRestore)
  *   agent-intent:<pageId>:<version>                AgentIntent with a TTL (see AgentIntent)
- *   write-marker:<pageId>:<sha256(message)>        a write Edit Guard is about to make, 10 min TTL
- *   own-write:<pageId>:<version>                   { hash } of the marker that version consumed, 1 h TTL
+ *   write-marker:<pageId>:<version>                WriteMarker of a write Edit Guard makes, 10 min TTL
+ *                                                  (1 h once the trigger matched it)
+ *   app-account                                    the app's own account id
  *   notified:<pageId>:<version>                    notification claim, FAIL_IF_EXISTS, 1 day TTL. Taken
  *                                                  before the comment is posted (at most one comment); the
  *                                                  incident itself is not rewritten, so a person's
@@ -376,13 +389,19 @@ const incKey = (id: string) => `inc:${id}`;
 const settingsKey = (spaceId: string) => `settings:${spaceId}`;
 const claimKey = (id: string) => `restore-claim:${id}`;
 const intentKey = (id: string) => `agent-intent:${id}`;
-const markerKey = (pageId: string, hash: string) => `write-marker:${pageId}:${hash}`;
-const ownWriteKey = (pageId: string, version: number) => `own-write:${pageId}:${version}`;
+const markerKey = (pageId: string, version: number) => `write-marker:${pageId}:${version}`;
+const APP_ACCOUNT_KEY = 'app-account';
 const notifyKey = (id: string) => `notified:${id}`;
 const seconds = (value: number) => ({ value, unit: 'SECONDS' as const });
-/** Values carry their own expiry (epoch ms): KVS may return a key past its TTL (see isExpired). */
-type Marker = { at: string; expiresAt: number };
-type OwnWrite = { hash: string; expiresAt: number };
+
+function toMarker({ message, writer, accountId }: NewWriteMarker, ttlSeconds: number): WriteMarker {
+  return {
+    hash: messageHash(message),
+    writer,
+    ...(accountId ? { accountId } : {}),
+    expiresAt: Date.now() + ttlSeconds * 1000,
+  };
+}
 const spacePrefix = (spaceId: string) => `space:${spaceId}:`;
 const RECENT_PREFIX = 'recent:';
 const MAX_EPOCH = 9_999_999_999_999;
@@ -504,25 +523,21 @@ export function createKvsStore(): IncidentStore {
     async deleteIntent(id) {
       await kvs.delete(intentKey(id));
     },
-    async putWriteMarker(pageId, message) {
-      const marker: Marker = { at: new Date().toISOString(), expiresAt: Date.now() + WRITE_MARKER_TTL_SECONDS * 1000 };
-      await kvs.set(markerKey(pageId, messageHash(message)), marker, { ttl: seconds(WRITE_MARKER_TTL_SECONDS) });
+    async putWriteMarker(pageId, version, m, ttlSeconds = WRITE_MARKER_TTL_SECONDS) {
+      await kvs.set(markerKey(pageId, version), toMarker(m, ttlSeconds), { ttl: seconds(ttlSeconds) });
     },
-    async consumeWriteMarker(pageId, version, message) {
-      const hash = messageHash(message);
-      const live = (m: { expiresAt?: unknown } | undefined) => typeof m?.expiresAt === 'number' && m.expiresAt > Date.now();
-      const own = await kvs.get<OwnWrite>(ownWriteKey(pageId, version));
-      if (live(own)) return own!.hash === hash;
-      if (!live(await kvs.get<Marker>(markerKey(pageId, hash)))) return false;
-      // Not atomic: two copies of one event may both get here, which is harmless (same version). A crash
-      // between the two writes leaves the marker until its TTL ends.
-      const record: OwnWrite = { hash, expiresAt: Date.now() + OWN_WRITE_TTL_SECONDS * 1000 };
-      await kvs.set(ownWriteKey(pageId, version), record, { ttl: seconds(OWN_WRITE_TTL_SECONDS) });
-      await kvs.delete(markerKey(pageId, hash));
-      return true;
+    async getWriteMarker(pageId, version) {
+      const m = await kvs.get<WriteMarker>(markerKey(pageId, version));
+      return m && typeof m.expiresAt === 'number' && m.expiresAt > Date.now() ? m : undefined;
     },
-    async deleteWriteMarker(pageId, message) {
-      await kvs.delete(markerKey(pageId, messageHash(message)));
+    async deleteWriteMarker(pageId, version) {
+      await kvs.delete(markerKey(pageId, version));
+    },
+    async getAppAccountId() {
+      return (await kvs.get<{ accountId: string }>(APP_ACCOUNT_KEY))?.accountId;
+    },
+    async setAppAccountId(accountId) {
+      await kvs.set(APP_ACCOUNT_KEY, { accountId });
     },
     async claimNotification(id) {
       try {
