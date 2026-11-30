@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { commentBody, shouldComment } from '../src/guard/notify';
+import { commentBody, followUpLine, shouldComment } from '../src/guard/notify';
 import type { Incident } from '../src/store/incidents';
 
 const incident = (over: Partial<Incident> = {}): Incident => ({
@@ -83,5 +83,71 @@ describe('shouldComment (N2)', () => {
   it('off: never', () => {
     expect(shouldComment('off', 'restored')).toBe(false);
     expect(shouldComment('off', 'flagged')).toBe(false);
+  });
+});
+
+describe('round 2 comments (C1, C3, C6, C7)', () => {
+  const agent = incident({ agentReason: 'Archiving: moved to the new runbook', restoredVersion: 13 });
+
+  it("after restoring an agent's change, says a person decides and names Keep the agent's change", () => {
+    expect(commentBody('restored', agent)).toBe(
+      `<p>Edit Guard put back version 11 as version 13. Edit 12 by ${mention}, made by an AI agent through Edit Guard, ` +
+        'removed 92% of text, 2 tables, 1 heading. The agent marked the change as intended and gave a reason, so a ' +
+        "person decides: open Edit Guard on this page and choose Keep the agent's change, or leave the page as it is.</p>",
+    );
+  });
+
+  it("flags an agent's change and says the agent gave a reason, without quoting it", () => {
+    const body = commentBody('flagged', { ...agent, status: 'open' });
+    expect(body).toBe(
+      `<p>Edit Guard flagged edit 12 by ${mention}, made by an AI agent through Edit Guard: it removed 92% of text, ` +
+        '2 tables, 1 heading. The agent marked the change as intended and gave a reason. Review it from Edit Guard on this page.</p>',
+    );
+    expect(body).not.toContain('Archiving');
+  });
+
+  it('says a page was replaced by a short note', () => {
+    const stub = incident({ status: 'open', report: { ...incident().report, level: 'flag', stub: true } });
+    expect(commentBody('flagged', stub)).toBe(
+      `<p>Edit Guard flagged edit 12 by ${mention}: it replaced the page with a short note, removing 92% of text, ` +
+        '2 tables, 1 heading. Review it from Edit Guard on this page.</p>',
+    );
+  });
+
+  it('says Edit Guard stopped restoring the page', () => {
+    expect(commentBody('flagged', incident({ status: 'open', restoreCapped: true }))).toBe(
+      `<p>Edit Guard flagged edit 12 by ${mention}: it removed 92% of text, 2 tables, 1 heading. Edit Guard stopped ` +
+        'restoring this page after 3 restores in an hour. Review it from Edit Guard on this page.</p>',
+    );
+  });
+
+  it('always comments on an agent change, a short note or a capped page, unless comments are off', () => {
+    const stub = incident({ report: { ...incident().report, stub: true } });
+    for (const i of [agent, stub, incident({ restoreCapped: true })]) {
+      expect(shouldComment('auto-restores', 'flagged', i)).toBe(true);
+      expect(shouldComment('auto-restores', 'restored', i)).toBe(true);
+      expect(shouldComment('all', 'flagged', i)).toBe(true);
+      expect(shouldComment('off', 'flagged', i)).toBe(false);
+      expect(shouldComment('off', 'restored', i)).toBe(false);
+    }
+    expect(shouldComment('auto-restores', 'flagged', incident())).toBe(false);
+  });
+
+  it('writes one update line per outcome, mentioning who decided', () => {
+    const by = '<ac:link><ri:user ri:account-id="acct-person" /></ac:link>';
+    expect(followUpLine({ kind: 'kept', version: 12, by: 'acct-person' })).toBe(`<p>Update: edit 12 was kept by ${by}.</p>`);
+    expect(followUpLine({ kind: 'restored', version: 12, by: 'acct-person', restoredVersion: 15 })).toBe(
+      `<p>Update: edit 12 was put back by ${by} (version 15).</p>`,
+    );
+    expect(followUpLine({ kind: 'dismissed', version: 12, by: 'acct-person' })).toBe(
+      `<p>Update: edit 12 was dismissed by ${by}.</p>`,
+    );
+  });
+
+  it('uses plain words in every new comment', () => {
+    const stub = incident({ report: { ...incident().report, stub: true } });
+    for (const i of [agent, stub, incident({ restoreCapped: true })]) {
+      for (const kind of ['restored', 'flagged'] as const) expect(commentBody(kind, i)).not.toMatch(/[\u2014!]/);
+    }
   });
 });

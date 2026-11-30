@@ -1,12 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_HELD_TEXT,
   agentReasonText,
   autoRestoredTail,
   COMMENT_OPTIONS,
   decidedBy,
+  keepLabel,
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
+  STUB_TEXT,
   when,
 } from '../src/ui/copy';
 import { COMMENTS_SETTINGS } from '../src/store/incidents';
@@ -90,5 +93,23 @@ describe('settings copy (N2, N4)', () => {
 
   it('uses plain words: no em dashes or exclamation marks', () => {
     for (const label of all()) expect(label).not.toMatch(/[\u2014!]/);
+  });
+});
+
+describe('round 2 copy (C1, C3)', () => {
+  it("labels Keep for an agent's change as Keep the agent's change", () => {
+    expect(keepLabel({ agentReason: 'Archiving' })).toBe("Keep the agent's change");
+    expect(keepLabel({ agentReason: '' })).toBe("Keep the agent's change");
+    expect(keepLabel({})).toBe('Keep the edit instead');
+  });
+
+  it('says what an agent change held for review means', () => {
+    expect(AGENT_HELD_TEXT).toBe(
+      "An AI agent made this change through Edit Guard and marked it as intended. A person decides: keep the agent's change, or leave the page as it is.",
+    );
+  });
+
+  it('names a short note in place of the page', () => {
+    expect(STUB_TEXT).toBe('The page was replaced by a short note.');
   });
 });

@@ -1,3 +1,4 @@
+import { DECORATIVE_MACROS } from '../score/stats';
 import { decodeEntities, ENTITY, INLINE, INVISIBLE, isHeading, NON_CONTENT, tokens } from './tokens';
 
 /*
@@ -16,7 +17,16 @@ import { decodeEntities, ENTITY, INLINE, INVISIBLE, isHeading, NON_CONTENT, toke
 
 export type OutlineEntry = { index: number; level: number; title: string };
 export type Target = { heading?: string; sectionIndex?: number };
-export type Edited = { storage: string; sectionIndex?: number; replaced?: number };
+export type Edited = {
+  storage: string;
+  sectionIndex?: number;
+  replaced?: number;
+  /**
+   * edit-section only: names of the macros in the replaced range that the new body does not have, one per
+   * macro, in page order (decorative ones left out). Absent when none.
+   */
+  droppedMacros?: string[];
+};
 export type EditProblem =
   | { status: 'invalid' | 'unsupported' | 'no-match'; message: string }
   | { status: 'ambiguous'; message: string; sectionIndexes: number[] }
@@ -282,6 +292,30 @@ function prepare(page: string, piece?: string): Doc | EditProblem {
 
 const isProblem = (v: object): v is EditProblem => 'status' in v;
 
+/** Names of the structured macros in `storage`, nested ones included, in order; decorative ones left out. */
+function macroNames(storage: string): string[] {
+  const names: string[] = [];
+  for (const t of tokens(storage)) {
+    if (t.kind !== 'tag' || t.closing || t.name !== 'ac:structured-macro') continue;
+    const attrs = storage.slice(t.nameEnd, t.end - 1);
+    const name = /\sac:name\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrs);
+    const macro = (name?.[1] ?? name?.[2] ?? '').trim().toLowerCase();
+    if (!DECORATIVE_MACROS.has(macro)) names.push(macro);
+  }
+  return names;
+}
+
+/** Macros of `before` with no counterpart left in `after` (a multiset: moving one within the body is fine). */
+function dropped(before: string, after: string): string[] {
+  const left = new Map<string, number>();
+  for (const n of macroNames(after)) left.set(n, (left.get(n) ?? 0) + 1);
+  return macroNames(before).filter((n) => {
+    const k = left.get(n) ?? 0;
+    if (k > 0) left.set(n, k - 1);
+    return k === 0;
+  });
+}
+
 /**
  * Replaces the body of one section (everything after its heading up to where the section ends, so its
  * subsections too) with `body`. `newHeading` renames it, as plain text, keeping the heading's attributes.
@@ -302,7 +336,12 @@ export function editSection(page: string, target: Target, body: string, newHeadi
       h.closeStart === -1 ? page.slice(h.start, h.end).replace(/\s*\/>$/, '>') : page.slice(h.start, h.openEnd);
     heading = `${openTag}${escapeText(collapse(newHeading))}</h${h.level}>`;
   }
-  return { storage: page.slice(0, h.start) + heading + body + page.slice(h.sectionEnd), sectionIndex: index };
+  const droppedMacros = dropped(page.slice(h.end, h.sectionEnd), body);
+  return {
+    storage: page.slice(0, h.start) + heading + body + page.slice(h.sectionEnd),
+    sectionIndex: index,
+    ...(droppedMacros.length ? { droppedMacros } : {}),
+  };
 }
 
 /** Adds `piece` at the end of one section, or at the end of the page (inside its last layout cell, if any). */

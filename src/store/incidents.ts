@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
+import { AUTO_RESTORE_WINDOW_SECONDS } from '../guard/cap';
 import type { DamageReport } from '../score/damage';
 
 export type IncidentStatus =
@@ -29,6 +30,20 @@ export type Incident = {
   resolvedBy?: string;
   /** When that person or agent resolved it (ISO time). */
   resolvedAt?: string;
+  /**
+   * A wipe Edit Guard did not restore because it had already restored this page RESTORE_CAP times within
+   * the hour (src/guard/on-update.ts): flagged for a person instead, with a note saying so.
+   */
+  restoreCapped?: true;
+};
+
+/** The page comment Edit Guard posted about an incident, so it can say later how the incident ended. */
+export type CommentRef = {
+  id: string;
+  /** The comment's version number; an update writes the next one. */
+  version: number;
+  /** The body as posted, in storage format; the update keeps it and adds one line. */
+  body: string;
 };
 
 /**
@@ -138,8 +153,18 @@ export interface IncidentStore {
   /** The app's own account id, learned from the author of its first restore. */
   getAppAccountId(): Promise<string | undefined>;
   setAppAccountId(accountId: string): Promise<void>;
-  /** Takes the one right to post the page comment for an incident. True exactly once per incident. */
-  claimNotification(id: string): Promise<boolean>;
+  /**
+   * Takes the one right to post the page comment for an incident (or any other id): true exactly once
+   * per id while the claim lives, NOTIFY_CLAIM_TTL_SECONDS or `ttlSeconds`.
+   */
+  claimNotification(id: string, ttlSeconds?: number): Promise<boolean>;
+  /** Notes an auto-restore of a page, for AUTO_RESTORE_WINDOW_SECONDS. Idempotent per incident. */
+  recordAutoRestore(pageId: string, incidentId: string): Promise<void>;
+  /** How many auto-restores of the page were noted at or after `sinceMs` (epoch ms) and are still live. */
+  autoRestoresSince(pageId: string, sinceMs: number): Promise<number>;
+  /** Stores the reference of the comment posted for an incident, for as long as incidents live. */
+  putComment(id: string, ref: CommentRef): Promise<void>;
+  getComment(id: string): Promise<CommentRef | undefined>;
 }
 
 export type IncidentPage = { incidents: Incident[]; cursor?: string };
@@ -169,6 +194,8 @@ export const INCIDENT_TTL_SECONDS = 90 * 86_400;
 export const WRITE_MARKER_TTL_SECONDS = 600;
 /** A notification claim only needs to outlive redelivery of the event. */
 const NOTIFY_CLAIM_TTL_SECONDS = 86_400;
+/** How long an auto-restore counts towards the restore cap (src/guard/cap.ts). */
+export { AUTO_RESTORE_WINDOW_SECONDS };
 const MIN_TTL_SECONDS = 60;
 
 const NEEDS_DECISION: ReadonlySet<IncidentStatus> = new Set(['open', 'changed-since']);
@@ -271,9 +298,11 @@ export function createMemoryStore(): IncidentStore {
   const records = new Map<string, { incident: Incident }>();
   const settings = new Map<string, SpaceSettings>();
   const claims = new Map<string, number>();
-  const notified = new Set<string>();
   const intents = new Map<string, { intent: AgentIntent; until: number }>();
   const markers = new Map<string, WriteMarker>();
+  const notifyClaims = new Map<string, number>();
+  const autoRestores = new Map<string, { pageId: string; at: number }>();
+  const comments = new Map<string, CommentRef>();
   let appAccountId: string | undefined;
   /** Incidents that have not expired, like KVS keys past their TTL. */
   const live = (): Incident[] =>
@@ -373,10 +402,25 @@ export function createMemoryStore(): IncidentStore {
     async setAppAccountId(accountId) {
       appAccountId = accountId;
     },
-    async claimNotification(id) {
-      if (notified.has(id)) return false;
-      notified.add(id);
+    async claimNotification(id, ttlSeconds = NOTIFY_CLAIM_TTL_SECONDS) {
+      const now = Date.now();
+      if ((notifyClaims.get(id) ?? 0) > now) return false;
+      notifyClaims.set(id, now + ttlSeconds * 1000);
       return true;
+    },
+    async recordAutoRestore(pageId, incidentId) {
+      if (!autoRestores.has(incidentId)) autoRestores.set(incidentId, { pageId, at: Date.now() });
+    },
+    async autoRestoresSince(pageId, sinceMs) {
+      const live = Date.now() - AUTO_RESTORE_WINDOW_SECONDS * 1000;
+      return [...autoRestores.values()].filter((r) => r.pageId === pageId && r.at >= sinceMs && r.at > live).length;
+    },
+    async putComment(id, ref) {
+      comments.set(id, { ...ref });
+    },
+    async getComment(id) {
+      const c = comments.get(id);
+      return c && { ...c };
     },
   };
 }
@@ -398,6 +442,13 @@ export function createMemoryStore(): IncidentStore {
  *                                                  before the comment is posted (at most one comment); the
  *                                                  incident itself is not rewritten, so a person's
  *                                                  decision right after a restore cannot be overwritten
+ *   notified:cap:<pageId>                          the one restore-cap comment of a page, 1 h TTL
+ *   comment:<pageId>:<version>                     CommentRef of the posted comment, 90 day TTL; its own
+ *                                                  key for the same reason as notified:
+ *   auto-restored:<pageId>:<incidentId>            { at } of one auto-restore, 1 h TTL. One key per restore
+ *                                                  and a prefix query count them: KVS has no atomic
+ *                                                  increment, and a read-modify-write counter would lose
+ *                                                  restores made by parallel handlers
  *
  * Incident records and their space and recent keys expire INCIDENT_TTL_SECONDS (90 days) after the
  * incident time. Every write of a record (put, update) passes the time left, so an update never extends it.
@@ -424,6 +475,8 @@ const intentKey = (id: string) => `agent-intent:${id}`;
 const markerKey = (pageId: string, version: number) => `write-marker:${pageId}:${version}`;
 const APP_ACCOUNT_KEY = 'app-account';
 const notifyKey = (id: string) => `notified:${id}`;
+const commentKey = (id: string) => `comment:${id}`;
+const autoRestorePrefix = (pageId: string) => `auto-restored:${pageId}:`;
 const seconds = (value: number) => ({ value, unit: 'SECONDS' as const });
 
 function toMarker({ message, writer, accountId }: NewWriteMarker, ttlSeconds: number): WriteMarker {
@@ -571,12 +624,12 @@ export function createKvsStore(): IncidentStore {
     async setAppAccountId(accountId) {
       await kvs.set(APP_ACCOUNT_KEY, { accountId });
     },
-    async claimNotification(id) {
+    async claimNotification(id, ttlSeconds = NOTIFY_CLAIM_TTL_SECONDS) {
       try {
         await kvs.set(
           notifyKey(id),
           { at: new Date().toISOString() },
-          { keyPolicy: 'FAIL_IF_EXISTS', ttl: seconds(NOTIFY_CLAIM_TTL_SECONDS) },
+          { keyPolicy: 'FAIL_IF_EXISTS', ttl: seconds(ttlSeconds) },
         );
         return true;
       } catch (e) {
@@ -584,5 +637,31 @@ export function createKvsStore(): IncidentStore {
         return false;
       }
     },
+    async recordAutoRestore(pageId, incidentId) {
+      await kvs.set(`${autoRestorePrefix(pageId)}${incidentId}`, { at: Date.now() }, {
+        ttl: seconds(AUTO_RESTORE_WINDOW_SECONDS),
+      });
+    },
+    async autoRestoresSince(pageId, sinceMs) {
+      // KVS may return a key past its TTL (see isExpired), so the time in the value decides.
+      const live = Date.now() - AUTO_RESTORE_WINDOW_SECONDS * 1000;
+      let count = 0;
+      let cursor: string | undefined;
+      do {
+        let q = kvs.query().where('key', WhereConditions.beginsWith(autoRestorePrefix(pageId))).limit(QUERY_PAGE);
+        if (cursor) q = q.cursor(cursor);
+        const page = await q.getMany<{ at?: unknown }>();
+        for (const r of page.results) {
+          const at = r.value?.at;
+          if (typeof at === 'number' && at >= sinceMs && at > live) count++;
+        }
+        cursor = page.nextCursor;
+      } while (cursor);
+      return count;
+    },
+    async putComment(id, ref) {
+      await kvs.set(commentKey(id), ref, { ttl: seconds(INCIDENT_TTL_SECONDS) });
+    },
+    getComment: (id) => kvs.get<CommentRef>(commentKey(id)),
   };
 }

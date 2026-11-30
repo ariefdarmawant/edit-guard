@@ -889,7 +889,8 @@ describe('onPageUpdate', () => {
     });
   });
 
-  describe('a destructive write an agent confirmed through safe-update-page (ruling 3)', () => {
+  describe('a destructive write an agent confirmed: the agent proposes, a person decides (C1)', () => {
+    const REASON = 'Archiving the runbook; content moved to the new page';
     const wipeReport = {
       level: 'wipe' as const,
       textRemovedRatio: 1,
@@ -897,78 +898,117 @@ describe('onPageUpdate', () => {
       excerpt: 'x',
     };
     const intent = (over: Record<string, unknown> = {}) => ({
-      reason: 'Archiving the runbook; content moved to the new page',
+      reason: REASON,
       accountId: EDITOR,
       baseVersion: 1,
       report: wipeReport,
       at: WHEN,
       ...over,
     });
+    const toolRecord = (over: Partial<Incident> = {}): Incident => ({
+      id: `${PAGE}:2`,
+      pageId: PAGE,
+      spaceId: String(SPACE),
+      version: 2,
+      prevVersion: 1,
+      editorId: EDITOR,
+      at: '2026-11-30T05:13:22.000Z',
+      report: wipeReport,
+      status: 'open',
+      agentReason: REASON,
+      ...over,
+    });
+    const comments = (client: { createFooterComment: ReturnType<typeof vi.fn> }) =>
+      client.createFooterComment.mock.calls.map(([, storage]) => String(storage));
 
-    it('trigger first: records the version with the agent reason, open, and does not restore it', async () => {
+    it('trigger first, auto-restore on: restores the wipe, keeps the reason, and comments', async () => {
       await store.putIntent(`${PAGE}:2`, intent());
-      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
-      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(versions[2].storage).toBe(emptied.before);
       const [i, ...rest] = await incidents();
       expect(rest).toEqual([]);
-      expect(i).toMatchObject({
-        id: `${PAGE}:2`,
-        status: 'open',
-        agentReason: 'Archiving the runbook; content moved to the new page',
-        editorId: EDITOR,
-      });
-      expect(i.restoredVersion).toBeUndefined();
-      // The agent's confirmed write has its own record with the reason; no page comment.
-      expect(client.createFooterComment).not.toHaveBeenCalled();
-      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'agent-confirmed' }]);
-    });
-
-    it('tool first: an incident that carries an agent reason is never auto-restored on the event', async () => {
-      await store.put({
-        id: `${PAGE}:2`,
-        pageId: PAGE,
-        spaceId: String(SPACE),
-        version: 2,
-        prevVersion: 1,
-        editorId: EDITOR,
-        at: WHEN,
-        report: wipeReport,
-        status: 'open',
-        agentReason: 'Archiving',
-      });
-      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
-      await onPageUpdate(event(2), deps(client));
-      expect(client.restoreVersion).not.toHaveBeenCalled();
-      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: 'Archiving' });
-      expect(lines()).toEqual([expect.objectContaining({ action: 'duplicate' })]);
-    });
-
-    it('either order ends with one open incident with the reason and no restore', async () => {
-      // Tool writes its intent, the page write lands, the trigger runs, then the tool records.
-      await store.putIntent(`${PAGE}:2`, intent());
-      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
-      await onPageUpdate(event(2), deps(client));
-      await store.put({
-        id: `${PAGE}:2`,
-        pageId: PAGE,
-        spaceId: String(SPACE),
-        version: 2,
-        prevVersion: 1,
-        editorId: EDITOR,
-        at: '2026-11-30T05:13:22.000Z',
-        report: wipeReport,
-        status: 'open',
-        agentReason: 'Archiving the runbook; content moved to the new page',
-      });
-      await onPageUpdate(event(2), deps(client)); // a redelivered copy
-      expect(client.restoreVersion).not.toHaveBeenCalled();
-      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-        [`${PAGE}:2`, 'open', 'Archiving the runbook; content moved to the new page'],
+      expect(i).toMatchObject({ id: `${PAGE}:2`, status: 'auto-restored', restoredVersion: 3, agentReason: REASON, editorId: EDITOR });
+      const [c, ...more] = comments(client);
+      expect(more).toEqual([]);
+      expect(c).toContain("Keep the agent's change");
+      expect(c).not.toContain('Archiving');
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, level: 'wipe', action: 'auto-restored', agent: true, notify: 'posted' },
       ]);
     });
 
-    it('ignores an intent made by another account, so that version is restored as usual', async () => {
+    it('tool first, auto-restore on: the event restores the wipe the tool recorded with the reason', async () => {
+      await store.put(toolRecord());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', restoredVersion: 3, agentReason: REASON });
+      expect(comments(client)).toHaveLength(1);
+    });
+
+    it('either order ends with one auto-restored incident with the reason, one restore and one comment', async () => {
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(await store.put(toolRecord())).toBe(false); // the tool records second
+      await onPageUpdate(event(2), deps(client)); // a redelivered copy
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([[`${PAGE}:2`, 'auto-restored', REASON]]);
+    });
+
+    it.each(['trigger', 'tool'])('%s first, auto-restore off: leaves the wipe open with the reason and comments', async (first) => {
+      await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+      if (first === 'trigger') await store.putIntent(`${PAGE}:2`, intent());
+      else await store.put(toolRecord());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: REASON });
+      const [c, ...more] = comments(client);
+      expect(more).toEqual([]);
+      expect(c).toMatch(/^<p>Edit Guard flagged edit 2 by .+, made by an AI agent through Edit Guard: it removed /);
+    });
+
+    it('records a confirmed flag-level write as open with the reason and comments on it', async () => {
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect((await incidents())[0]).toMatchObject({ status: 'open', agentReason: REASON });
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(comments(client)).toHaveLength(1);
+      expect(lines()).toEqual([
+        { pageId: PAGE, version: 2, level: 'flag', action: 'flagged', agent: true, notify: 'posted' },
+      ]);
+    });
+
+    it("does not comment on an agent's change when the space turned comments off", async () => {
+      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', comments: 'off' });
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it("Keep puts the agent's version back, and that write is not restored again", async () => {
+      await store.putIntent(`${PAGE}:2`, intent());
+      const { client, versions } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      const i = (await store.get(`${PAGE}:2`))!;
+      const out = await keepIncident(i, 'user', { client, store, sleep }, PERSON);
+      expect(out).toMatchObject({ kind: 'kept', keptVersion: 4 });
+      expect(versions[3]).toMatchObject({ storage: emptied.after, authorId: PERSON });
+      log.mockClear();
+      await onPageUpdate(event(4), deps(client));
+      expect(lines()).toEqual([{ pageId: PAGE, version: 4, level: 'ignore', action: 'own-restore' }]);
+      expect(client.restoreVersion).toHaveBeenCalledTimes(2);
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'kept', resolvedBy: PERSON, agentReason: REASON });
+    });
+
+    it('ignores an intent made by another account, so that version is restored as anyone\'s', async () => {
       await store.putIntent(`${PAGE}:2`, intent({ accountId: 'acct-someone-else' }));
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
@@ -985,13 +1025,88 @@ describe('onPageUpdate', () => {
       expect(client.restoreVersion).toHaveBeenCalledTimes(1);
       expect((await incidents())[0].agentReason).toBeUndefined();
     });
+  });
 
-    it('records a confirmed flag-level write with the reason too', async () => {
-      await store.putIntent(`${PAGE}:2`, intent({ accountId: undefined }));
-      const { client } = fakeClient([{ storage: halfDeleted.before }, { storage: halfDeleted.after }]);
+  describe('a short note in place of the page (C3)', () => {
+    const runbook = fixture('ninety-five-percent-removed', 'before');
+
+    it('flags it, never restores it, marks it stub and comments under the default setting', async () => {
+      const { client } = fakeClient([{ storage: runbook }, { storage: '<p>Retired, ask the payments team.</p>' }]);
       await onPageUpdate(event(2), deps(client));
-      expect((await incidents())[0]).toMatchObject({ status: 'open', agentReason: expect.any(String) });
-      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'agent-confirmed' }]);
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      const [i] = await incidents();
+      expect(i).toMatchObject({ status: 'open', report: { level: 'flag', stub: true } });
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(client.createFooterComment.mock.calls[0][1])).toContain('replaced the page with a short note');
+    });
+
+    it('does not comment when comments are off', async () => {
+      await store.setSettings(String(SPACE), { autoRestore: true, sensitivity: 'normal', comments: 'off' });
+      const { client } = fakeClient([{ storage: runbook }, { storage: '<p>Retired, ask the payments team.</p>' }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('restore cap (C6)', () => {
+    const CAP = 'Edit Guard stopped restoring this page after 3 restores in an hour.';
+
+    /** Wipes the page `n` times; each wipe is restored until the cap. Returns the client. */
+    async function war(n: number) {
+      const fake = fakeClient([{ storage: emptied.before }]);
+      for (let k = 0; k < n; k++) {
+        fake.addVersion(emptied.after, '', EDITOR);
+        await onPageUpdate(event(fake.versions.length), deps(fake.client));
+      }
+      return fake;
+    }
+
+    it('after 3 auto-restores within the hour, flags the next wipe with a note and one comment', async () => {
+      const { client, versions } = await war(4);
+      expect(client.restoreVersion).toHaveBeenCalledTimes(3);
+      expect(versions[versions.length - 1].storage).toBe(emptied.after); // the 4th wipe stays for a person
+      const capped = (await store.get(`${PAGE}:8`))!;
+      expect(capped).toMatchObject({ status: 'open', restoreCapped: true, note: CAP, report: { level: 'wipe' } });
+      const capComments = client.createFooterComment.mock.calls.filter(([, b]) => String(b).includes(CAP));
+      expect(capComments).toHaveLength(1);
+      expect(lines().at(-1)).toEqual({ pageId: PAGE, version: 8, level: 'wipe', action: 'flagged', capped: true, notify: 'posted' });
+    });
+
+    it('posts the cap comment once per page while the window lasts', async () => {
+      const { client, addVersion, versions } = await war(4);
+      addVersion(emptied.before, '', PERSON); // someone puts the page back by hand, as v9
+      await onPageUpdate(event(9), deps(client));
+      addVersion(emptied.after, '', EDITOR); // and it is wiped again, as v10
+      await onPageUpdate(event(versions.length), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(3);
+      expect(await store.get(`${PAGE}:10`)).toMatchObject({ status: 'open', restoreCapped: true });
+      expect(client.createFooterComment.mock.calls.filter(([, b]) => String(b).includes(CAP))).toHaveLength(1);
+    });
+
+    it('does not count restores older than an hour', async () => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now - 2 * 3600_000);
+      for (const v of [2, 4, 6]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
+      clock.mockReturnValue(now);
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
+    });
+
+    it('a redelivered event of a capped wipe does not restore it', async () => {
+      for (const v of [10, 12, 14]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).not.toHaveBeenCalled();
+      expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', restoreCapped: true });
+    });
+
+    it('a failed count does not stop the restore', async () => {
+      vi.spyOn(store, 'autoRestoresSince').mockRejectedValue(new Error('kvs down'));
+      const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      await onPageUpdate(event(2), deps(client));
+      expect(client.restoreVersion).toHaveBeenCalledTimes(1);
     });
   });
 

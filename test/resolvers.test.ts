@@ -81,6 +81,7 @@ function fakeConfluence() {
       };
       return new Map(ids.filter((id) => known[id]).map((id) => [id, known[id]] as const));
     }),
+    updateFooterComment: vi.fn(async (_id: string, _storage: string, version: number, _as: 'app') => ({ version })),
     spaceOperations: vi.fn(async (_id: string) =>
       state.spaceAdmin
         ? [
@@ -463,7 +464,7 @@ describe('dismiss', () => {
   it('marks an open incident dismissed for a user who can edit the page', async () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
-    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('dismissed');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
     expect((await store.get(`${PAGE}:5`))?.status).toBe('dismissed');
     expect(fake.client.restoreVersion).not.toHaveBeenCalled();
   });
@@ -471,7 +472,7 @@ describe('dismiss', () => {
   it('refuses a user who can only view the page', async () => {
     fake.addPage(PAGE, 5, { canEdit: false });
     await store.put(incident({ version: 5 }));
-    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('not-permitted');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('not-permitted');
     expect((await store.get(`${PAGE}:5`))?.status).toBe('open');
   });
 
@@ -479,7 +480,7 @@ describe('dismiss', () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
     await store.claimRestore(`${PAGE}:5`);
-    expect(await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).toMatchObject({
+    expect(await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).toMatchObject({
       status: 'busy',
       message: 'Edit Guard is restoring this page right now. Try again in a moment.',
     });
@@ -491,9 +492,9 @@ describe('dismiss', () => {
     await store.put(incident({ version: 5 }));
     await store.put(incident({ version: 4 }));
     fake.client.pageOperations.mockRejectedValueOnce(new ConfluenceError('HTTP 502', 502));
-    expect((await ui.dismiss({ incidentId: `${PAGE}:4` }, onPage)).status).toBe('error');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:4` }, onPage, ME)).status).toBe('error');
     expect(await store.claimRestore(`${PAGE}:4`)).toBe(true);
-    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('dismissed');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
     expect(await store.claimRestore(`${PAGE}:5`)).toBe(true);
   });
 
@@ -501,7 +502,7 @@ describe('dismiss', () => {
     fake.addPage(PAGE, 5);
     await store.put(incident({ version: 5 }));
     vi.spyOn(store, 'update').mockRejectedValueOnce(new Error('kvs unavailable'));
-    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('error');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('error');
     expect((await store.get(`${PAGE}:5`))?.status).toBe('open');
     expect(await store.claimRestore(`${PAGE}:5`)).toBe(true);
   });
@@ -510,8 +511,8 @@ describe('dismiss', () => {
     fake.addPage(PAGE, 7);
     await store.put(incident({ version: 5, status: 'changed-since' }));
     await store.put(incident({ version: 6, status: 'restored', restoredVersion: 7 }));
-    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('dismissed');
-    expect((await ui.dismiss({ incidentId: `${PAGE}:6` }, onPage)).status).toBe('not-allowed');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect((await ui.dismiss({ incidentId: `${PAGE}:6` }, onPage, ME)).status).toBe('not-allowed');
   });
 });
 
@@ -945,5 +946,96 @@ describe('scopeOf (N3)', () => {
 
   it('gives no scope to an unknown module without a page or space', async () => {
     expect(await scopeOf({ moduleKey: 'something-else', extension: {} })).toEqual({});
+  });
+});
+
+describe('the comment follows the outcome (C7)', () => {
+  const ORIGINAL = '<p>Edit Guard flagged edit 5 by someone: it removed 55% of text. Review it from Edit Guard on this page.</p>';
+  const mention = (id: string) => `<ac:link><ri:user ri:account-id="${id}" /></ac:link>`;
+  beforeEach(async () => {
+    fake.addPage(PAGE, 5);
+    await store.putComment(`${PAGE}:5`, { id: 'c77', version: 1, body: ORIGINAL });
+  });
+
+  it('after a Restore, adds who put the edit back and as which version, as the app', async () => {
+    await store.put(incident({ version: 5 }));
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('restored');
+    expect(fake.client.updateFooterComment).toHaveBeenCalledWith(
+      'c77',
+      `${ORIGINAL}<p>Update: edit 5 was put back by ${mention('acct-me')} (version 6).</p>`,
+      2,
+      'app',
+    );
+    expect(await store.getComment(`${PAGE}:5`)).toMatchObject({ id: 'c77', version: 2 });
+  });
+
+  it('after Keep, says who kept the edit', async () => {
+    fake.edit(PAGE, '<p>body 4</p>'); // v6: Edit Guard's restore
+    await store.put(incident({ version: 5, status: 'auto-restored', restoredVersion: 6 }));
+    expect((await ui.keepEdit({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('kept');
+    expect(fake.client.updateFooterComment.mock.calls[0][1]).toBe(`${ORIGINAL}<p>Update: edit 5 was kept by ${mention('acct-me')}.</p>`);
+  });
+
+  it('after Dismiss, says who dismissed it', async () => {
+    await store.put(incident({ version: 5 }));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect(fake.client.updateFooterComment.mock.calls[0][1]).toBe(
+      `${ORIGINAL}<p>Update: edit 5 was dismissed by ${mention('acct-me')}.</p>`,
+    );
+  });
+
+  it('changes no comment when Edit Guard posted none, or when nothing was decided', async () => {
+    await store.put(incident({ version: 4 }));
+    await ui.dismiss({ incidentId: `${PAGE}:4` }, onPage, ME); // no comment for edit 4
+    fake.edit(PAGE); // the page moved on, so a Restore of edit 5 is refused
+    await store.put(incident({ version: 5 }));
+    expect((await ui.restore({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('changed-since');
+    expect(fake.client.updateFooterComment).not.toHaveBeenCalled();
+  });
+
+  it('a failed update never fails the action, and is logged without content', async () => {
+    await store.put(incident({ version: 5 }));
+    fake.client.updateFooterComment.mockRejectedValue(new ConfluenceError('HTTP 409', 409));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('dismissed');
+    expect(logged()).toContain('"comment-update"');
+    expect(logged()).not.toContain('Review it from Edit Guard');
+  });
+});
+
+describe('who may learn about an incident (C9)', () => {
+  it('answers not-found, not its status, for an incident on a page in the space the user cannot view', async () => {
+    fake.addPage(OTHER_PAGE, 4, { canView: false });
+    for (const status of ['open', 'dismissed', 'kept'] as const) {
+      await store.put(incident({ version: 3, pageId: OTHER_PAGE, status }));
+      for (const action of ['restore', 'keepEdit', 'dismiss'] as const) {
+        expect((await ui[action]({ incidentId: `${OTHER_PAGE}:3` }, onSpace, ME)).status).toBe('not-found');
+      }
+      await store.update(`${OTHER_PAGE}:3`, { status: 'open' }, { expect: status });
+    }
+  });
+
+  it('answers not-found on a page context the user cannot view', async () => {
+    fake.addPage(PAGE, 5, { canView: false });
+    await store.put(incident({ version: 5, status: 'dismissed' }));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage, ME)).status).toBe('not-found');
+  });
+
+  it('Dismiss refuses a call with no account id and changes nothing', async () => {
+    fake.addPage(PAGE, 5);
+    await store.put(incident({ version: 5 }));
+    expect((await ui.dismiss({ incidentId: `${PAGE}:5` }, onPage)).status).toBe('unknown-user');
+    expect((await store.get(`${PAGE}:5`))?.status).toBe('open');
+  });
+});
+
+describe('rows say when a page was replaced by a short note (C3)', () => {
+  it('marks a stub row, and only that one', async () => {
+    fake.addPage(PAGE, 6);
+    await store.put(incident({ version: 5, report: { ...report, stub: true } }));
+    await store.put(incident({ version: 6 }));
+    const rows = await ui.spaceList({ spaceId: SPACE });
+    const byVersion = new Map(rows.map((r) => [r.version, r]));
+    expect(byVersion.get(5)?.stub).toBe(true);
+    expect(byVersion.get(6)).not.toHaveProperty('stub');
   });
 });

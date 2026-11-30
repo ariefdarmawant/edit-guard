@@ -9,6 +9,7 @@ import {
   type IncidentStore,
   type SpaceSettings,
 } from '../store/incidents';
+import { CAP_COMMENT_TTL_SECONDS, CAP_NOTE, capClaimId, restoreCapReached } from './cap';
 import { isOwnWrite } from './markers';
 import { commentBody, shouldComment, type CommentKind } from './notify';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
@@ -96,7 +97,6 @@ type Action =
   | 'prefix-without-marker'
   | 'ignored'
   | 'flagged'
-  | 'agent-confirmed'
   | 'duplicate'
   | 'auto-restored'
   | 'restored-not-recorded'
@@ -109,6 +109,10 @@ type Line = {
   version?: number;
   level?: Level;
   action: Action;
+  /** The edit is a destructive change an agent confirmed through an Edit Guard tool. */
+  agent?: true;
+  /** The page hit the restore cap, so this wipe was flagged instead of restored (src/guard/cap.ts). */
+  capped?: true;
   restoredVersion?: number;
   newerVersion?: number;
   undoVersion?: number;
@@ -152,14 +156,15 @@ function outcomeLine(o: RestoreOutcome): Pick<Line, 'action' | 'restoredVersion'
 }
 
 /**
- * A redelivered event continues an auto-restore that a crash interrupted, and nothing else. A write an
- * agent confirmed (it carries `agentReason`) is never auto-restored, so there is nothing to continue.
+ * A redelivered event continues an auto-restore that a crash interrupted, and the trigger restores a wipe
+ * an agent's tool recorded first (an agent's confirmed wipe is restored like any other). A wipe flagged at
+ * the restore cap stays for a person.
  */
 const unfinishedAutoRestore = (i: Incident, s: SpaceSettings) =>
   i.status === 'open' &&
   i.report.level === 'wipe' &&
   i.restoredVersion === undefined &&
-  i.agentReason === undefined &&
+  !i.restoreCapped &&
   s.autoRestore;
 
 const statusOf = (err: unknown): number | undefined =>
@@ -178,22 +183,31 @@ function commentFor(o: RestoreOutcome): CommentKind | undefined {
 /**
  * Posts the page comment that mentions the editor, if the space's comments setting allows this kind
  * (shouldComment), at most once per incident (a KVS claim taken before
- * posting, so a redelivered or duplicate event never posts twice). As the app. Never throws: a failed
- * comment must not fail or undo the restore, so it only shows in the log line.
+ * posting, so a redelivered or duplicate event never posts twice), and at most once per page per hour for
+ * wipes flagged at the restore cap. As the app. Keeps the comment's id and body, so a person's decision can
+ * be added to it later (src/ui/resolvers.ts). Never throws: a failed comment must not fail or undo the
+ * restore, so it only shows in the log line.
  */
-async function notifyEditor(
+export async function notifyEditor(
   kind: CommentKind,
   incident: Incident,
   settings: SpaceSettings,
-  { client, store }: GuardDeps,
+  { client, store }: { client: Pick<typeof confluence, 'createFooterComment'>; store: IncidentStore },
   retry: Retry,
 ): Promise<Pick<Line, 'notify' | 'notifyStatus'>> {
-  if (!shouldComment(settings.comments, kind)) return {};
+  if (!shouldComment(settings.comments, kind, incident)) return {};
   try {
     if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };
+    if (incident.restoreCapped) {
+      const first = await retry(() => store.claimNotification(capClaimId(incident.pageId), CAP_COMMENT_TTL_SECONDS));
+      if (!first) return { notify: 'duplicate' };
+    }
     // Only a 429 is retried: after a 5xx or a timeout the comment may have been posted.
     const rateLimited = (e: unknown) => e instanceof ConfluenceError && e.status === 429;
-    await retry(() => client.createFooterComment(incident.pageId, commentBody(kind, incident), 'app'), rateLimited);
+    const body = commentBody(kind, incident);
+    const posted = await retry(() => client.createFooterComment(incident.pageId, body, 'app'), rateLimited);
+    // Best effort: without the reference the comment only misses its follow-up line.
+    await store.putComment(incident.id, { id: posted.id, version: posted.version ?? 1, body }).catch(() => undefined);
     return { notify: 'posted' };
   } catch (err) {
     return { notify: 'failed', notifyStatus: statusOf(err) };
@@ -268,31 +282,47 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       report,
       status: 'open',
     };
-    // A destructive write an agent confirmed through safe-update-page: the tool stored its intent before
-    // writing. Recorded with the reason and left in place (spec 10.8); a person can still restore it.
+    // A destructive write an agent confirmed through an Edit Guard tool: the tool stored its intent before
+    // writing. The reason is recorded, and the write is handled like anyone's: the agent proposes, a person
+    // decides (a wipe is put back until a person keeps it).
     const intent = await retry(() => store.getIntent(incident.id));
     if (intent && (intent.accountId === undefined || intent.accountId === incident.editorId)) {
       incident = { ...incident, agentReason: intent.reason };
     }
+    // The restore cap: a page put back RESTORE_CAP times within the hour is in a restore war, so this
+    // wipe goes to a person. A failed count must not leave a wipe in place, so it reads as not reached.
+    const capped =
+      level === 'wipe' &&
+      settings.autoRestore &&
+      (await retry(() => restoreCapReached(store, pageId)).catch(() => false));
+    if (capped) incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
     // put() is idempotent by id (FAIL_IF_EXISTS, then a re-read), so retrying it is safe.
     const stored = await retry(() => store.put(incident));
     recorded = true;
     if (!stored) {
       const existing = await retry(() => store.get(incident.id));
       if (!existing || !unfinishedAutoRestore(existing, settings)) {
-        info({ pageId, version, level, action: 'duplicate' });
+        // Still open: an agent's tool recorded it first, or a copy crashed before telling the editor. The
+        // notification claim keeps it to one comment per incident.
+        const notified =
+          existing?.status === 'open' ? await notifyEditor('flagged', existing, settings, deps, retry) : {};
+        info({ pageId, version, level, action: 'duplicate', ...notified });
         return;
       }
       incident = existing;
+      // Recorded by the agent's tool (or a crashed copy) before the cap was reached: mark it now.
+      if (capped && (await retry(() => store.update(incident.id, { restoreCapped: true, note: CAP_NOTE }, { expect: 'open' })))) {
+        incident = { ...incident, restoreCapped: true, note: CAP_NOTE };
+      }
     }
+    const tags: Pick<Line, 'agent' | 'capped'> = {
+      ...(incident.agentReason !== undefined ? { agent: true } : {}),
+      ...(incident.restoreCapped ? { capped: true } : {}),
+    };
 
-    if (incident.agentReason !== undefined) {
-      info({ pageId, version, level, action: 'agent-confirmed' });
-      return;
-    }
-    if (incident.report.level !== 'wipe' || !settings.autoRestore) {
+    if (incident.report.level !== 'wipe' || !settings.autoRestore || incident.restoreCapped) {
       const notified = await notifyEditor('flagged', incident, settings, deps, retry);
-      info({ pageId, version, level, action: 'flagged', ...notified });
+      info({ pageId, version, level, action: 'flagged', ...tags, ...notified });
       return;
     }
     // Two copies of one event can both get here (put() lost by one, incident still open). Only the
@@ -316,10 +346,12 @@ export async function onPageUpdate(event: unknown, deps: GuardDeps = defaults())
       throw err;
     }
     await release();
+    // Every restore that wrote to the page counts towards the cap; best effort, like the comment.
+    if (outcome.kind !== 'changed-since') await store.recordAutoRestore(pageId, incident.id).catch(() => undefined);
     const kind = commentFor(outcome);
     const told = outcome.kind === 'restored' ? { ...incident, restoredVersion: outcome.restoredVersion } : incident;
     const notified = kind ? await notifyEditor(kind, told, settings, deps, retry) : {};
-    info({ pageId, version, level, ...outcomeLine(outcome), ...notified });
+    info({ pageId, version, level, ...outcomeLine(outcome), ...tags, ...notified });
   } catch (err) {
     // Not rethrown: transient errors were already retried, and a rethrow would only add a second,
     // unstructured log line (Forge documents no retry for a thrown error). A recorded incident stays

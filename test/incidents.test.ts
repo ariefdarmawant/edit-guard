@@ -347,6 +347,30 @@ describe.each(impls)('IncidentStore (%s)', (_name, make) => {
     expect(await store.claimNotification('p1:3')).toBe(true);
   });
 
+  it('counts the auto-restores of one page since a time, once per incident (C6)', async () => {
+    const t0 = Date.now();
+    await store.recordAutoRestore('p1', 'p1:2');
+    await store.recordAutoRestore('p1', 'p1:4');
+    await store.recordAutoRestore('p1', 'p1:4'); // a redelivered event records the same restore again
+    await store.recordAutoRestore('p11', 'p11:2'); // a page id that shares a prefix
+    expect(await store.autoRestoresSince('p1', t0 - 1000)).toBe(2);
+    expect(await store.autoRestoresSince('p11', t0 - 1000)).toBe(1);
+    expect(await store.autoRestoresSince('p2', t0 - 1000)).toBe(0);
+    expect(await store.autoRestoresSince('p1', Date.now() + 1000)).toBe(0);
+  });
+
+  it("keeps the reference of the comment Edit Guard posted for an incident (C7)", async () => {
+    expect(await store.getComment('p1:2')).toBeUndefined();
+    await store.putComment('p1:2', { id: 'c9', version: 1, body: '<p>Edit Guard flagged edit 2.</p>' });
+    expect(await store.getComment('p1:2')).toEqual({ id: 'c9', version: 1, body: '<p>Edit Guard flagged edit 2.</p>' });
+    expect(await store.getComment('p1:3')).toBeUndefined();
+  });
+
+  it('claimNotification takes any id, so one claim can cover a page for a while (C6)', async () => {
+    expect(await store.claimNotification('cap:p1', 3600)).toBe(true);
+    expect(await store.claimNotification('cap:p1', 3600)).toBe(false);
+  });
+
   it('returns a copy of defaults so callers cannot mutate them', async () => {
     const s = await store.getSettings('s1');
     s.autoRestore = false;
@@ -536,6 +560,29 @@ describe('KVS store specifics', () => {
   it('claimNotification writes notified:<id> with FAIL_IF_EXISTS', async () => {
     await createKvsStore().claimNotification('p1:2');
     expect(setOptions.get('notified:p1:2')).toMatchObject({ keyPolicy: 'FAIL_IF_EXISTS' });
+  });
+
+  it('recordAutoRestore writes auto-restored:<pageId>:<id> with a one hour TTL (C6)', async () => {
+    await createKvsStore().recordAutoRestore('p1', 'p1:2');
+    expect([...data.keys()]).toEqual(['auto-restored:p1:p1:2']);
+    expect(setOptions.get('auto-restored:p1:p1:2')).toEqual({ ttl: { value: 3600, unit: 'SECONDS' } });
+  });
+
+  it('autoRestoresSince ignores a record past its time that KVS has not deleted yet (C6)', async () => {
+    data.set('auto-restored:p1:p1:2', { at: Date.now() - 2 * 3600_000 });
+    data.set('auto-restored:p1:p1:4', { at: Date.now() });
+    expect(await createKvsStore().autoRestoresSince('p1', Date.now() - 3600_000)).toBe(1);
+  });
+
+  it('claimNotification passes a given TTL (C6)', async () => {
+    await createKvsStore().claimNotification('cap:p1', 3600);
+    expect(setOptions.get('notified:cap:p1')).toEqual({ keyPolicy: 'FAIL_IF_EXISTS', ttl: { value: 3600, unit: 'SECONDS' } });
+  });
+
+  it('putComment writes comment:<id> with the incident TTL (C7)', async () => {
+    await createKvsStore().putComment('p1:2', { id: 'c9', version: 1, body: '<p>x</p>' });
+    expect([...data.keys()]).toEqual(['comment:p1:2']);
+    expect(setOptions.get('comment:p1:2')).toEqual({ ttl: { value: INCIDENT_TTL_SECONDS, unit: 'SECONDS' } });
   });
 
   it('putIntent writes agent-intent:<id> with a TTL, and no other key', async () => {

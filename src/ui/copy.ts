@@ -47,6 +47,20 @@ export const removedSectionsText = (titles: readonly string[] | undefined): stri
 /** An agent's reason is its own claim about its write: shown as such, never as a verified fact. */
 export const agentReasonText = (reason: string): string => `The agent gave this reason (not checked): ${reason}`;
 
+/**
+ * The Keep button: for an agent's confirmed change that Edit Guard put back, a person keeps the agent's
+ * change (the agent proposes, a person decides); for anyone else's edit, the edit.
+ */
+export const keepLabel = (i: { agentReason?: string }): string =>
+  i.agentReason !== undefined ? "Keep the agent's change" : 'Keep the edit instead';
+
+/** Under an agent's change that Edit Guard put back until a person decides. */
+export const AGENT_HELD_TEXT =
+  "An AI agent made this change through Edit Guard and marked it as intended. A person decides: keep the agent's change, or leave the page as it is.";
+
+/** An edit that replaced the page with a few words (scored a flag, src/score/damage.ts `stub`). */
+export const STUB_TEXT = 'The page was replaced by a short note.';
+
 type Option<T extends string> = { name: string; value: T; label: string };
 
 /** The space page's choices for page comments, the default first. Values match COMMENTS_SETTINGS. */

@@ -1,6 +1,7 @@
 import Resolver from '@forge/resolver';
 import * as confluence from '../confluence/client';
 import { ConfluenceError, isNotWritten, isRefusal, type Operation } from '../confluence/client';
+import { followUpLine, type FollowUp } from '../guard/notify';
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
 import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
 import type { Level } from '../score/damage';
@@ -37,6 +38,7 @@ export type UiClient = Pick<
   | 'pageTitleTaken'
   | 'createPage'
   | 'spacesById'
+  | 'updateFooterComment'
 >;
 
 export type DemoPage = { title: string; body: string };
@@ -109,6 +111,8 @@ export type SpaceRow = {
   note?: string;
   /** Why an AI agent made this change on purpose (safe-update-page). */
   agentReason?: string;
+  /** The edit replaced the page with a short note (src/score/damage.ts). */
+  stub?: true;
   /** Account id of who restored, kept or dismissed the edit, and when. */
   resolvedBy?: string;
   resolvedAt?: string;
@@ -217,6 +221,7 @@ function toRow(i: Incident, view: PageView): SpaceRow {
     agentReason: i.agentReason,
     resolvedBy: i.resolvedBy,
     resolvedAt: i.resolvedAt,
+    ...(i.report.stub ? { stub: true as const } : {}),
   };
 }
 
@@ -255,24 +260,40 @@ export function createUiHandlers(deps: UiDeps) {
   const now = deps.now ?? Date.now;
 
   /**
-   * The incident when it exists and the caller's page or space covers it. From the all-spaces page that
-   * means its page passes the as-user view check, like the rows of that page's list: an incident on a page
-   * the user cannot view is answered as not found. A failed check throws (the UI says it could not
+   * The incident when it exists, the caller's page or space covers it (any space from the all-spaces
+   * page), and its page passes the as-user view check, like the rows of the lists: an incident on a page
+   * the user cannot view is answered as not found, so not even its status or existence reaches them (a
+   * restricted page in a space they can see included). A failed check throws (the UI says it could not
    * complete), so a Confluence outage never reads as "no record".
    */
   async function load(id: unknown, scope: Scope): Promise<Incident | undefined> {
     if (typeof id !== 'string' || id === '') return undefined;
     const i = await store.get(id);
-    if (!i) return undefined;
-    if (scope.allSpaces) {
-      try {
-        return (await client.viewPage(i.pageId)) ? i : undefined;
-      } catch (e) {
-        logError('all-spaces-view-check', i, e);
-        throw e;
-      }
+    if (!i || !(scope.allSpaces || inScope(i, scope))) return undefined;
+    try {
+      return (await client.viewPage(i.pageId)) ? i : undefined;
+    } catch (e) {
+      logError('view-check', i, e);
+      throw e;
     }
-    return inScope(i, scope) ? i : undefined;
+  }
+
+  /**
+   * Adds how the incident ended to the comment Edit Guard posted about it, as the app, in one line. Only
+   * after a decision was recorded, and only when there is such a comment. Never throws: a failed update
+   * must not fail the action, so it only shows in the log line.
+   */
+  async function followUp(i: Incident, f: FollowUp): Promise<void> {
+    try {
+      const ref = await store.getComment(i.id);
+      if (!ref) return;
+      const body = ref.body + followUpLine(f);
+      const out = await client.updateFooterComment(ref.id, body, ref.version + 1, 'app');
+      await store.putComment(i.id, { id: ref.id, version: out.version, body });
+      logAction({ action: 'comment-update', pageId: i.pageId, version: i.version, result: 'ok' });
+    } catch (e) {
+      logError('comment-update', i, e);
+    }
   }
 
   /**
@@ -434,9 +455,12 @@ export function createUiHandlers(deps: UiDeps) {
       return underClaim('manual-restore', i, async () => {
         const out = await restoreIfLatest(i, 'user', 'manual', { client, store, sleep: deps.sleep }, actor.accountId);
         // Here the user's restore went through Confluence as them, so they can view the page.
-        return out.status === 'restored'
-          ? { status: 'restored', message: MESSAGES.restored(i, out.restoredVersion) }
-          : { status: 'changed-since', message: (await noteOf(i)) ?? MESSAGES.restoreChanged };
+        if (out.status !== 'restored') {
+          return { status: 'changed-since', message: (await noteOf(i)) ?? MESSAGES.restoreChanged };
+        }
+        const by = actor.accountId!;
+        await followUp(i, { kind: 'restored', version: i.version, by, restoredVersion: out.restoredVersion });
+        return { status: 'restored', message: MESSAGES.restored(i, out.restoredVersion) };
       });
     },
 
@@ -459,6 +483,7 @@ export function createUiHandlers(deps: UiDeps) {
             if (!out.recorded) {
               logAction({ action: 'keep-not-recorded', pageId: i.pageId, version: i.version, keptVersion: out.keptVersion });
             }
+            await followUp(i, { kind: 'kept', version: i.version, by: actor.accountId! });
             return { status: 'kept', message: MESSAGES.kept(i, out.keptVersion) };
           case 'changed-since':
             return { status: 'changed-since', message: MESSAGES.keepChanged };
@@ -476,8 +501,12 @@ export function createUiHandlers(deps: UiDeps) {
       });
     },
 
-    /** Leaves the page as it is and closes the incident. Needs the right to edit the page. */
+    /**
+     * Leaves the page as it is and closes the incident. Needs the right to edit the page, and the caller's
+     * account id, which the audit trail and the comment's update name.
+     */
     async dismiss({ incidentId }: { incidentId: string }, scope: Scope, actor: Actor = {}): Promise<ActionResult> {
+      if (!actor.accountId) return unknownUser('dismiss');
       const i = await load(incidentId, scope);
       if (!i) return { status: 'not-found', message: MESSAGES.notFound };
       if (!NEEDS_DECISION.has(i.status)) {
@@ -502,9 +531,9 @@ export function createUiHandlers(deps: UiDeps) {
             { status: 'dismissed', resolvedBy: actor.accountId, resolvedAt: new Date().toISOString() },
             { expect: i.status },
           );
-          return updated
-            ? { status: 'dismissed', message: MESSAGES.dismissed }
-            : { status: 'conflict', message: MESSAGES.conflict };
+          if (!updated) return { status: 'conflict', message: MESSAGES.conflict };
+          await followUp(i, { kind: 'dismissed', version: i.version, by: actor.accountId! });
+          return { status: 'dismissed', message: MESSAGES.dismissed };
         },
         { writesPage: false },
       );

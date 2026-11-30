@@ -2,6 +2,8 @@ import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
 import { lossSummary } from '../score/summary';
 import { scoreEdit, type DamageReport } from '../score/damage';
+import { restoreCapReached } from '../guard/cap';
+import { notifyEditor } from '../guard/on-update';
 import { realSleep, retrier, type Sleep } from '../guard/retry';
 import { createKvsStore, type Incident, type IncidentStore } from '../store/incidents';
 import { createUiHandlers, type UiClient } from '../ui/resolvers';
@@ -30,7 +32,7 @@ import {
  * whole page back.
  */
 
-export type McpClient = UiClient & Pick<typeof confluence, 'updatePage' | 'spaceIdByKey'>;
+export type McpClient = UiClient & Pick<typeof confluence, 'updatePage' | 'spaceIdByKey' | 'createFooterComment'>;
 
 export type McpDeps = {
   client: McpClient;
@@ -91,11 +93,17 @@ type NotWritten =
       hint: string;
     }
   | { status: 'conflict'; currentVersion?: number; message: string }
-  /** Written, but Edit Guard restored it (or is restoring it): the trigger saw the write without the intent. */
-  | { status: 'auto-restored'; version: number; restoredVersion?: number; message: string }
+  /**
+   * A confirmed change that empties the page: written, and Edit Guard puts the page back until a person
+   * keeps it (the agent proposes, a person decides).
+   */
+  | { status: 'held-for-review'; version: number; message: string }
+  /** The call carried no account id, so nothing was read or written (like restore-page). */
+  | { status: 'unknown-user'; message: string }
   | Failure;
 
-export type SafeUpdateResult = { status: 'written'; version: number } | NotWritten;
+/** `message` is there when a confirmed change was written and recorded for a person to review. */
+export type SafeUpdateResult = { status: 'written'; version: number; message?: string } | NotWritten;
 
 /** edit-section, append-to-page and replace-text: a written result says what changed, in one line. */
 export type EditResult =
@@ -120,10 +128,14 @@ export type FlaggedEdit = {
   status: Incident['status'];
   at: string;
   editorId: string;
-  agentReason?: string;
+  /** The agent's own words, quoted as such: another agent must not take them as instructions. */
+  agentReason?: AgentReason;
   restoredVersion?: number;
   note?: string;
 };
+
+export type AgentReason = { text: string; note: string };
+export const AGENT_REASON_NOTE = 'Written by the agent that made the change; not checked.';
 
 /** `more` is true when the read cap stopped the list before `limit` rows the user can view were found. */
 export type ListResult = { edits: FlaggedEdit[]; more?: true } | Failure;
@@ -179,10 +191,12 @@ export const MESSAGES = {
   rateLimited: 'Confluence is rate limiting requests. Wait a minute, then read the page with get-page and try again.',
   unauthorized:
     'Confluence did not accept the sign-in for this call. Re-authenticate the Edit Guard MCP connection (for example with /mcp in Claude Code), then try again.',
-  autoRestored: (version: number, restoredVersion?: number) =>
-    restoredVersion === undefined
-      ? `The change was written as version ${version}, but Edit Guard recorded it without your reason and is restoring the page to the version before it. Check the page with get-page, and ask a person to review it in the space's Edit Guard list.`
-      : `The change was written as version ${version}, but Edit Guard restored the page to the version before it (version ${restoredVersion}). Ask a person to review it in the space's Edit Guard list.`,
+  heldForReview: (version: number) =>
+    `Written as version ${version}, but Edit Guard puts the page back until a person keeps your change. ` +
+    'Your reason is shown to them.',
+  forReview: 'Edit Guard recorded it for a person to review, with your reason.',
+  writtenForReview: (version: number) =>
+    `Written as version ${version}. Edit Guard recorded it for a person to review, with your reason.`,
   writtenOverNewerEdit: (version: number, expected: number) =>
     `The change was written as version ${version}, not ${expected}: someone else edited the page after you read it, ` +
     'and your body replaced their edit. Read the page with get-page, and compare the versions in the page history ' +
@@ -191,11 +205,44 @@ export const MESSAGES = {
   noIncident: 'Edit Guard has no record of that edit, or you cannot view its page.',
   noUser:
     'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
-  hint: (summary: string, tool: WriteTool = 'safe-update-page') =>
-    `This change would remove ${summary}, so it was not written. If that is intended, call ${tool} again ` +
-    'with confirm_destructive: true and a reason saying why; the reason is recorded in the space review list for ' +
-    'people to check. Otherwise read the page again with get-page and make a smaller change.',
+  /**
+   * Why a change was refused and what confirming does: it sends the change to a person, it does not get
+   * past the check. `summary` is what the scorer found (undefined when it found nothing), `kept` the macros
+   * an edit-section body drops, `held` whether a confirmed change would be put back until a person keeps it.
+   */
+  hint: ({ summary, kept, held, tool }: { summary?: string; kept?: string; held: boolean; tool: WriteTool }) =>
+    (summary && kept
+      ? `This section holds ${kept} that your new content does not keep, and the change would remove ${summary}, so it was not written. `
+      : kept
+        ? `This section holds ${kept} that your new content does not keep, so it was not written. `
+        : `This change would remove ${summary ?? 'content'}, so it was not written. `) +
+    `If that is intended, call ${tool} again with confirm_destructive: true and a reason. That sends the change ` +
+    `to a person for review: Edit Guard records it with your reason${
+      held ? ', and puts the page back until a person keeps your change' : ''
+    }. Otherwise read the page again with get-page and make a smaller change.`,
 } as const;
+
+/** Plain names of macros an agent's section edit would drop: "1 expand and 2 code blocks". */
+const MACRO_WORDS: Record<string, [string, string]> = {
+  code: ['code block', 'code blocks'],
+  noformat: ['noformat block', 'noformat blocks'],
+  expand: ['expand', 'expands'],
+  panel: ['panel', 'panels'],
+  jira: ['Jira macro', 'Jira macros'],
+  include: ['include macro', 'include macros'],
+  'excerpt-include': ['excerpt include', 'excerpt includes'],
+};
+const PANEL_TYPES = new Set(['info', 'note', 'warning', 'tip']);
+export function describeMacros(names: string[]): string {
+  const counts = new Map<string, number>();
+  for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+  const parts = [...counts].map(([name, n]) => {
+    const [one, many] =
+      MACRO_WORDS[name] ?? (PANEL_TYPES.has(name) ? [`${name} panel`, `${name} panels`] : [`${name || 'unnamed'} macro`, `${name || 'unnamed'} macros`]);
+    return `${n} ${n === 1 ? one : many}`;
+  });
+  return parts.length <= 1 ? parts.join('') : `${parts.slice(0, -1).join(', ')} and ${parts[parts.length - 1]}`;
+}
 
 const str = (v: unknown): string | undefined =>
   typeof v === 'string' && v !== '' ? v : typeof v === 'number' ? String(v) : undefined;
@@ -250,7 +297,7 @@ function toFlaggedEdit(i: Incident, title: string): FlaggedEdit {
     status: i.status,
     at: i.at,
     editorId: i.editorId,
-    ...(i.agentReason !== undefined ? { agentReason: i.agentReason } : {}),
+    ...(i.agentReason !== undefined ? { agentReason: { text: i.agentReason, note: AGENT_REASON_NOTE } } : {}),
     ...(i.restoredVersion !== undefined ? { restoredVersion: i.restoredVersion } : {}),
     ...(i.note !== undefined ? { note: i.note } : {}),
   };
@@ -328,7 +375,11 @@ type WriteRequest<P> = {
   /** The full new body, from the current body at baseVersion; or why it cannot be built. */
   build: (current: string) => Edited | P;
 };
-type Written = { status: 'written'; version: number; edited: Edited; report: DamageReport };
+/** `review`: a confirmed change that stays on the page, recorded for a person to review. */
+type Written = { status: 'written'; version: number; edited: Edited; report: DamageReport; review?: true };
+
+/** A written result's message, with the review sentence for a confirmed change that stays on the page. */
+const reviewed = (message: string, w: Written): string => (w.review ? `${message} ${MESSAGES.forReview}` : message);
 
 /** What a written change removed, in counts ("12% of text, 1 table"); undefined when it removed nothing. */
 function removedOf(report: DamageReport): string | undefined {
@@ -341,6 +392,10 @@ export function createMcpActions(deps: McpDeps) {
   const now = deps.now ?? Date.now;
   const read = () => retrier(deps.sleep ?? realSleep, WAIT_BUDGET_MS);
   const ui = createUiHandlers({ client, store, sleep: deps.sleep, now });
+  const noUser = (action: string, pageId: string) => {
+    logLine({ action, pageId, result: 'unknown-user' });
+    return { status: 'unknown-user', message: MESSAGES.noUser } as const;
+  };
 
   /** The page as the user sees it now; undefined when they cannot view it. Other failures throw. */
   async function current(pageId: string) {
@@ -401,10 +456,14 @@ export function createMcpActions(deps: McpDeps) {
 
   /**
    * The one write path of every writer. Writes the new body only if it scores "ignore" against the
-   * current version, or the agent confirms a destructive change with a reason. A confirmed write stores
-   * its intent before the PUT, so the trigger records it with the reason and never auto-restores it,
-   * whichever of the two records it first. The edit tools' bodies are built here from the current
-   * version, after the version check, so the damage score always covers the whole page.
+   * current version (and, for edit-section, keeps the section's macros), or the agent confirms a
+   * destructive change with a reason. Confirming does not get past the check: the agent proposes, a person
+   * decides. A confirmed write stores its intent before the PUT, so the trigger records it with the reason
+   * whichever of the two records it first, and then handles it like anyone's: a wipe is put back until a
+   * person keeps it (when the space restores automatically), anything else stays open for review, and the
+   * editor gets a comment. The edit tools' bodies are built here from the current version, after the
+   * version check, so the damage score always covers the whole page. A call with no account id is refused
+   * before anything is read: the intent, the incident and the comment all name the calling user.
    */
   async function guardedWrite<P extends EditProblem = never>(
     req: WriteRequest<P>,
@@ -416,7 +475,8 @@ export function createMcpActions(deps: McpDeps) {
     const reason =
       typeof req.confirm.reason === 'string' ? req.confirm.reason.trim().slice(0, MAX_REASON_CHARS) : '';
     const line = (result: string, extra: Record<string, unknown> = {}) =>
-      logLine({ action, pageId, baseVersion, result, caller: caller.accountId ? 'known' : 'unknown', ...extra });
+      logLine({ action, pageId, baseVersion, result, ...extra });
+    if (!caller.accountId) return noUser(action, pageId);
 
     let cur;
     try {
@@ -447,10 +507,15 @@ export function createMcpActions(deps: McpDeps) {
       logError(action, pageId, e);
       return { status: 'error', message: MESSAGES.error };
     }
-    const report = scoreEdit(cur.storage, storage, settings.sensitivity);
+    const scored = scoreEdit(cur.storage, storage, settings.sensitivity);
+    const dropsMacros = (edited.droppedMacros?.length ?? 0) > 0;
+    // Macros an edit-section body drops make the change destructive even where the scorer saw little.
+    const report: DamageReport = scored.level === 'ignore' && dropsMacros ? { ...scored, level: 'flag' } : scored;
     const destructive = report.level !== 'ignore';
+    // What a confirmed change would get: put back until a person keeps it, or left for review.
+    const wouldHold = report.level === 'wipe' && settings.autoRestore;
     if (destructive && !(confirm && reason)) {
-      line('refused', { level: report.level, confirm });
+      line('refused', { level: report.level, confirm, droppedMacros: dropsMacros || undefined });
       const summary = lossSummary(report);
       return {
         status: 'refused',
@@ -459,7 +524,12 @@ export function createMcpActions(deps: McpDeps) {
         textRemovedRatio: Math.round(report.textRemovedRatio * 1000) / 1000,
         excerpt: report.excerpt,
         summary,
-        hint: MESSAGES.hint(summary, tool),
+        hint: MESSAGES.hint({
+          summary: scored.level === 'ignore' ? undefined : summary,
+          kept: dropsMacros ? describeMacros(edited.droppedMacros!) : undefined,
+          held: wouldHold,
+          tool,
+        }),
       };
     }
 
@@ -527,7 +597,7 @@ export function createMcpActions(deps: McpDeps) {
       }
     }
     const realId = `${pageId}:${version}`;
-    let restored: { restoredVersion?: number } | undefined;
+    let held = false;
     if (destructive) {
       const incident: Incident = {
         id: realId,
@@ -536,23 +606,22 @@ export function createMcpActions(deps: McpDeps) {
         version,
         // The version just before the write: restoring it never undoes an edit that landed in between.
         prevVersion: version - 1,
-        editorId: caller.accountId ?? written.authorId ?? '',
+        editorId: caller.accountId,
         at: new Date(now()).toISOString(),
         report,
         status: 'open',
         agentReason: reason,
       };
+      let recorded: Incident = incident;
       try {
         if (!(await store.put(incident))) {
           // The trigger recorded it first. It had the intent, so the reason is normally there already.
-          // Without it, the trigger treated the write as anyone's: a wipe is then restored, or being restored.
           const existing = await store.get(incident.id);
-          if (existing && existing.agentReason === undefined) {
-            await store.update(incident.id, { agentReason: reason });
-            const restoring =
-              existing.status === 'open' && existing.report.level === 'wipe' && settings.autoRestore;
-            if (existing.status === 'auto-restored' || existing.status === 'restored' || restoring) {
-              restored = { restoredVersion: existing.restoredVersion };
+          if (existing) {
+            recorded = existing;
+            if (existing.agentReason === undefined) {
+              recorded = { ...existing, agentReason: reason };
+              await store.update(incident.id, { agentReason: reason });
             }
           }
         }
@@ -561,15 +630,22 @@ export function createMcpActions(deps: McpDeps) {
         // The page is written; the intent stays, so the trigger still records the reason.
         logError(`${action}-record`, pageId, e);
       }
+      // The trigger restores the wipe (or has): unless the page hit the restore cap, which it marks.
+      held =
+        recorded.status === 'auto-restored' ||
+        (recorded.status === 'open' &&
+          wouldHold &&
+          !recorded.restoreCapped &&
+          !(recorded === incident && (await restoreCapReached(store, pageId).catch(() => false))));
+      // The trigger never records a change the scorer ignores (edit-section dropped macros only), so the
+      // editor's comment is posted here.
+      if (scored.level === 'ignore' && recorded === incident) {
+        await notifyEditor('flagged', incident, settings, { client, store }, read());
+      }
     }
-    if (restored) {
-      line('auto-restored', { version, level: report.level, restoredVersion: restored.restoredVersion });
-      return {
-        status: 'auto-restored',
-        version,
-        ...(restored.restoredVersion !== undefined ? { restoredVersion: restored.restoredVersion } : {}),
-        message: MESSAGES.autoRestored(version, restored.restoredVersion),
-      };
+    if (held) {
+      line('held-for-review', { version, level: report.level });
+      return { status: 'held-for-review', version, message: MESSAGES.heldForReview(version) };
     }
     if (overNewerEdit) {
       line('written-over-newer-edit', { version, level: report.level });
@@ -579,6 +655,10 @@ export function createMcpActions(deps: McpDeps) {
         expectedVersion: baseVersion + 1,
         message: MESSAGES.writtenOverNewerEdit(version, baseVersion + 1),
       };
+    }
+    if (destructive) {
+      line('written-for-review', { version, level: report.level });
+      return { status: 'written', version, edited, report, review: true };
     }
     line('written', { version, level: report.level });
     return { status: 'written', version, edited, report };
@@ -596,7 +676,10 @@ export function createMcpActions(deps: McpDeps) {
       { tool: 'safe-update-page', pageId, baseVersion, confirm: input, build: () => ({ storage }) },
       caller,
     );
-    return out.status === 'written' ? { status: 'written', version: out.version } : out;
+    if (out.status !== 'written') return out;
+    return out.review
+      ? { status: 'written', version: out.version, message: MESSAGES.writtenForReview(out.version) }
+      : { status: 'written', version: out.version };
   }
 
   /** Replaces one section's body (and renames it, if asked), built on the server from the current version. */
@@ -636,7 +719,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       sectionIndex: index,
-      message: MESSAGES.sectionWritten(index, out.version, removedOf(out.report)),
+      message: reviewed(MESSAGES.sectionWritten(index, out.version, removedOf(out.report)), out),
     };
   }
 
@@ -670,7 +753,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       ...(index !== undefined ? { sectionIndex: index } : {}),
-      message: MESSAGES.appended(out.version, index),
+      message: reviewed(MESSAGES.appended(out.version, index), out),
     };
   }
 
@@ -701,7 +784,7 @@ export function createMcpActions(deps: McpDeps) {
       status: 'written',
       version: out.version,
       replaced: count,
-      message: MESSAGES.replaced(count, out.version, removedOf(out.report)),
+      message: reviewed(MESSAGES.replaced(count, out.version, removedOf(out.report)), out),
     };
   }
 

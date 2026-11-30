@@ -19,7 +19,16 @@ import { router } from '@forge/bridge';
 import type { Incident } from '../store/incidents';
 import type { ActionResult, PageStatus } from './resolvers';
 import { call, compareUrl, failed, ResultMessage, StatusLozenge, when } from './common';
-import { agentReasonText, autoRestoredTail, decidedBy, removedSectionsText, restoredAsText } from './copy';
+import {
+  AGENT_HELD_TEXT,
+  agentReasonText,
+  autoRestoredTail,
+  decidedBy,
+  keepLabel,
+  removedSectionsText,
+  restoredAsText,
+  STUB_TEXT,
+} from './copy';
 import { lossSummary } from '../score/summary';
 
 const card = xcss({
@@ -82,7 +91,8 @@ function OpenCard({ i, busy, act }: CardProps) {
           <StatusLozenge status={i.status} />
         </Inline>
         <EditedBy i={i} />
-        {i.agentReason ? (
+        {i.report.stub ? <Text>{STUB_TEXT}</Text> : null}
+        {i.agentReason !== undefined ? (
           <Stack space="space.050">
             <Text>
               An AI agent made this edit through Edit Guard, signed in as <Editor i={i} />.
@@ -96,6 +106,8 @@ function OpenCard({ i, busy, act }: CardProps) {
             {i.note ??
               'The page was edited again after this, so a restore would also undo the later edits. Compare the versions and restore by hand if needed.'}
           </SectionMessage>
+        ) : i.note ? (
+          <SectionMessage appearance="information">{i.note}</SectionMessage>
         ) : null}
         <ButtonGroup label="Decide on this edit">
           {changed ? null : (
@@ -133,15 +145,21 @@ function AutoCard({ i, busy, act }: CardProps) {
           Edit {i.version} by <Editor i={i} />
           {autoRestoredTail(i)}
         </Text>
+        {i.agentReason !== undefined ? (
+          <Stack space="space.050">
+            <Text>{AGENT_HELD_TEXT}</Text>
+            <Text>{agentReasonText(i.agentReason)}</Text>
+          </Stack>
+        ) : null}
         <Removed i={i} />
-        <Text>If the edit was meant, keep it instead.</Text>
+        {i.agentReason === undefined ? <Text>If the edit was meant, keep it instead.</Text> : null}
         <ButtonGroup label="Decide on the restore">
           <LoadingButton
             isLoading={busy?.id === i.id}
             isDisabled={busy !== undefined}
             onClick={() => act(i.id, 'keepEdit')}
           >
-            Keep the edit instead
+            {keepLabel(i)}
           </LoadingButton>
           <LinkButton href={compareUrl(i.pageId, i.prevVersion, i.version)} target="_blank" appearance="subtle">
             Compare versions

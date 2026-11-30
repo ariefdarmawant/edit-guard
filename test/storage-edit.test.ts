@@ -339,3 +339,25 @@ describe('replaceText', () => {
     expect(replaceText('<p>open text', 'open', 'x', false)).toMatchObject({ status: 'unsupported' });
   });
 });
+
+describe('editSection: macros the new body does not keep (C8)', () => {
+  const m = (name: string, body = '<p>x</p>') =>
+    `<ac:structured-macro ac:name="${name}"><ac:rich-text-body>${body}</ac:rich-text-body></ac:structured-macro>`;
+  const page = `<h2>A</h2><p>a</p>${m('expand')}${m('info')}${m('toc', '')}<h2>B</h2>${m('expand')}`;
+
+  it('names the macros of the replaced range that the new body drops, in order, decorative ones left out', () => {
+    const out = editSection(page, { heading: 'A' }, `<p>new</p>${m('info', '<p>kept</p>')}`);
+    expect(out).toMatchObject({ droppedMacros: ['expand'] });
+  });
+
+  it('counts each one: two expands with one kept drops one', () => {
+    const two = `<h2>A</h2>${m('expand')}${m('expand')}`;
+    expect(editSection(two, { heading: 'A' }, m('expand'))).toMatchObject({ droppedMacros: ['expand'] });
+  });
+
+  it('drops nothing when the new body keeps them, nested ones too', () => {
+    const nested = `<h2>A</h2>${m('expand', m('code'))}`;
+    const out = editSection(nested, { heading: 'A' }, m('expand', m('code')));
+    expect(out).not.toHaveProperty('droppedMacros');
+  });
+});

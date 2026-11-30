@@ -12,6 +12,8 @@ import api, { assumeTrustedRoute, route, type Route } from '@forge/api';
  *  - v2 POST /wiki/api/v2/footer-comments: body CreateFooterCommentModel `{ pageId, body { representation,
  *    value } }`, responds 201 with FooterCommentModel (`id`, ...). Scope `write:comment:confluence`
  *    (`x-atlassian-oauth2-scopes` in openapi-v2.v3.json). Needs permission to view the page and to comment.
+ *  - v2 PUT /wiki/api/v2/footer-comments/{comment-id}: body UpdateFooterCommentModel `{ version { number },
+ *    body }`, same scope `write:comment:confluence`. Used to add how an incident ended to Edit Guard's comment.
  *  - v2 POST /wiki/api/v2/pages: body `{ spaceId, status, title, body { representation, value } }`, scope
  *    `write:page:confluence`; v2 GET /wiki/api/v2/spaces/{id}/pages?title=, scope `read:page:confluence`.
  *    Used by the demo pages button, as the user (scripts/seed-demo.ts makes the same two calls).
@@ -215,19 +217,51 @@ export async function updatePage(
   return { newVersion: v.number, authorId: v.authorId };
 }
 
-/** Adds a top-level footer comment to a page. `storage` is the comment body in storage format. */
-export async function createFooterComment(pageId: string, storage: string, as: 'app'): Promise<{ id: string }> {
+/**
+ * Adds a top-level footer comment to a page. `storage` is the comment body in storage format. Returns its
+ * id, and its version number when the response carries one (FooterCommentModel `version.number`).
+ */
+export async function createFooterComment(
+  pageId: string,
+  storage: string,
+  as: 'app',
+): Promise<{ id: string; version?: number }> {
   const res = await request(as)(route`/wiki/api/v2/footer-comments`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
     body: JSON.stringify({ pageId, body: { representation: 'storage', value: storage } }),
   });
   check(res, `comment on page ${pageId}`);
-  const id = ((await res.json()) as { id?: unknown })?.id;
+  const body = (await res.json()) as { id?: unknown; version?: { number?: unknown } };
+  const id = body?.id;
   if (typeof id !== 'string' && typeof id !== 'number') {
     throw new ConfluenceError(`comment on page ${pageId}: response has no comment id`);
   }
-  return { id: String(id) };
+  const version = body.version?.number;
+  return { id: String(id), ...(typeof version === 'number' ? { version } : {}) };
+}
+
+/**
+ * Replaces the body of a footer comment: v2 PUT /wiki/api/v2/footer-comments/{comment-id}, body
+ * UpdateFooterCommentModel `{ version { number }, body { representation, value } }`, where the number is one
+ * higher than the comment's current version. Scope `write:comment:confluence`, the one creating it needs
+ * (`x-atlassian-oauth2-scopes` in openapi-v2.v3.json); no read scope, so the caller passes the version it
+ * knows. A stale version answers 409 [doc says a mismatch is refused; unverified live].
+ */
+export async function updateFooterComment(
+  commentId: string,
+  storage: string,
+  version: number,
+  as: 'app',
+): Promise<{ version: number }> {
+  const res = await request(as)(route`/wiki/api/v2/footer-comments/${commentId}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ version: { number: version }, body: { representation: 'storage', value: storage } }),
+  });
+  check(res, `update comment ${commentId}`);
+  const n = ((await res.json()) as { version?: { number?: unknown } })?.version?.number;
+  return { version: typeof n === 'number' ? n : version };
 }
 
 /** Creates a page in a space, as the invoking user. With no parent given it lands under the space home page (live, 5.2.0). */

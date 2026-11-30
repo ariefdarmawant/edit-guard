@@ -31,6 +31,7 @@ import {
   spaceIdByKey,
   spaceOperations,
   spacesById,
+  updateFooterComment,
   updatePage,
   viewPage,
 } from '../src/confluence/client';
@@ -236,6 +237,36 @@ describe('createFooterComment', () => {
   it('rejects a response without a comment id', async () => {
     requestConfluence.mockResolvedValue(res(201, {}));
     await expect(createFooterComment('1', '<p/>', 'app')).rejects.toBeInstanceOf(ConfluenceError);
+  });
+
+  it("returns the comment's version number when the response has one (C7)", async () => {
+    requestConfluence.mockResolvedValue(res(201, { id: '57', version: { number: 1 } }));
+    expect(await createFooterComment('98765', '<p/>', 'app')).toEqual({ id: '57', version: 1 });
+  });
+});
+
+describe('updateFooterComment (C7)', () => {
+  it('puts the new body as the next version of the comment, as the app', async () => {
+    requestConfluence.mockResolvedValue(res(200, { id: '57', version: { number: 2 } }));
+    const out = await updateFooterComment('57', '<p>a</p><p>Update: b</p>', 2, 'app');
+    expect(out).toEqual({ version: 2 });
+    const [as, path, init] = requestConfluence.mock.calls[0];
+    expect(as).toBe('app');
+    expect(String(path)).toBe('/wiki/api/v2/footer-comments/57');
+    expect(init.method).toBe('PUT');
+    expect(JSON.parse(init.body)).toEqual({
+      version: { number: 2 },
+      body: { representation: 'storage', value: '<p>a</p><p>Update: b</p>' },
+    });
+  });
+
+  it('maps 403, 404 and 409, and surfaces other failures with their status', async () => {
+    requestConfluence.mockResolvedValueOnce(res(404));
+    await expect(updateFooterComment('57', '<p/>', 2, 'app')).rejects.toBeInstanceOf(NotFound);
+    requestConfluence.mockResolvedValueOnce(res(409));
+    await expect(updateFooterComment('57', '<p/>', 2, 'app')).rejects.toBeInstanceOf(Conflict);
+    requestConfluence.mockResolvedValueOnce(res(500));
+    await expect(updateFooterComment('57', '<p/>', 2, 'app')).rejects.toMatchObject({ status: 500 });
   });
 });
 

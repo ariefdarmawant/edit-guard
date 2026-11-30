@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Button, ButtonGroup, DynamicTable, Link, LoadingButton, SectionMessage, Stack, Text, User } from '@forge/react';
 import type { ActionResult, AllSpacesRow, SpaceRow } from './resolvers';
 import { call, compareUrl, failed, StatusLozenge, when } from './common';
-import { agentReasonText, decidedBy, removedSectionsText, restoredAsText } from './copy';
+import { agentReasonText, decidedBy, keepLabel, removedSectionsText, restoredAsText, STUB_TEXT } from './copy';
 
 const ROWS_PER_PAGE = 20;
 
@@ -30,6 +30,7 @@ function LostCell({ r }: { r: ReviewRow }) {
   return (
     <Stack space="space.025">
       <Text>{r.level === 'wipe' ? `Emptied: ${r.lost}` : r.lost}</Text>
+      {r.stub ? <Text size="small">{STUB_TEXT}</Text> : null}
       {sections ? <Text size="small">{sections}</Text> : null}
       {r.excerpt ? (
         <Text size="small" color="color.text.subtle" maxLines={2}>
@@ -115,7 +116,7 @@ function Actions({ r, busy, act }: { r: ReviewRow; busy: Busy; act: (id: string,
       );
     case 'restored':
     case 'auto-restored':
-      return button('keepEdit', 'Keep the edit instead');
+      return button('keepEdit', keepLabel(r));
     default:
       return null;
   }

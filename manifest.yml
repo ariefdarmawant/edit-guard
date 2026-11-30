@@ -81,7 +81,10 @@ modules:
         confirm_destructive:
           title: Confirm destructive change
           type: boolean
-          description: Set to true only after a refusal, when removing that content is intended.
+          description: >-
+            Set to true only after a refusal, when removing that content is intended. This sends the change to
+            a person for review; where the space restores automatically, a change that empties the page is
+            put back until they keep it.
           required: false
         reason:
           title: Reason
@@ -128,7 +131,10 @@ modules:
         confirm_destructive:
           title: Confirm destructive change
           type: boolean
-          description: Set to true only after a refusal, when removing that content is intended.
+          description: >-
+            Set to true only after a refusal, when removing that content is intended. This sends the change to
+            a person for review; where the space restores automatically, a change that empties the page is
+            put back until they keep it.
           required: false
         reason:
           title: Reason
@@ -172,7 +178,10 @@ modules:
         confirm_destructive:
           title: Confirm destructive change
           type: boolean
-          description: Set to true only after a refusal, when removing that content is intended.
+          description: >-
+            Set to true only after a refusal, when removing that content is intended. This sends the change to
+            a person for review; where the space restores automatically, a change that empties the page is
+            put back until they keep it.
           required: false
         reason:
           title: Reason
@@ -185,8 +194,8 @@ modules:
       actionVerb: UPDATE
       description: >-
         Replace a whole page body. Prefer edit-section, append-to-page or replace-text. Read the page with
-        get-page first and pass baseVersion. A change that removes a lot is refused; to make it anyway, call
-        again with confirm_destructive true and a reason.
+        get-page first and pass baseVersion. A change that removes a lot is refused; confirm_destructive true
+        with a reason sends it to a person for review instead.
       inputs:
         pageId:
           title: Page id
@@ -206,7 +215,10 @@ modules:
         confirm_destructive:
           title: Confirm destructive change
           type: boolean
-          description: Set to true only after a refusal, when removing that content is intended.
+          description: >-
+            Set to true only after a refusal, when removing that content is intended. This sends the change to
+            a person for review; where the space restores automatically, a change that empties the page is
+            put back until they keep it.
           required: false
         reason:
           title: Reason

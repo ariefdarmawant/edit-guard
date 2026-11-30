@@ -65,8 +65,10 @@ function fakeConfluence() {
         if (baseVersion !== p.versions.length) throw new Conflict(`update page ${id}`);
         p.title = title;
         p.versions.push({ storage, message, authorId: USER });
-        await hooks.afterWrite?.(id, p.versions.length);
-        return { newVersion: p.versions.length, authorId: USER };
+        const newVersion = p.versions.length;
+        // The response names the version this write created, whatever the hook (a trigger) adds after it.
+        await hooks.afterWrite?.(id, newVersion);
+        return { newVersion, authorId: USER };
       },
     ),
     restoreVersion: vi.fn(async (id: string, n: number, message: string, as: 'app' | 'user') => {
@@ -90,6 +92,7 @@ function fakeConfluence() {
       throw new Error('not used by MCP');
     }),
     createFooterComment: vi.fn(async (_id: string, _storage: string, _as: 'app') => ({ id: 'c1' })),
+    updateFooterComment: vi.fn(async (_id: string, _storage: string, version: number, _as: 'app') => ({ version })),
   } satisfies McpClient & { getPageVersion: unknown; createFooterComment: unknown };
   const addPage = (id: string, storages: string[], over: Partial<FakePage> = {}) =>
     pages.set(id, {
@@ -206,8 +209,19 @@ describe('safe_update_page', () => {
     expect(r.excerpt.length).toBeGreaterThan(0);
     expect(r.hint).toContain('confirm_destructive');
     expect(r.hint).toContain('reason');
+    // Confirming sends the change to a person; it is not a way past the check (C1).
+    expect(r.hint).toMatch(/sends the change to a person for review/);
+    expect(r.hint).toMatch(/puts the page back until a person keeps your change/);
     expect(fake.client.updatePage).not.toHaveBeenCalled();
     expect(fake.page(PAGE).versions).toHaveLength(1);
+  });
+
+  it('does not promise a restore in the hint when the space has auto-restore off', async () => {
+    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+    fake.addPage(PAGE, [emptied.before]);
+    const out = await actions.safe_update_page({ pageId: PAGE, storage: emptied.after, baseVersion: 1 }, caller);
+    expect((out as { hint: string }).hint).toMatch(/sends the change to a person for review/);
+    expect((out as { hint: string }).hint).not.toMatch(/puts the page back/);
   });
 
   it('still refuses when confirm_destructive is true but the reason is empty or blank', async () => {
@@ -223,7 +237,7 @@ describe('safe_update_page', () => {
     expect(fake.client.updatePage).not.toHaveBeenCalled();
   });
 
-  it('writes a confirmed wipe and records it as open with the agent reason, intent first', async () => {
+  it('writes a confirmed wipe, records it with the agent reason, intent first, and says it is held for review', async () => {
     fake.addPage(PAGE, [emptied.before]);
     let intentAtWrite: unknown;
     fake.client.updatePage.mockImplementationOnce(async (id, storage, base, message, _as, title) => {
@@ -242,7 +256,12 @@ describe('safe_update_page', () => {
       },
       caller,
     );
-    expect(out).toEqual({ status: 'written', version: 2 });
+    expect(out).toEqual({
+      status: 'held-for-review',
+      version: 2,
+      message:
+        'Written as version 2, but Edit Guard puts the page back until a person keeps your change. Your reason is shown to them.',
+    });
     expect(intentAtWrite).toMatchObject({ reason: 'Archiving: content moved to the new runbook', accountId: USER, baseVersion: 1 });
     const [i, ...rest] = await incidents();
     expect(rest).toEqual([]);
@@ -271,12 +290,11 @@ describe('safe_update_page', () => {
       { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
       caller,
     );
-    expect(out).toMatchObject({ status: 'auto-restored', version: 2, restoredVersion: 3 });
-    expect((out as { message: string }).message).toMatch(/restored/i);
+    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
     expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'auto-restored', agentReason: 'Archiving' });
   });
 
-  it('says Edit Guard is restoring when the trigger recorded the wipe without the reason and has not finished', async () => {
+  it('says held for review when the trigger recorded the wipe without the reason and has not finished', async () => {
     fake.addPage(PAGE, [emptied.before]);
     fake.hooks.afterWrite = async () => {
       await store.put(incident({ version: 2, report: { ...report, level: 'wipe' }, status: 'open' }));
@@ -285,11 +303,37 @@ describe('safe_update_page', () => {
       { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
       caller,
     );
-    expect(out).toMatchObject({ status: 'auto-restored', version: 2 });
-    expect((out as { restoredVersion?: number }).restoredVersion).toBeUndefined();
+    expect(out).toMatchObject({ status: 'held-for-review', version: 2 });
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ agentReason: 'Archiving' });
+  });
+
+  it('writes a confirmed wipe and says a person reviews it when the space has auto-restore off', async () => {
+    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+    fake.addPage(PAGE, [emptied.before]);
+    const out = await actions.safe_update_page(
+      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
+      caller,
+    );
+    expect(out).toEqual({
+      status: 'written',
+      version: 2,
+      message: 'Written as version 2. Edit Guard recorded it for a person to review, with your reason.',
+    });
+    expect(await store.get(`${PAGE}:2`)).toMatchObject({ status: 'open', agentReason: 'Archiving' });
+  });
+
+  it('does not promise a restore when the page has reached the restore cap', async () => {
+    for (const v of [3, 5, 7]) await store.recordAutoRestore(PAGE, `${PAGE}:${v}`);
+    fake.addPage(PAGE, [emptied.before]);
+    const out = await actions.safe_update_page(
+      { pageId: PAGE, storage: emptied.after, baseVersion: 1, confirm_destructive: true, reason: 'Archiving' },
+      caller,
+    );
+    expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
   });
 
   it('moves the intent and records the incident under the version Confluence actually wrote', async () => {
+    await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
     fake.addPage(PAGE, [emptied.before]);
     let intents: unknown[] = [];
     fake.client.updatePage.mockImplementationOnce(async (id, storage, _base, message) => {
@@ -324,7 +368,7 @@ describe('safe_update_page', () => {
     expect((await incidents())[0].agentReason).toHaveLength(500);
   });
 
-  describe('a confirmed wipe and the trigger (either order: one open incident with the reason, no restore)', () => {
+  describe('a confirmed wipe and the trigger (either order: held for review, one restore, one comment) (C1)', () => {
     const confirmed = {
       pageId: PAGE,
       storage: emptied.after,
@@ -348,23 +392,33 @@ describe('safe_update_page', () => {
 
     it('trigger runs while the tool is still writing', async () => {
       fake.hooks.afterWrite = async (_id, version) => trigger(version);
-      expect(await actions.safe_update_page(confirmed, caller)).toEqual({ status: 'written', version: 2 });
-      expect(fake.client.restoreVersion).not.toHaveBeenCalled();
+      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'held-for-review', version: 2 });
+      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
       expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-        [`${PAGE}:2`, 'open', 'Archiving'],
+        [`${PAGE}:2`, 'auto-restored', 'Archiving'],
       ]);
-      expect(fake.page(PAGE).versions).toHaveLength(2);
-      expect(fake.client.createFooterComment).not.toHaveBeenCalled();
+      expect(fake.page(PAGE).versions.map((v) => v.storage)).toEqual([emptied.before, emptied.after, emptied.before]);
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
     });
 
     it('trigger runs after the tool recorded the incident', async () => {
-      expect(await actions.safe_update_page(confirmed, caller)).toEqual({ status: 'written', version: 2 });
+      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'held-for-review', version: 2 });
+      await trigger(2);
+      expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
+      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
+        [`${PAGE}:2`, 'auto-restored', 'Archiving'],
+      ]);
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+    });
+
+    it('a flag-level confirmed write stays, open with the reason, and the trigger comments once', async () => {
+      await store.setSettings(SPACE, { autoRestore: false, sensitivity: 'normal', comments: 'auto-restores' });
+      expect(await actions.safe_update_page(confirmed, caller)).toMatchObject({ status: 'written', version: 2 });
+      await trigger(2);
       await trigger(2);
       expect(fake.client.restoreVersion).not.toHaveBeenCalled();
-      expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
-        [`${PAGE}:2`, 'open', 'Archiving'],
-      ]);
-      expect(fake.page(PAGE).versions).toHaveLength(2);
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect((await incidents()).map((i) => [i.status, i.agentReason])).toEqual([['open', 'Archiving']]);
     });
 
     it('an ordinary wipe by a person on the same page is still restored', async () => {
@@ -374,6 +428,22 @@ describe('safe_update_page', () => {
       await onPageUpdate(humanEvent, { client: fake.client, store, sleep: async () => {} });
       expect(fake.client.restoreVersion).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it.each([
+    ['safe_update_page', { storage: '<p>x</p>' }],
+    ['edit_section', { heading: 'A', storage: '<p>x</p>' }],
+    ['append_to_page', { storage: '<p>x</p>' }],
+    ['replace_text', { find: 'abc', replace: 'abd' }],
+  ] as const)('%s refuses a call that names no user, without calling Confluence (C9)', async (tool, input) => {
+    fake.addPage(PAGE, ['<h2>A</h2><p>abc</p>']);
+    const out = await (actions[tool] as (i: unknown, c?: unknown) => Promise<unknown>)({ pageId: PAGE, baseVersion: 1, ...input });
+    expect(out).toEqual({
+      status: 'unknown-user',
+      message: 'Edit Guard could not tell which user is calling, so nothing was changed. Sign in to the Edit Guard MCP connection again, then retry.',
+    });
+    expect(fake.client.getCurrent).not.toHaveBeenCalled();
+    expect(fake.client.updatePage).not.toHaveBeenCalled();
   });
 
   it('returns conflict and writes nothing when the base version is not the latest', async () => {
@@ -517,7 +587,7 @@ describe('safe_update_page', () => {
     );
     const text = allLogs();
     expect(text).toContain('"refused"');
-    expect(text).toContain('"written"');
+    expect(text).toContain('"held-for-review"');
     expect(text).not.toMatch(/Archiving runbook/);
     const excerpt = (await incidents())[0].report.excerpt;
     expect(excerpt.length).toBeGreaterThan(0);
@@ -550,7 +620,8 @@ describe('list_flagged_edits', () => {
       level: 'flag',
       lost: '55% of text, 1 table, 1 heading',
       status: 'open',
-      agentReason: 'Archiving',
+      // Quoted as the agent's own claim, so another agent does not read it as an instruction (C9).
+      agentReason: { text: 'Archiving', note: 'Written by the agent that made the change; not checked.' },
     });
     expect(JSON.stringify(out)).not.toMatch(/secret|Secret|4292913/);
   });
@@ -798,12 +869,68 @@ describe('edit_section', () => {
     expect(fake.client.updatePage).not.toHaveBeenCalled();
 
     const out = await actions.edit_section({ ...edit, confirm_destructive: true, reason: 'Replaced by the new runbook' }, caller);
-    expect(out).toMatchObject({ status: 'written', version: 2 });
+    expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
     expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
     expect((await incidents()).map((i) => [i.id, i.status, i.agentReason])).toEqual([
       [`${PAGE}:2`, 'open', 'Replaced by the new runbook'],
     ]);
     expect(JSON.stringify([refused, out])).not.toContain(runbookText);
+  });
+
+  describe('macros the new section body does not keep (C8)', () => {
+    const expand =
+      '<ac:structured-macro ac:name="expand"><ac:parameter ac:name="title">Details</ac:parameter><ac:rich-text-body><p>Old notes.</p></ac:rich-text-body></ac:structured-macro>';
+    const code =
+      '<ac:structured-macro ac:name="code"><ac:plain-text-body><![CDATA[make deploy]]></ac:plain-text-body></ac:structured-macro>';
+    const info =
+      '<ac:structured-macro ac:name="info"><ac:rich-text-body><p>Ask before deploying.</p></ac:rich-text-body></ac:structured-macro>';
+    const intro = '<h2>Intro</h2><p>' + 'The payments team owns settlement and its alerts. '.repeat(20) + '</p>';
+    const after = '<h2>After</h2><p>Check the dashboards.</p>';
+    // The scorer sees little here (2 macros and a few words of a long page), so only C8 refuses it.
+    const page = `${intro}<h2>Deploy</h2><p>Run the deploy.</p>${expand}${info}${after}`;
+
+    it('refuses an edit that drops them, naming them, and writes nothing', async () => {
+      fake.addPage(PAGE, [page]);
+      const out = await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>' }, caller);
+      expect(out).toMatchObject({ status: 'refused', level: 'flag' });
+      expect((out as { hint: string }).hint).toMatch(
+        /^This section holds 1 expand and 1 info panel that your new content does not keep, so it was not written\./,
+      );
+      expect((out as { hint: string }).hint).toMatch(/edit-section again with confirm_destructive: true/);
+      expect(fake.client.updatePage).not.toHaveBeenCalled();
+    });
+
+    it('names the macros first when the scorer also found a loss (a code block with content)', async () => {
+      fake.addPage(PAGE, [`${intro}<h2>Deploy</h2><p>Run the deploy.</p>${expand}${code}${after}`]);
+      const out = await actions.edit_section({ pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>' }, caller);
+      expect((out as { hint: string }).hint).toMatch(
+        /^This section holds 1 expand and 1 code block that your new content does not keep, and the change would remove .+, so it was not written\./,
+      );
+    });
+
+    it('writes once confirmed with a reason, records it for review and tells the editor', async () => {
+      fake.addPage(PAGE, [page]);
+      const out = await actions.edit_section(
+        { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: '<p>Run the new deploy.</p>', confirm_destructive: true, reason: 'Old steps' },
+        caller,
+      );
+      expect(out).toMatchObject({ status: 'written', version: 2, message: expect.stringMatching(/for a person to review/) });
+      expect(fake.client.updatePage.mock.calls[0][3]).toBe(AGENT_CONFIRMED_MESSAGE);
+      const [i] = await incidents();
+      expect(i).toMatchObject({ id: `${PAGE}:2`, status: 'open', agentReason: 'Old steps', report: { level: 'flag' } });
+      expect(fake.client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(fake.client.createFooterComment.mock.calls[0][1])).toMatch(/made by an AI agent through Edit Guard/);
+    });
+
+    it('writes an edit that keeps them, or moves them within the section', async () => {
+      fake.addPage(PAGE, [page]);
+      const out = await actions.edit_section(
+        { pageId: PAGE, baseVersion: 1, heading: 'Deploy', storage: `${info}<p>Run the new deploy.</p>${expand}` },
+        caller,
+      );
+      expect(out).toMatchObject({ status: 'written', version: 2 });
+      expect(await incidents()).toEqual([]);
+    });
   });
 
   it('answers conflict on a stale baseVersion before looking for the section', async () => {
