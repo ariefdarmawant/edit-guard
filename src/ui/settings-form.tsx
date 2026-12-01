@@ -3,7 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { Inline, Label, LoadingButton, RadioGroup, SectionMessage, Stack, Text, Toggle, User } from '@forge/react';
 import type { CommentsSetting, SpaceSettings } from '../store/incidents';
 import type { SaveResult } from './resolvers';
-import { COMMENT_OPTIONS, COMMENTS_HELP, SENSITIVITY_OPTIONS, when } from './copy';
+import { COMMENT_OPTIONS, COMMENTS_HELP, SENSITIVITY_HELP, SENSITIVITY_OPTIONS, when } from './copy';
 
 const commentsOf = (value: string): CommentsSetting =>
   COMMENT_OPTIONS.find((o) => o.value === value)?.value ?? 'auto-restores';
@@ -97,9 +97,7 @@ export function SettingsForm({ settings, canEdit, saveLabel, saveNote, onSave, o
           onChange={(e) => setDraft({ ...draft, sensitivity: e.target.value === 'strict' ? 'strict' : 'normal' })}
         />
         <Text size="small" color="color.text.subtle">
-          At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2 or
-          more, or a code block with content. A table counts as removed only when the page has fewer tables and its
-          words are gone, so editing a table that stays, or turning one into a list, is not flagged.
+          {SENSITIVITY_HELP}
         </Text>
       </Stack>
       {message ? <SectionMessage appearance={message.ok ? 'success' : 'error'}>{message.text}</SectionMessage> : null}

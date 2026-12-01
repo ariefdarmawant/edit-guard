@@ -17,6 +17,7 @@ import {
   COMMENTS_HELP,
   removedSectionsText,
   restoredAsText,
+  SENSITIVITY_HELP,
   SENSITIVITY_OPTIONS,
   settingsSourceText,
   ELSEWHERE_TEXT,
@@ -234,5 +235,24 @@ describe('COMMENTS_HELP: the page comments setting (fix round 1)', () => {
         'or the page edited again first) always get a comment unless this is Never.',
     );
     expect(COMMENTS_HELP).not.toMatch(/[\u2014!]/);
+  });
+});
+
+describe('round 4 sensitivity copy (S1, S2)', () => {
+  it('states that normal also flags one section with 35% of the text', () => {
+    const [normal, strict] = SENSITIVITY_OPTIONS.map((o) => o.label);
+    expect(normal).toBe(
+      'Normal: flag an edit that removes half of the text, 1 section with 35% of the text, 2 sections with a ' +
+        'quarter of the text, or 3 headings, tables, images or macros (2 links count as one)',
+    );
+    expect(strict).toMatch(/1 section with 15% of the text/);
+  });
+
+  it('says a heading that keeps its text is not removed, and that same-size rewrites pass', () => {
+    expect(SENSITIVITY_HELP).toMatch(/every table, or every image of a page that had 2 or more, or a code block/);
+    expect(SENSITIVITY_HELP).toMatch(/turning one into a list, is not flagged/);
+    expect(SENSITIVITY_HELP).toMatch(/A heading counts as removed only when its text is gone, so turning one into bold text is not flagged\./);
+    expect(SENSITIVITY_HELP).toMatch(/Replacing text with the same amount of other text is not flagged at either level\./);
+    expect(SENSITIVITY_HELP).not.toMatch(/[\u2014!]/);
   });
 });

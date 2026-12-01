@@ -167,8 +167,8 @@ export const SENSITIVITY_OPTIONS: Option<SpaceSettings['sensitivity']>[] = [
     name: 'sensitivity',
     value: 'normal',
     label:
-      'Normal: flag an edit that removes half of the text, 2 sections with a quarter of the text, or 3 headings, ' +
-      'tables, images or macros (2 links count as one)',
+      'Normal: flag an edit that removes half of the text, 1 section with 35% of the text, 2 sections with a ' +
+      'quarter of the text, or 3 headings, tables, images or macros (2 links count as one)',
   },
   {
     name: 'sensitivity',
@@ -178,3 +178,11 @@ export const SENSITIVITY_OPTIONS: Option<SpaceSettings['sensitivity']>[] = [
       'images or macros (2 links count as one)',
   },
 ];
+
+/** Under the sensitivity choices: the rules both levels share, and what never counts as removed. */
+export const SENSITIVITY_HELP =
+  'At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2 or ' +
+  'more, or a code block with content. A table counts as removed only when the page has fewer tables and its ' +
+  'words are gone, so editing a table that stays, or turning one into a list, is not flagged. A heading counts ' +
+  'as removed only when its text is gone, so turning one into bold text is not flagged. Replacing text with the ' +
+  'same amount of other text is not flagged at either level.';
