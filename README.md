@@ -1,3 +1,5 @@
+<img src="docs/brand/edit-guard-logo.svg" alt="Edit Guard logo" width="88">
+
 # Edit Guard
 
 Edit Guard is an Atlassian Forge app for Confluence Cloud: guardrails for the agents and people who edit your pages. It flags page edits that remove a lot of a page, can put the previous version back automatically when an edit wipes a page and tells the editor in a page comment, and gives AI agents MCP tools that change one part of a page at a time and refuse destructive writes. When an agent confirms a destructive change with a reason, nothing is written: Edit Guard keeps it as a proposal until a person approves or declines it. The agent proposes, a person decides. Edit Guard judges the damage an edit does, not who made it.
