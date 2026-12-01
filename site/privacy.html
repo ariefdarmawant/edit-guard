@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Edit Guard Privacy Policy</title>
+<meta name="description" content="What the Edit Guard Confluence app stores, why, and for how long.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a class="brand" href="privacy.html">Edit Guard</a>
+  <nav><a href="privacy.html" aria-current="page">Privacy</a><a href="terms.html">Terms</a></nav>
+</header>
+<main>
+<h1>Privacy policy</h1>
+<p class="updated">Last updated 1 December 2026</p>
+<p>Edit Guard is an Atlassian Forge app for Confluence, made by Arief (Pixel8Labs). This page says what it stores, why, and for how long.</p>
+
+<h2>Where data lives</h2>
+<p>Edit Guard runs on Atlassian's platform. It makes no calls outside Atlassian and sends nothing to us or to anyone else. Its records are kept in Forge storage, which Atlassian holds in the same location as your Confluence site. We cannot see your pages or Edit Guard's records.</p>
+
+<h2>What Edit Guard stores</h2>
+<ul>
+  <li><strong>Flagged edits.</strong> For each edit it flags: the page and space ids, version numbers, the account id of the editor, counts of what was removed, the titles of removed sections and a short excerpt of removed text (up to 200 characters). The excerpt and titles are cleared when someone restores, keeps or dismisses the edit. Each record is deleted 90 days after the edit.</li>
+  <li><strong>Agent proposals.</strong> When an AI agent's destructive change is held for a person to approve: the page id, the account id of the person who ran the agent, the agent's stated reason, the proposed page body, a short preview of its text (up to 1,500 characters), and what it would remove. The body is deleted after 7 days. The removed text and preview are cleared when the proposal is approved, declined or closed. Each record is deleted 14 days after it was made.</li>
+  <li><strong>Actions and settings.</strong> Who restored, kept, dismissed, approved or declined, and when (account id and time). Space and site settings, with the account id of the person who last changed them.</li>
+</ul>
+<p>Account ids are Atlassian's opaque user ids. Edit Guard does not store names, email addresses or profile data. Page text it shows is read from Confluence with the viewer's own permissions.</p>
+
+<h2>What Edit Guard writes to your site</h2>
+<p>Page versions (restores and approved changes) and page comments that mention the editor. These are ordinary Confluence content: they stay after an uninstall until someone deletes them.</p>
+
+<h2>Uninstall</h2>
+<p>Edit Guard's records are removed under Atlassian's rules for Forge apps: soft deleted on uninstall and then deleted after Atlassian's retention period. See Atlassian's Forge documentation for the current terms.</p>
+
+<h2>Contact</h2>
+<p>Questions or requests: <a href="mailto:tinkers@pixel8labs.com">tinkers@pixel8labs.com</a></p>
+</main>
+<footer>Edit Guard is open source under the MIT license.</footer>
+</div>
+</body>
+</html>
