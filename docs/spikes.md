@@ -462,6 +462,9 @@ Minor version 6.9.0, manifest unchanged, so no scope change and no install upgra
 - **S2 One big section flags at Normal.** `SECTION_LOSS.normal` adds 1 heading lost with 35% of the text, so one section holding 44% of the page flags at both levels. One of the six runbook sections (about 15%) still passes on Normal and flags on Strict; 34% with one heading passes on Normal.
 - Settings copy (src/ui/copy.ts `SENSITIVITY_OPTIONS`, `SENSITIVITY_HELP`, now used by the settings form), README, install guide and devpost updated. Same-size rewrites still pass.
 
+**Fix round 1, 6.10.0 (development, 2026-12-01).** Manifest unchanged, no scope change. Unit-tested; not checked live.
+- **Renaming headings loses nothing.** Lost headings = min(the drop in the number of headings with text, the titles gone by the whole-block match above). Three headings renamed, text otherwise unchanged, now pass at both levels (the first cut counted them as three lost). Demoted to bold: 0. A section deleted: 1. Two sections deleted and one heading renamed: 2. "Removed sections" names gone titles in page order, no more of them than the lost headings, so in the mixed case it may name a renamed title rather than a deleted one when the renamed one comes first.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
