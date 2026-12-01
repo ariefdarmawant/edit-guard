@@ -5,7 +5,11 @@ import { CAP_NOTE } from './cap';
 
 /* Pure: the page comment Edit Guard posts so the editor hears about it. No @forge/api import. */
 
-export type CommentKind = 'restored' | 'flagged';
+/**
+ * `restored`: Edit Guard put the page back. `flagged`: a person must look. `left`: a wipe Edit Guard did
+ * not put back because the space's automatic restore is off (see commentKind).
+ */
+export type CommentKind = 'restored' | 'flagged' | 'left';
 
 type Told = Pick<Incident, 'report' | 'restoreCapped'>;
 
@@ -31,8 +35,17 @@ export const sharesCapComment = (i: Told): boolean => i.restoreCapped === true &
  */
 export function shouldComment(setting: CommentsSetting, kind: CommentKind, i?: Told): boolean {
   if (setting === 'off') return false;
-  if (i && mustTell(i)) return true;
+  if (kind === 'left' || (i && mustTell(i))) return true;
   return setting === 'all' || kind === 'restored';
+}
+
+/**
+ * The comment a flagged incident gets: `left` for a wipe Edit Guard did not put back because automatic
+ * restore is off in the space, so the editor always hears that the page stays emptied. A wipe left at the
+ * restore cap keeps its own wording (and its shared cap comment); any other kind is unchanged.
+ */
+export function commentKind(kind: CommentKind, i: Told, autoRestore: boolean): CommentKind {
+  return kind === 'flagged' && i.report.level === 'wipe' && !autoRestore && !i.restoreCapped ? 'left' : kind;
 }
 
 const escapeXml = (s: string): string =>
@@ -63,6 +76,11 @@ export function commentBody(kind: CommentKind, i: Incident): string {
     text =
       `${putBack(i)} Edit ${i.version}${by} removed ${lost}. ` +
       'If that was on purpose, open Edit Guard on this page and choose Keep the edit instead.';
+  } else if (kind === 'left') {
+    text =
+      `Edit ${i.version}${by} emptied this page or removed most of it (${lost}). ` +
+      'Edit Guard did not put it back because automatic restore is off in this space. ' +
+      'To put the page back, open Edit Guard on this page and choose Restore.';
   } else {
     const what = i.report.stub
       ? `replaced the page with a short note, removing ${lost}`

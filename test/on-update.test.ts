@@ -100,6 +100,10 @@ let error: ReturnType<typeof vi.spyOn>;
  * A new install is flag only (D2). Most tests here are about restoring, so they run on a site whose admin
  * turned auto-restore on in the site default; a space's own settings still win.
  */
+/** The comment on a wipe Edit Guard left in place because automatic restore is off (F2). */
+const LEFT_COMMENT =
+  /^<p>Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> emptied this page or removed most of it \(.+\)\. Edit Guard did not put it back because automatic restore is off in this space\. To put the page back, open Edit Guard on this page and choose Restore\.<\/p>$/;
+
 const AUTO_RESTORE_SITE = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' } as const;
 
 beforeEach(async () => {
@@ -189,12 +193,13 @@ describe('onPageUpdate', () => {
     expect(await store.claimRestore(`${PAGE}:2`)).toBe(false);
   });
 
-  it('a new install, with nothing saved anywhere, flags a wipe and restores nothing (D2)', async () => {
+  it('a new install, with nothing saved anywhere, flags a wipe, restores nothing and says so in one comment (D2, F2)', async () => {
     store = createMemoryStore();
     const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
     await onPageUpdate(event(2), deps(client));
     expect(client.restoreVersion).not.toHaveBeenCalled();
-    expect(client.createFooterComment).not.toHaveBeenCalled();
+    expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+    expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(LEFT_COMMENT);
     const [i] = await incidents();
     expect(i).toMatchObject({ status: 'open' });
     expect(i.report.level).toBe('wipe');
@@ -379,11 +384,12 @@ describe('onPageUpdate', () => {
       expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'flag', action: 'flagged', notify: 'posted' }]);
     });
 
-    it('comments on a wipe left open because auto-restore is off', async () => {
+    it('comments on a wipe left open because auto-restore is off, saying why (F2)', async () => {
       await store.setSettings(String(SPACE), { autoRestore: false, sensitivity: 'normal', comments: 'all' });
       const { client } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       await onPageUpdate(event(2), deps(client));
-      expect(comments(client)[0].storage).toMatch(/^<p>Edit Guard flagged edit 2/);
+      expect(comments(client)).toHaveLength(1);
+      expect(comments(client)[0].storage).toMatch(LEFT_COMMENT);
     });
 
     it('comments the flag text when the page changed before the auto-restore', async () => {
@@ -483,11 +489,53 @@ describe('onPageUpdate', () => {
       expect(await store.claimNotification(`${PAGE}:2`)).toBe(true); // no claim taken either
     });
 
-    it('with auto-restores does not comment on a wipe left open because auto-restore is off', async () => {
+    it('with auto-restores comments once on a wipe left open because auto-restore is off (F2)', async () => {
       await set('auto-restores', false);
       const client = wipeClient();
       await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      const [pageId, body, as] = client.createFooterComment.mock.calls[0];
+      expect([pageId, as]).toEqual([PAGE, 'app']);
+      expect(String(body)).toMatch(LEFT_COMMENT);
+      expect(String(body)).toContain('<ri:user ri:account-id="acct-editor" />');
+      const [i] = await incidents();
+      expect(String(body)).not.toContain(i.report.excerpt.slice(0, 20));
+      expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'flagged', notify: 'posted' }]);
+    });
+
+    it('with off does not comment on a wipe left open because auto-restore is off (F2)', async () => {
+      await set('off', false);
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
       expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('with auto-restores still does not comment on a flag-level edit when auto-restore is off (F2)', async () => {
+      await set('auto-restores', false);
+      const client = halfDeletedClient();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('posts the left-in-place comment once when the event is delivered again (F2)', async () => {
+      await set('auto-restores', false);
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate({ ...event(2), eventType: 'avi:confluence:snapshotted:page' }, deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+    });
+
+    it('a duplicate that finds the wipe recorded but not yet told posts the left-in-place comment (F2)', async () => {
+      await set('auto-restores', false);
+      const client = wipeClient();
+      const failing = vi.spyOn(store, 'claimNotification').mockRejectedValueOnce(new Error('kvs down'));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).not.toHaveBeenCalled();
+      failing.mockRestore();
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(LEFT_COMMENT);
     });
 
     it('with auto-restores does not comment when the page changed before the auto-restore', async () => {

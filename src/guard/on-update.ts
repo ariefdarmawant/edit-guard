@@ -11,7 +11,7 @@ import {
 } from '../store/incidents';
 import { CAP_COMMENT_TTL_SECONDS, CAP_NOTE, capClaimId, restoreCapReached } from './cap';
 import { isOwnWrite } from './markers';
-import { commentBody, sharesCapComment, shouldComment, type CommentKind } from './notify';
+import { commentBody, commentKind, sharesCapComment, shouldComment, type CommentKind } from './notify';
 import { APPROVE_PREFIX } from './proposals';
 import { RESTORE_PREFIX, restoreIncident, type RestoreOutcome } from './restore';
 import { isTransient, realSleep, retrier, type Retry, type Sleep } from './retry';
@@ -177,19 +177,21 @@ function commentFor(o: RestoreOutcome): CommentKind | undefined {
 
 /**
  * Posts the page comment that mentions the editor, if the space's comments setting allows this kind
- * (shouldComment), at most once per incident (a KVS claim taken before
+ * (shouldComment; a wipe flagged because automatic restore is off gets the `left` comment, commentKind),
+ * at most once per incident (a KVS claim taken before
  * posting, so a redelivered or duplicate event never posts twice), and at most once per page per hour for
  * wipes flagged at the restore cap. As the app. Keeps the comment's id and body, so a person's decision can
  * be added to it later (src/ui/resolvers.ts). Never throws: a failed comment must not fail or undo the
  * restore, so it only shows in the log line.
  */
 export async function notifyEditor(
-  kind: CommentKind,
+  asked: CommentKind,
   incident: Incident,
   settings: SpaceSettings,
   { client, store }: { client: Pick<typeof confluence, 'createFooterComment'>; store: IncidentStore },
   retry: Retry,
 ): Promise<Pick<Line, 'notify' | 'notifyStatus'>> {
+  const kind = commentKind(asked, incident, settings.autoRestore);
   if (!shouldComment(settings.comments, kind, incident)) return {};
   try {
     if (!(await retry(() => store.claimNotification(incident.id)))) return { notify: 'duplicate' };

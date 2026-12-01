@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   commentBody,
+  commentKind,
   followUpLine,
   proposalCommentBody,
   proposalFollowUpLine,
@@ -188,5 +189,42 @@ describe('proposal comments (P3)', () => {
     expect(proposalFollowUpLine({ kind: 'approved', by: 'acct-person', version: 7 })).toBe(`<p>Update: approved by ${by}, now version 7.</p>`);
     expect(proposalFollowUpLine({ kind: 'declined', by: 'acct-person' })).toBe(`<p>Update: declined by ${by}.</p>`);
     expect(proposalFollowUpLine({ kind: 'stale' })).toBe('<p>Update: could not be applied because the page changed.</p>');
+  });
+});
+
+describe('round 3: a wipe left in place because automatic restore is off (F2)', () => {
+  const left = incident({ status: 'open' });
+
+  it('says the page was emptied or mostly removed, why it was not put back, and how to restore it', () => {
+    expect(commentBody('left', left)).toBe(
+      `<p>Edit 12 by ${mention} emptied this page or removed most of it (92% of text, 2 tables, 1 heading). ` +
+        'Edit Guard did not put it back because automatic restore is off in this space. ' +
+        'To put the page back, open Edit Guard on this page and choose Restore.</p>',
+    );
+  });
+
+  it('names no editor when unknown, never quotes page text, and uses plain words', () => {
+    expect(commentBody('left', incident({ editorId: '' }))).toMatch(/^<p>Edit 12 emptied this page /);
+    const body = commentBody('left', left);
+    expect(body).not.toMatch(/SECRET|Escalation/);
+    expect(body).not.toMatch(/[—!]/);
+  });
+
+  it('is always commented on, unless comments are off', () => {
+    expect(shouldComment('auto-restores', 'left', left)).toBe(true);
+    expect(shouldComment('all', 'left', left)).toBe(true);
+    expect(shouldComment('off', 'left', left)).toBe(false);
+  });
+
+  it('commentKind: a wipe flagged because auto-restore is off is left; a capped one, a flag or a restore is not', () => {
+    expect(commentKind('flagged', left, false)).toBe('left');
+    expect(commentKind('flagged', left, true)).toBe('flagged');
+    expect(commentKind('flagged', incident({ status: 'open', restoreCapped: true }), false)).toBe('flagged');
+    expect(commentKind('flagged', incident({ status: 'open', report: { ...left.report, level: 'flag' } }), false)).toBe('flagged');
+    expect(commentKind('restored', left, true)).toBe('restored');
+  });
+
+  it('does not share the per-page cap comment', () => {
+    expect(sharesCapComment(left)).toBe(false);
   });
 });
