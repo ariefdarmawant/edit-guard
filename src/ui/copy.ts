@@ -184,5 +184,5 @@ export const SENSITIVITY_HELP =
   'At both levels, an edit is flagged too when it removes every table, or every image of a page that had 2 or ' +
   'more, or a code block with content. A table counts as removed only when the page has fewer tables and its ' +
   'words are gone, so editing a table that stays, or turning one into a list, is not flagged. A heading counts ' +
-  'as removed only when its text is gone, so turning one into bold text is not flagged. Replacing text with the ' +
-  'same amount of other text is not flagged at either level.';
+  'as removed only when its text is gone and the page has fewer headings, so turning one into bold text or ' +
+  'renaming it is not flagged. Replacing text with the same amount of other text is not flagged at either level.';

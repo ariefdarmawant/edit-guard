@@ -988,11 +988,34 @@ describe('round 4: a heading is lost only when its text is gone (S1), one big se
       expect(report.level).toBe('ignore');
     });
 
-    it.each(both)('flags three headings renamed, text otherwise unchanged, as 3 lost headings (%s)', (s) => {
+    it.each(both)('ignores three headings renamed, text otherwise unchanged: the heading count did not drop (%s)', (s) => {
       const report = scoreEdit(runbook, replaceHeadings(runbook, three, (t) => `<h2>${t} steps</h2>`), s);
-      expect(report.lost.headings).toBe(3);
-      expect(report.removedHeadings).toEqual(three);
-      expect(report.level).toBe('flag');
+      expect(report.lost.headings).toBe(0);
+      expect(report.removedHeadings).toEqual([]);
+      expect(report.level).toBe('ignore');
+    });
+
+    it('counts 2 sections deleted and 1 heading renamed as 2 lost, and names 2 gone titles in page order', () => {
+      const sections = runbook.split(/(?=<h2>)/);
+      const after = sections
+        .filter((x) => !x.startsWith('<h2>Detection</h2>') && !x.startsWith('<h2>Triage</h2>'))
+        .join('')
+        .replace('<h2>Mitigation</h2>', '<h2>Mitigation steps</h2>');
+      for (const s of both) {
+        const report = scoreEdit(runbook, after, s);
+        expect(report.lost.headings).toBe(2);
+        expect(report.removedHeadings).toEqual(['Detection', 'Triage']);
+        expect(report.level).toBe('flag');
+      }
+    });
+
+    it('names at most as many gone titles as headings were lost, in page order', () => {
+      // One heading renamed, one deleted: two titles gone, one heading fewer.
+      const before = '<h2>Alpha</h2><h2>Beta</h2><h2>Gamma</h2>' + body;
+      const after = '<h2>Alpha 2</h2><h2>Gamma</h2>' + body;
+      const report = scoreEdit(before, after, 'normal');
+      expect(report.lost.headings).toBe(1);
+      expect(report.removedHeadings).toEqual(['Alpha']);
     });
 
     it('keeps a heading moved to another level, or demoted with another case and spacing', () => {

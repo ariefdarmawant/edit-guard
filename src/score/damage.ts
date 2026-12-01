@@ -9,15 +9,16 @@ export type DamageReport = {
   /**
    * Per-element decreases only; additions never show up here. `tables` counts only missing tables whose
    * words are mostly gone, or that had none (tableLoss), so a table turned into a list is not in it.
-   * `headings` counts only headings whose text is gone (lostHeadings), so a heading turned into bold text
-   * is not in it.
+   * `headings` is the drop in the number of headings with text, capped by how many of their titles are gone
+   * (goneHeadingTitles): a heading turned into bold text or renamed is not in it.
    */
   lost: Omit<StorageStats, 'textChars'>;
   /** Up to 200 chars of the largest block that was present before and is missing after. */
   excerpt: string;
   /**
-   * Titles of the lost headings (lostHeadings), in document order: at most 5, each cut to 80 chars. Page
-   * content, like the excerpt. Absent on incidents recorded before it existed.
+   * Titles that are gone (goneHeadingTitles), in document order, no more of them than `lost.headings`: at
+   * most 5, each cut to 80 chars. Page content, like the excerpt. Absent on incidents recorded before it
+   * existed.
    */
   removedHeadings?: string[];
   /**
@@ -104,15 +105,16 @@ function removed(before: string[], after: string[]): string[] {
 }
 
 /**
- * The before-version's headings whose text is gone, in document order. A heading is kept while its text is
+ * The before-version's heading titles that are gone, in document order. A heading is kept while its text is
  * still on the page as a heading, at any level, or as a visible block of its own (turned into bold text,
  * say), matched without regard to case; text inside ac:adf-attribute or ac:placeholder does not count, and
  * neither does the text inside a longer block. Counted by occurrence: of the headings with one text, as
- * many are lost as there are both fewer headings and fewer blocks with that text, so a paragraph that was
+ * many are gone as there are both fewer headings and fewer blocks with that text, so a paragraph that was
  * already there cannot stand in for a deleted heading. The last occurrences are the ones named. Headings
- * with no text hold nothing to lose and never count. Linear: one tally per side.
+ * with no text hold nothing to lose and never count. A gone title alone is not a lost heading: a heading
+ * renamed is still there (see scoreEdit). Linear: one tally per side.
  */
-function lostHeadings(a: StorageAnalysis, b: StorageAnalysis): string[] {
+function goneHeadingTitles(a: StorageAnalysis, b: StorageAnalysis): string[] {
   const tally = (into: Map<string, number>, texts: string[]): Map<string, number> => {
     for (const t of texts) {
       const k = t.toLowerCase();
@@ -302,12 +304,15 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // page, and a restore is cheap and undoable.
   const textRemovedRatio = visibleBefore === 0 ? 0 : decrease(visibleBefore, visibleAfter) / visibleBefore;
   const lostTables = tableLoss(a, b);
-  const goneHeadings = lostHeadings(a, b);
+  // A heading is lost when the page has fewer headings and its title is gone: one turned into bold text
+  // keeps its title, and one renamed keeps the count, so neither is a loss.
+  const goneTitles = goneHeadingTitles(a, b);
+  const lostHeadings = Math.min(decrease(a.headings.length, b.headings.length), goneTitles.length);
   const lost = {
     images: decrease(a.stats.images, b.stats.images),
     tables: lostTables,
     macros: decrease(a.stats.macros, b.stats.macros),
-    headings: goneHeadings.length,
+    headings: lostHeadings,
     links: decrease(a.stats.links, b.stats.links),
   };
   const structuralLost = Math.floor(
@@ -371,7 +376,9 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     textRemovedRatio,
     lost,
     excerpt: largestRemovedBlock(a.blocks, b.blocks),
-    removedHeadings: goneHeadings.slice(0, REMOVED_HEADINGS_MAX).map((h) => h.slice(0, HEADING_MAX)),
+    removedHeadings: goneTitles
+      .slice(0, Math.min(lostHeadings, REMOVED_HEADINGS_MAX))
+      .map((h) => h.slice(0, HEADING_MAX)),
     ...(stub ? { stub: true as const } : {}),
     ...(elsewhere ? { elsewhere: true as const } : {}),
   };

@@ -251,7 +251,7 @@ describe('round 4 sensitivity copy (S1, S2)', () => {
   it('says a heading that keeps its text is not removed, and that same-size rewrites pass', () => {
     expect(SENSITIVITY_HELP).toMatch(/every table, or every image of a page that had 2 or more, or a code block/);
     expect(SENSITIVITY_HELP).toMatch(/turning one into a list, is not flagged/);
-    expect(SENSITIVITY_HELP).toMatch(/A heading counts as removed only when its text is gone, so turning one into bold text is not flagged\./);
+    expect(SENSITIVITY_HELP).toMatch(/A heading counts as removed only when its text is gone and the page has fewer headings, so turning one into bold text or renaming it is not flagged\./);
     expect(SENSITIVITY_HELP).toMatch(/Replacing text with the same amount of other text is not flagged at either level\./);
     expect(SENSITIVITY_HELP).not.toMatch(/[\u2014!]/);
   });
