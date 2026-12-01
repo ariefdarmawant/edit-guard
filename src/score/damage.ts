@@ -9,15 +9,15 @@ export type DamageReport = {
   /**
    * Per-element decreases only; additions never show up here. `tables` counts only missing tables whose
    * words are mostly gone, or that had none (tableLoss), so a table turned into a list is not in it.
-   * `headings` is the drop in the number of headings with text, capped by how many of their titles are gone
-   * (goneHeadingTitles): a heading turned into bold text or renamed is not in it.
+   * `headings` counts headings that are gone, title or section body, and at most the drop in their number
+   * (headingLoss): a heading renamed, or turned into bold text over its intact section, is not in it.
    */
   lost: Omit<StorageStats, 'textChars'>;
   /** Up to 200 chars of the largest block that was present before and is missing after. */
   excerpt: string;
   /**
-   * Titles that are gone (goneHeadingTitles), in document order, no more of them than `lost.headings`: at
-   * most 5, each cut to 80 chars. Page content, like the excerpt. Absent on incidents recorded before it
+   * Titles of the lost headings (headingLoss), in document order, those whose section body is gone first:
+   * at most 5, each cut to 80 chars. Page content, like the excerpt. Absent on incidents recorded before it
    * existed.
    */
   removedHeadings?: string[];
@@ -64,8 +64,10 @@ const TABLE_LOST_TEXT_RATIO = 0.5;
 /** Losing every image flags only from this many: dropping a page's one screenshot is a routine edit. */
 const LOST_ALL_IMAGES_MIN = 2;
 /**
- * Whole sections deleted: at least `headings` headings gone with at least `textRatio` of the text. Two
- * sections with a quarter of the text is a real loss at both levels; strict also catches one 15% section.
+ * Whole sections deleted: at least `headings` lost headings (headingLoss: the heading gone with its title,
+ * or its title left as text over a deleted body; a rename or a demotion over an intact body is no loss)
+ * with at least `textRatio` of the text. Two sections with a quarter of the text is a real loss at both
+ * levels; one with 35% at normal; strict also catches one 15% section.
  */
 const SECTION_LOSS: Record<Sensitivity, ReadonlyArray<{ headings: number; textRatio: number }>> = {
   normal: [
@@ -104,55 +106,115 @@ function removed(before: string[], after: string[]): string[] {
   return out;
 }
 
+/** A section's body is gone when this share of its words (in characters) is missing from the after-version. */
+const SECTION_BODY_LOST_RATIO = 0.5;
+
+/** A heading title for matching: lower case, without leading or trailing punctuation, as words() does. */
+function titleKey(title: string): string {
+  const lower = title.toLowerCase();
+  const key = lower.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  return key === '' ? lower : key;
+}
+
+function tallyWords(blocks: string[][]): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const block of blocks) for (const w of block) out.set(w, (out.get(w) ?? 0) + 1);
+  return out;
+}
+
 /**
- * The before-version's heading titles that are gone, in document order. A heading is kept while its text is
- * still on the page as a heading, at any level, or as a visible block of its own (turned into bold text,
- * say), matched without regard to case; text inside ac:adf-attribute or ac:placeholder does not count, and
- * neither does the text inside a longer block. Counted by occurrence: of the headings with one text, as
- * many are gone as there are both fewer headings and fewer blocks with that text, so a paragraph that was
- * already there cannot stand in for a deleted heading. The last occurrences are the ones named. Headings
- * with no text hold nothing to lose and never count. A gone title alone is not a lost heading: a heading
- * renamed is still there (see scoreEdit). Linear: one tally per side.
+ * For each heading of the before-version: whether its section's own body (to the next heading) is gone,
+ * that is at least SECTION_BODY_LOST_RATIO of its words, in characters, are missing from the after-version.
+ * The words a whole page is missing are shared out over every place the word was, so a common word kept
+ * elsewhere does not make a deleted body look kept, nor a kept body look deleted, whatever the order. A
+ * section with no words of its own (a heading followed by subheadings) is never gone this way. Linear.
  */
-function goneHeadingTitles(a: StorageAnalysis, b: StorageAnalysis): string[] {
+function sectionBodiesGone(a: StorageAnalysis, b: StorageAnalysis): boolean[] {
+  const beforeWords = a.blocks.map(words);
+  const before = tallyWords(beforeWords);
+  const after = tallyWords(b.blocks.map(words));
+  return a.headingBodies.map(([start, end]) => {
+    let all = 0;
+    let gone = 0;
+    for (let i = start; i < end; i++) {
+      for (const w of beforeWords[i]) {
+        const n = before.get(w) ?? 1;
+        all += w.length;
+        gone += (w.length * decrease(n, after.get(w) ?? 0)) / n;
+      }
+    }
+    return all > 0 && gone >= all * SECTION_BODY_LOST_RATIO;
+  });
+}
+
+/**
+ * Headings lost by the edit, and the titles to name. A heading is gone when its title is gone, or when it
+ * is no longer a heading (its title kept as text, bold say) and its section's own body is gone
+ * (sectionBodiesGone). A title is kept while it is on the page as a heading at any level or as a visible
+ * block of its own, matched by titleKey; text inside ac:adf-attribute or ac:placeholder does not count,
+ * and neither does the text inside a longer block. Counted by occurrence: of the headings with one title,
+ * as many titles are gone as there are both fewer headings and fewer blocks with that title, so a
+ * paragraph that was already there cannot stand in for a deleted heading. Of several headings with one
+ * title, the gone titles are matched to the sections whose bodies are gone first (a deleted section loses
+ * both) and the headings still there to the sections that are intact first. Lost headings are the drop in
+ * the number of headings, at most the gone ones: a heading renamed keeps the count, one turned into bold
+ * text over its intact section keeps its title, and neither is lost. The names are gone titles, those
+ * whose section body is gone first, then the rest, no more than the lost headings, in page order. Headings
+ * with no text hold nothing to lose and never count. Linear: one tally per side.
+ */
+function headingLoss(a: StorageAnalysis, b: StorageAnalysis): { lost: number; names: string[] } {
+  const drop = decrease(a.headings.length, b.headings.length);
+  if (drop === 0) return { lost: 0, names: [] };
   const tally = (into: Map<string, number>, texts: string[]): Map<string, number> => {
     for (const t of texts) {
-      const k = t.toLowerCase();
+      const k = titleKey(t);
       into.set(k, (into.get(k) ?? 0) + 1);
     }
     return into;
   };
-  const headingsBefore = tally(new Map(), a.headings);
   const headingsAfter = tally(new Map(), b.headings);
   const shownBefore = tally(tally(new Map(), a.headings), a.bodyBlocks);
   const shownAfter = tally(tally(new Map(), b.headings), b.bodyBlocks);
-  const lostOf = new Map<string, number>();
-  for (const [k, n] of headingsBefore) {
-    const lost = Math.min(
-      decrease(n, headingsAfter.get(k) ?? 0),
-      decrease(shownBefore.get(k) ?? 0, shownAfter.get(k) ?? 0),
-    );
-    if (lost > 0) lostOf.set(k, lost);
+  // Only worked out when it decides something: a whole page deleted needs no word counts.
+  let bodies: boolean[] | undefined;
+  const bodyGone = (i: number): boolean => (bodies ??= sectionBodiesGone(a, b))[i];
+
+  const byTitle = new Map<string, number[]>();
+  a.headings.forEach((h, i) => {
+    const k = titleKey(h);
+    const list = byTitle.get(k);
+    if (list) list.push(i);
+    else byTitle.set(k, [i]);
+  });
+  const gone: number[] = [];
+  for (const [k, places] of byTitle) {
+    const asHeading = Math.min(places.length, headingsAfter.get(k) ?? 0);
+    const titleGone = Math.min(places.length - asHeading, decrease(shownBefore.get(k) ?? 0, shownAfter.get(k) ?? 0));
+    if (titleGone === places.length) {
+      gone.push(...places);
+      continue;
+    }
+    if (asHeading + titleGone === places.length && titleGone === 0) continue;
+    // Sections whose body is gone first, then the intact ones.
+    const ordered = [...places.filter((i) => bodyGone(i)), ...places.filter((i) => !bodyGone(i))];
+    // Gone titles take the front; headings still there take the back; the rest are kept as text.
+    for (const i of ordered.slice(0, titleGone)) gone.push(i);
+    for (const i of ordered.slice(titleGone, ordered.length - asHeading)) if (bodyGone(i)) gone.push(i);
   }
-  if (lostOf.size === 0) return [];
-  const seen = new Map<string, number>();
-  const out: string[] = [];
-  for (const h of a.headings) {
-    const k = h.toLowerCase();
-    const lost = lostOf.get(k);
-    if (!lost) continue;
-    const nth = (seen.get(k) ?? 0) + 1;
-    seen.set(k, nth);
-    if (nth > (headingsBefore.get(k) ?? 0) - lost) out.push(h);
-  }
-  return out;
+  const lost = Math.min(drop, gone.length);
+  gone.sort((x, y) => x - y);
+  const named =
+    gone.length === lost
+      ? gone
+      : [...gone.filter((i) => bodyGone(i)), ...gone.filter((i) => !bodyGone(i))].slice(0, lost).sort((x, y) => x - y);
+  return { lost, names: named.map((i) => a.headings[i]) };
 }
 
 /** Words of a block for matching: lower case, without leading or trailing punctuation. */
 function words(block: string): string[] {
   const out: string[] = [];
-  for (const raw of block.split(' ')) {
-    const w = raw.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+  for (const raw of block.toLowerCase().split(' ')) {
+    const w = raw.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
     if (w !== '') out.push(w);
   }
   return out;
@@ -304,15 +366,12 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // page, and a restore is cheap and undoable.
   const textRemovedRatio = visibleBefore === 0 ? 0 : decrease(visibleBefore, visibleAfter) / visibleBefore;
   const lostTables = tableLoss(a, b);
-  // A heading is lost when the page has fewer headings and its title is gone: one turned into bold text
-  // keeps its title, and one renamed keeps the count, so neither is a loss.
-  const goneTitles = goneHeadingTitles(a, b);
-  const lostHeadings = Math.min(decrease(a.headings.length, b.headings.length), goneTitles.length);
+  const headings = headingLoss(a, b);
   const lost = {
     images: decrease(a.stats.images, b.stats.images),
     tables: lostTables,
     macros: decrease(a.stats.macros, b.stats.macros),
-    headings: lostHeadings,
+    headings: headings.lost,
     links: decrease(a.stats.links, b.stats.links),
   };
   const structuralLost = Math.floor(
@@ -376,9 +435,7 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     textRemovedRatio,
     lost,
     excerpt: largestRemovedBlock(a.blocks, b.blocks),
-    removedHeadings: goneTitles
-      .slice(0, Math.min(lostHeadings, REMOVED_HEADINGS_MAX))
-      .map((h) => h.slice(0, HEADING_MAX)),
+    removedHeadings: headings.names.slice(0, REMOVED_HEADINGS_MAX).map((h) => h.slice(0, HEADING_MAX)),
     ...(stub ? { stub: true as const } : {}),
     ...(elsewhere ? { elsewhere: true as const } : {}),
   };

@@ -1009,13 +1009,14 @@ describe('round 4: a heading is lost only when its text is gone (S1), one big se
       }
     });
 
-    it('names at most as many gone titles as headings were lost, in page order', () => {
-      // One heading renamed, one deleted: two titles gone, one heading fewer.
-      const before = '<h2>Alpha</h2><h2>Beta</h2><h2>Gamma</h2>' + body;
-      const after = '<h2>Alpha 2</h2><h2>Gamma</h2>' + body;
+    it('names at most as many gone titles as headings were lost, those whose section body is gone first', () => {
+      // Alpha renamed, Beta deleted with its section: two titles gone, one heading fewer.
+      const before =
+        '<h2>Alpha</h2><p>Alpha explains the retry budget.</p><h2>Beta</h2><p>Beta lists the payment owners.</p><h2>Gamma</h2>' + body;
+      const after = '<h2>Alpha 2</h2><p>Alpha explains the retry budget.</p><h2>Gamma</h2>' + body;
       const report = scoreEdit(before, after, 'normal');
       expect(report.lost.headings).toBe(1);
-      expect(report.removedHeadings).toEqual(['Alpha']);
+      expect(report.removedHeadings).toEqual(['Beta']);
     });
 
     it('keeps a heading moved to another level, or demoted with another case and spacing', () => {
@@ -1082,6 +1083,72 @@ describe('round 4: a heading is lost only when its text is gone (S1), one big se
       expect(report.lost.headings).toBe(0);
       expect(report.level).toBe('ignore');
       expect(ms).toBeLessThan(1000);
+    });
+  });
+
+  describe('fix round 2: a section body deleted under a title kept as text', () => {
+    const sections = runbook.split(/(?=<h2>)/);
+    // The section's body deleted, its title left as a bold paragraph.
+    const hollow = (page: string, ...titles: string[]) =>
+      page
+        .split(/(?=<h2>)/)
+        .map((x) => {
+          const t = titles.find((title) => x.startsWith(`<h2>${title}</h2>`));
+          return t ? `<p><strong>${t}</strong></p>` : x;
+        })
+        .join('');
+
+    it('has the sections the cases assume', () => {
+      expect(sections.map((x) => /<h2>(.*?)<\/h2>/.exec(x)?.[1])).toEqual([
+        undefined, 'Detection', 'Triage', 'Mitigation', 'Customer communication', 'After the incident',
+      ]);
+    });
+
+    it('flags Detection and Triage bodies deleted, titles left as bold text, at normal (about 32%)', () => {
+      const report = scoreEdit(runbook, hollow(runbook, 'Detection', 'Triage'), 'normal');
+      expect(report.textRemovedRatio).toBeGreaterThan(0.25);
+      expect(report.lost.headings).toBe(2);
+      expect(report.removedHeadings).toEqual(['Detection', 'Triage']);
+      expect(report.level).toBe('flag');
+    });
+
+    it('flags the Triage body deleted, title left as bold text, at strict (about 15%)', () => {
+      const report = scoreEdit(runbook, hollow(runbook, 'Triage'), 'strict');
+      expect(report.lost.headings).toBe(1);
+      expect(report.removedHeadings).toEqual(['Triage']);
+      expect(report.level).toBe('flag');
+    });
+
+    it.each(both)('flags one 43%% section deleted, its title left as bold text (%s)', (s) => {
+      const page = `<h2>Keep</h2><p>${'k'.repeat(1000 - 8 - 426)}</p><h2>Gone</h2><p>${'g'.repeat(426)}</p>`;
+      const report = scoreEdit(page, page.replace(/<h2>Gone<\/h2><p>g+<\/p>/, '<p><strong>Gone</strong></p>'), s);
+      expect(report.textRemovedRatio).toBeGreaterThan(0.42);
+      expect(report.lost.headings).toBe(1);
+      expect(report.level).toBe('flag');
+    });
+
+    it.each(both)('ignores three headings demoted to bold text with a colon, bodies intact (%s)', (s) => {
+      const report = scoreEdit(runbook, replaceHeadings(runbook, three, (t) => `<p><strong>${t}:</strong></p>`), s);
+      expect(report.textRemovedRatio).toBe(0);
+      expect(report.lost.headings).toBe(0);
+      expect(report.removedHeadings).toEqual([]);
+      expect(report.level).toBe('ignore');
+    });
+
+    it('does not count a heading still on the page as a heading, even with its body deleted', () => {
+      // Triage stays a heading with its body gone; Detection is demoted with its body kept.
+      const after = runbook
+        .replace(sections[2], '<h2>Triage</h2>')
+        .replace('<h2>Detection</h2>', '<p><strong>Detection</strong></p>');
+      expect(scoreEdit(runbook, after, 'normal').lost.headings).toBe(0);
+    });
+
+    it('takes a deleted section, not a demoted one, as the lost one of two headings with the same title', () => {
+      const before = '<h2>Notes</h2><p>Rotate the signing keys monthly.</p><h2>Notes</h2><p>Archive the old ledgers.</p>' + body;
+      const after = '<p><strong>Notes</strong></p><p>Archive the old ledgers.</p>' + body;
+      const report = scoreEdit(before, after, 'normal');
+      expect(report.lost.headings).toBe(1);
+      expect(report.removedHeadings).toEqual(['Notes']);
     });
   });
 

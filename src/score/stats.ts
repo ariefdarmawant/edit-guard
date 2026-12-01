@@ -17,6 +17,11 @@ export type StorageAnalysis = {
   visibleBlocks: string[];
   /** Normalised text of each h1-h6 that has text, in document order. */
   headings: string[];
+  /**
+   * For each entry of `headings`: the range [start, end) in `blocks` of the section's own body, from the
+   * end of the heading to the next heading of any level (or the end of the page).
+   */
+  headingBodies: Array<[number, number]>;
   /** The visible blocks outside headings: text a reader sees as a paragraph, list item, cell or code body. */
   bodyBlocks: string[];
   /**
@@ -160,6 +165,13 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   const visibleBlocks: string[] = [];
   const headings: string[] = [];
   const bodyBlocks: string[] = [];
+  const headingBodies: Array<[number, number]> = [];
+  // Index in `headingBodies` of the body still being read, or -1.
+  let openBody = -1;
+  const endBody = (): void => {
+    if (openBody !== -1) headingBodies[openBody][1] = blocks.length;
+    openBody = -1;
+  };
   const tableBlocks: number[][] = [];
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
@@ -298,7 +310,11 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
       if (name === 'table') openTables.pop();
       if (isHeading(name) && headingStart !== -1) {
         const title = blocks.slice(headingStart).join(' ');
-        if (title !== '') headings.push(title);
+        if (title !== '') {
+          headings.push(title);
+          headingBodies.push([blocks.length, blocks.length]);
+          openBody = headingBodies.length - 1;
+        }
         headingStart = -1;
       }
       continue;
@@ -378,6 +394,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
       default:
         if (isHeading(name)) {
           stats.headings++;
+          endBody();
           if (!selfClosing) headingStart = blocks.length;
         } else if (linkTargetPending && OUTBOUND_TARGETS.has(name)) {
           // A ri:url is an href by another name: mailto:, tel: and anchors lead nowhere else.
@@ -387,9 +404,10 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     }
   }
   flush();
+  endBody();
   // Tables and macros never closed end with the input.
   for (let o = open.pop(); o; o = open.pop()) finish(o);
-  return { analysis: { stats, blocks, visibleBlocks, headings, bodyBlocks, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
+  return { analysis: { stats, blocks, visibleBlocks, headings, headingBodies, bodyBlocks, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;
