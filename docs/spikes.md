@@ -454,6 +454,14 @@ Minor version 6.7.0, manifest unchanged, so no scope change and no install upgra
 - The page comments help text on the space and site settings names the wipe left in place (automatic restore off, the restore limit reached, or the page edited again first).
 - Install guide "What Edit Guard keeps" and the devpost privacy paragraph name the pending proposal's body and preview.
 
+## Round 4 (S1, S2), 6.9.0 (development, 2026-12-01)
+
+Minor version 6.9.0, manifest unchanged, so no scope change and no install upgrade or approval. Unit-tested (test/score.test.ts "round 4", test/copy.test.ts "round 4 sensitivity copy"); not checked live. Both fixes come from the judge's own cases against `scoreEdit`.
+
+- **S1 A heading is lost only when its text is gone** (src/score/damage.ts `lostHeadings`). A heading is kept while its text is still on the page as a heading at any level, or as a visible block of its own (bold text, say), matched without regard to case; whitespace is already collapsed. Text inside `ac:adf-attribute` or `ac:placeholder`, or inside a longer block, does not keep it. Counted by occurrence: two "Notes" headings before and one "Notes" after is one lost, and a "Notes" paragraph that was already there does not stand in for a deleted "Notes" heading. Headings with no text are never counted (before, deleting three empty headings counted as three losses). The same list feeds `lost.headings`, the structural losses, the section rule and the removed section titles. Three h2 headings turned into bold paragraphs now pass at both levels; three renamed headings count as three lost (before, the count did not drop, so a rename counted as none). Linear: a tally per side; a 4.5 MB page with every heading demoted scores well under a second.
+- **S2 One big section flags at Normal.** `SECTION_LOSS.normal` adds 1 heading lost with 35% of the text, so one section holding 44% of the page flags at both levels. One of the six runbook sections (about 15%) still passes on Normal and flags on Strict; 34% with one heading passes on Normal.
+- Settings copy (src/ui/copy.ts `SENSITIVITY_OPTIONS`, `SENSITIVITY_HELP`, now used by the settings form), README, install guide and devpost updated. Same-size rewrites still pass.
+
 ## Product limits (for the install guide)
 
 - **Deleting, trashing or moving a page is not seen.** The trigger subscribes to `updated:page` and `snapshotted:page` only (manifest.yml). Adding a restriction that leaves Edit Guard out ends the protection silently (see the next point).
