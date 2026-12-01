@@ -93,7 +93,7 @@ Atlassian Forge, Forge UI Kit, Forge storage (KVS), Forge product triggers, `rov
 ## Try it
 
 - Install link: `<INSTALL_LINK>`
-- Instructions and 3-minute scenario: `docs/install-guide.md` in the repository `<REPO_URL>`
+- Instructions and 3-minute scenario: `docs/install-guide.md` in the repository https://github.com/ariefdarmawant/edit-guard
 - Video: `<YOUTUBE_URL>`
 
 ## Testing instructions (for the field that asks for them)

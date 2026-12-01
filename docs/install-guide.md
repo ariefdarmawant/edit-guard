@@ -113,7 +113,7 @@ Rovo must be active on the organization. A site admin then opens https://admin.a
 
 ### Connect Claude Code
 
-1. Register the server: `claude mcp add --transport http edit-guard https://mcp.atlassian.com/forge/<APP_ID>` (add `--scope user` to use it in every project, not only the current folder).
+1. Register the server: `claude mcp add --transport http edit-guard https://mcp.atlassian.com/forge/a95af27b-5167-48a3-ad26-367b4a3f5107` (add `--scope user` to use it in every project, not only the current folder).
 2. Start `claude`, run `/mcp`, choose edit-guard and sign in. The browser asks "Claude Code is requesting access to Edit Guard". Pick your site and approve. `claude mcp get edit-guard` should now show Connected.
 3. Ask Claude Code to list its tools. You should see the seven tool names above. If it shows them with a suffix, use the names it shows. After an app update that adds tools, run `/mcp` again so the client picks up the new list.
 
@@ -173,14 +173,14 @@ Then, on another page, ask:
 - **What stays after an uninstall:** the page versions Edit Guard wrote (restores and Keep, with "Restored by Edit Guard" messages) and the page comments it posted. They are ordinary Confluence content and stay until someone deletes them (our assumption; not tested on an uninstall).
 - **What goes:** Edit Guard's own records (incidents and their excerpts, settings, the site default). Atlassian documents that on uninstall they are soft deleted, kept for the retention period in Atlassian's SOC 2 report, and can be relinked to a new install on request within 21 days. The documentation gives no number of days for the final delete. Every incident record also expires 90 days after its edit, installed or not.
 
-Support: `<SUPPORT_EMAIL>`
+Support: tinkers@pixel8labs.com
 
 ## For the maintainer
 
 These are not part of the judge path.
 
 1. Deploy to production: `npx forge deploy -e production`, then `npx forge install -e production -p Confluence -s <site>`. Since the round 2 site default (`read:confluence-user` scope), an existing install needs `npx forge install --upgrade` and the admin's approval of the new permission. Production tool names should lose the `_development` suffix; check this with `/mcp` on the production install and correct section 4 if the names differ.
-2. In the developer console, enable sharing for the app and copy the install link into `<INSTALL_LINK>`. Fill `<APP_ID>` from `app.id` in `manifest.yml` (the part after `app/`), `<REPO_URL>` and `<SUPPORT_EMAIL>`. The same values go in `README.md` and `docs/devpost.md`.
+2. In the developer console, enable sharing for the app and copy the install link into `<INSTALL_LINK>`. The same link goes in `README.md` and `docs/devpost.md`.
 3. Done 2026-11-30: owner step 5, an edit through Atlassian's MCP server (Claude Code, `updateConfluenceContent`, body replaced with an empty paragraph on 5.5.0). Edit Guard restored the page in 4.8 seconds and posted its comment; details in `docs/spikes.md`, "Atlassian MCP server check".
 4. `app.rovo` metadata becomes mandatory for `rovo:mcp` apps on 5 January 2027 [Atlassian manifest reference; unverified]. Forge CLI 16.0.0 rejected the key when we tried it. Re-check before submitting.
 5. The judge path uses the in-app button (section 2). To seed a whole space from the command line instead, `scripts/seed-demo.ts` creates the space "Edit Guard demo" and the same four pages with an API token for your own account (sent only to your site, never printed):
