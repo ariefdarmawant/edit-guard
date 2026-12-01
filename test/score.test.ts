@@ -970,3 +970,126 @@ describe('proposalPreview: what a proposed page would say (F1)', () => {
     expect(proposalPreview(page)).toEqual({ text: '', total: 0, embeds: 2 });
   });
 });
+
+describe('round 4: a heading is lost only when its text is gone (S1), one big section (S2)', () => {
+  const both = ['normal', 'strict'] as const;
+  const runbook = demo.pages.find((p) => p.title === 'Payments incident runbook')!.body;
+  const three = ['Detection', 'Triage', 'Mitigation'];
+  const replaceHeadings = (page: string, titles: string[], to: (t: string) => string) =>
+    titles.reduce((p, t) => p.replace(`<h2>${t}</h2>`, to(t)), page);
+  const body = '<p>' + 'Settlement runs nightly and pages on-call when it fails. '.repeat(6) + '</p>';
+
+  describe('S1', () => {
+    it.each(both)('ignores three h2 headings turned into bold paragraphs, text unchanged (%s)', (s) => {
+      const report = scoreEdit(runbook, replaceHeadings(runbook, three, (t) => `<p><strong>${t}</strong></p>`), s);
+      expect(report.textRemovedRatio).toBe(0);
+      expect(report.lost.headings).toBe(0);
+      expect(report.removedHeadings).toEqual([]);
+      expect(report.level).toBe('ignore');
+    });
+
+    it.each(both)('flags three headings renamed, text otherwise unchanged, as 3 lost headings (%s)', (s) => {
+      const report = scoreEdit(runbook, replaceHeadings(runbook, three, (t) => `<h2>${t} steps</h2>`), s);
+      expect(report.lost.headings).toBe(3);
+      expect(report.removedHeadings).toEqual(three);
+      expect(report.level).toBe('flag');
+    });
+
+    it('keeps a heading moved to another level, or demoted with another case and spacing', () => {
+      const before = '<h2>Rollback plan</h2><h2>Owners</h2><h2>Escalation path</h2>' + body;
+      const after = '<h3>Rollback plan</h3><p><strong>OWNERS</strong></p><p><em>escalation\n   path</em></p>' + body;
+      for (const s of both) {
+        const report = scoreEdit(before, after, s);
+        expect(report.lost.headings).toBe(0);
+        expect(report.level).toBe('ignore');
+      }
+    });
+
+    it('does not keep a heading whose text survives only inside a longer block', () => {
+      const before = '<h2>Owners</h2><h2>Escalation</h2><h2>Rollback</h2>' + body;
+      const after = '<p>Owners and escalation are on the rollback page.</p>' + body;
+      expect(scoreEdit(before, after, 'normal').lost.headings).toBe(3);
+    });
+
+    it('counts duplicate titles by occurrence: two "Notes" headings before, one "Notes" text after, is one lost', () => {
+      const before = '<h2>Notes</h2><p>a</p><h2>Notes</h2><p>b</p>' + body;
+      const after = '<p><strong>Notes</strong></p><p>a</p><p>b</p>' + body;
+      const report = scoreEdit(before, after, 'normal');
+      expect(report.lost.headings).toBe(1);
+      expect(report.removedHeadings).toEqual(['Notes']);
+    });
+
+    it('does not let a paragraph that was already there stand in for a deleted heading', () => {
+      const before = '<h2>Notes</h2><p>Notes</p>' + body;
+      const report = scoreEdit(before, '<p>Notes</p>' + body, 'normal');
+      expect(report.lost.headings).toBe(1);
+      expect(report.removedHeadings).toEqual(['Notes']);
+    });
+
+    it('does not count a kept heading as lost when a paragraph with the same text is deleted', () => {
+      const before = '<h2>Notes</h2><p>Notes</p>' + body;
+      expect(scoreEdit(before, '<h2>Notes</h2>' + body, 'normal').lost.headings).toBe(0);
+    });
+
+    it('ignores adf-attribute and placeholder text: a heading whose text survives only there is lost', () => {
+      const before = '<h2>note</h2><h2>Write here</h2>' + body;
+      const after =
+        '<ac:adf-extension><ac:adf-node type="panel"><ac:adf-attribute key="panel-type">note</ac:adf-attribute>' +
+        '<ac:adf-content><p>kept</p></ac:adf-content></ac:adf-node></ac:adf-extension>' +
+        '<p><ac:placeholder>Write here</ac:placeholder></p>' + body;
+      const report = scoreEdit(before, after, 'normal');
+      expect(report.lost.headings).toBe(2);
+      expect(report.removedHeadings).toEqual(['note', 'Write here']);
+    });
+
+    it('does not count empty headings, which have no text to lose', () => {
+      const report = scoreEdit('<h2></h2><h3> </h3><h4></h4>' + body, body, 'strict');
+      expect(report.lost.headings).toBe(0);
+      expect(report.level).toBe('ignore');
+    });
+
+    it('scores a 4.5 MB body with every heading demoted to bold text well under a second', () => {
+      const section = (i: number) => `<h2>Section ${i}</h2><p>Paragraph ${i} describes the retry policy for the settlement worker.</p>\n`;
+      let before = '';
+      for (let i = 0; before.length < 4_500_000; i++) before += section(i);
+      const after = before.replace(/<h2>(.*?)<\/h2>/g, '<p><strong>$1</strong></p>');
+      const t0 = performance.now();
+      const report = scoreEdit(before, after, 'normal');
+      const ms = performance.now() - t0;
+      expect(report.lost.headings).toBe(0);
+      expect(report.level).toBe('ignore');
+      expect(ms).toBeLessThan(1000);
+    });
+  });
+
+  describe('S2', () => {
+    // One heading of 4 characters kept, one removed with its section: `removed` of 1000 visible characters.
+    const page = (removed: number) =>
+      `<h2>Keep</h2><p>${'k'.repeat(1000 - 8 - (removed - 4))}</p><h2>Gone</h2><p>${'g'.repeat(removed - 4)}</p>`;
+    const cut = (p: string) => p.slice(0, p.indexOf('<h2>Gone</h2>'));
+
+    it.each(both)('flags one section holding 44%% of the text deleted (%s)', (s) => {
+      const report = scoreEdit(page(440), cut(page(440)), s);
+      expect(report.textRemovedRatio).toBeCloseTo(0.44);
+      expect(report.lost.headings).toBe(1);
+      expect(report.level).toBe('flag');
+    });
+
+    it('flags one section with exactly 35% of the text under normal, ignores 34%', () => {
+      expect(scoreEdit(page(350), cut(page(350)), 'normal').level).toBe('flag');
+      const report = scoreEdit(page(340), cut(page(340)), 'normal');
+      expect(report.textRemovedRatio).toBeCloseTo(0.34);
+      expect(report.lost.headings).toBe(1);
+      expect(report.level).toBe('ignore');
+      expect(scoreEdit(page(340), cut(page(340)), 'strict').level).toBe('flag');
+    });
+
+    it('does not flag 44% of the text removed under normal when every heading stays', () => {
+      const p = page(450);
+      const report = scoreEdit(p, p.replace(/g+/, ''), 'normal');
+      expect(report.textRemovedRatio).toBeGreaterThan(0.44);
+      expect(report.lost.headings).toBe(0);
+      expect(report.level).toBe('ignore');
+    });
+  });
+});

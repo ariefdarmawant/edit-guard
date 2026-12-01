@@ -17,6 +17,8 @@ export type StorageAnalysis = {
   visibleBlocks: string[];
   /** Normalised text of each h1-h6 that has text, in document order. */
   headings: string[];
+  /** The visible blocks outside headings: text a reader sees as a paragraph, list item, cell or code body. */
+  bodyBlocks: string[];
   /**
    * For each table, in the order the tables open: the indices in `blocks` of the text inside it. A block
    * in a nested table belongs to the outer table too. Lets the scorer tell a deleted table from one whose
@@ -157,6 +159,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   const blocks: string[] = [];
   const visibleBlocks: string[] = [];
   const headings: string[] = [];
+  const bodyBlocks: string[] = [];
   const tableBlocks: number[][] = [];
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
   const openTables: number[] = [];
@@ -254,7 +257,10 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     const chars = block.replace(/ /g, '').length;
     stats.textChars += chars;
     if (attributeDepth > 0) attributeChars += chars;
-    else visibleBlocks.push(block);
+    else {
+      visibleBlocks.push(block);
+      if (headingStart === -1) bodyBlocks.push(block);
+    }
   };
 
   for (const t of tokens(storage)) {
@@ -383,7 +389,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   flush();
   // Tables and macros never closed end with the input.
   for (let o = open.pop(); o; o = open.pop()) finish(o);
-  return { analysis: { stats, blocks, visibleBlocks, headings, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
+  return { analysis: { stats, blocks, visibleBlocks, headings, bodyBlocks, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

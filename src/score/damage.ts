@@ -9,13 +9,15 @@ export type DamageReport = {
   /**
    * Per-element decreases only; additions never show up here. `tables` counts only missing tables whose
    * words are mostly gone, or that had none (tableLoss), so a table turned into a list is not in it.
+   * `headings` counts only headings whose text is gone (lostHeadings), so a heading turned into bold text
+   * is not in it.
    */
   lost: Omit<StorageStats, 'textChars'>;
   /** Up to 200 chars of the largest block that was present before and is missing after. */
   excerpt: string;
   /**
-   * Titles of headings present before and missing after, in document order: at most 5, each cut to 80
-   * chars. Page content, like the excerpt. Absent on incidents recorded before it existed.
+   * Titles of the lost headings (lostHeadings), in document order: at most 5, each cut to 80 chars. Page
+   * content, like the excerpt. Absent on incidents recorded before it existed.
    */
   removedHeadings?: string[];
   /**
@@ -65,7 +67,11 @@ const LOST_ALL_IMAGES_MIN = 2;
  * sections with a quarter of the text is a real loss at both levels; strict also catches one 15% section.
  */
 const SECTION_LOSS: Record<Sensitivity, ReadonlyArray<{ headings: number; textRatio: number }>> = {
-  normal: [{ headings: 2, textRatio: 0.25 }],
+  normal: [
+    { headings: 2, textRatio: 0.25 },
+    // One section holding a third of the page is too much to lose quietly, even at normal.
+    { headings: 1, textRatio: 0.35 },
+  ],
   strict: [
     { headings: 2, textRatio: 0.25 },
     { headings: 1, textRatio: 0.15 },
@@ -93,6 +99,49 @@ function removed(before: string[], after: string[]): string[] {
     const count = remaining.get(item);
     if (count) remaining.set(item, count - 1);
     else out.push(item);
+  }
+  return out;
+}
+
+/**
+ * The before-version's headings whose text is gone, in document order. A heading is kept while its text is
+ * still on the page as a heading, at any level, or as a visible block of its own (turned into bold text,
+ * say), matched without regard to case; text inside ac:adf-attribute or ac:placeholder does not count, and
+ * neither does the text inside a longer block. Counted by occurrence: of the headings with one text, as
+ * many are lost as there are both fewer headings and fewer blocks with that text, so a paragraph that was
+ * already there cannot stand in for a deleted heading. The last occurrences are the ones named. Headings
+ * with no text hold nothing to lose and never count. Linear: one tally per side.
+ */
+function lostHeadings(a: StorageAnalysis, b: StorageAnalysis): string[] {
+  const tally = (into: Map<string, number>, texts: string[]): Map<string, number> => {
+    for (const t of texts) {
+      const k = t.toLowerCase();
+      into.set(k, (into.get(k) ?? 0) + 1);
+    }
+    return into;
+  };
+  const headingsBefore = tally(new Map(), a.headings);
+  const headingsAfter = tally(new Map(), b.headings);
+  const shownBefore = tally(tally(new Map(), a.headings), a.bodyBlocks);
+  const shownAfter = tally(tally(new Map(), b.headings), b.bodyBlocks);
+  const lostOf = new Map<string, number>();
+  for (const [k, n] of headingsBefore) {
+    const lost = Math.min(
+      decrease(n, headingsAfter.get(k) ?? 0),
+      decrease(shownBefore.get(k) ?? 0, shownAfter.get(k) ?? 0),
+    );
+    if (lost > 0) lostOf.set(k, lost);
+  }
+  if (lostOf.size === 0) return [];
+  const seen = new Map<string, number>();
+  const out: string[] = [];
+  for (const h of a.headings) {
+    const k = h.toLowerCase();
+    const lost = lostOf.get(k);
+    if (!lost) continue;
+    const nth = (seen.get(k) ?? 0) + 1;
+    seen.set(k, nth);
+    if (nth > (headingsBefore.get(k) ?? 0) - lost) out.push(h);
   }
   return out;
 }
@@ -253,11 +302,12 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
   // page, and a restore is cheap and undoable.
   const textRemovedRatio = visibleBefore === 0 ? 0 : decrease(visibleBefore, visibleAfter) / visibleBefore;
   const lostTables = tableLoss(a, b);
+  const goneHeadings = lostHeadings(a, b);
   const lost = {
     images: decrease(a.stats.images, b.stats.images),
     tables: lostTables,
     macros: decrease(a.stats.macros, b.stats.macros),
-    headings: decrease(a.stats.headings, b.stats.headings),
+    headings: goneHeadings.length,
     links: decrease(a.stats.links, b.stats.links),
   };
   const structuralLost = Math.floor(
@@ -321,9 +371,7 @@ export function scoreEdit(before: string, after: string, sensitivity: Sensitivit
     textRemovedRatio,
     lost,
     excerpt: largestRemovedBlock(a.blocks, b.blocks),
-    removedHeadings: removed(a.headings, b.headings)
-      .slice(0, REMOVED_HEADINGS_MAX)
-      .map((h) => h.slice(0, HEADING_MAX)),
+    removedHeadings: goneHeadings.slice(0, REMOVED_HEADINGS_MAX).map((h) => h.slice(0, HEADING_MAX)),
     ...(stub ? { stub: true as const } : {}),
     ...(elsewhere ? { elsewhere: true as const } : {}),
   };
