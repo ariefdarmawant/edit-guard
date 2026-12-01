@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { scoreEdit, wipeShaped } from '../src/score/damage';
 import { analyzeStorage, storageStats } from '../src/score/stats';
+import { PREVIEW_CHARS, proposalPreview } from '../src/score/preview';
 import demo from '../scripts/demo-pages.json';
 
 const fixture = (name: string, side: 'before' | 'after'): string =>
@@ -916,5 +917,56 @@ describe('round 2 fix round 4: a one-row table has no header row', () => {
     // A one-row table of th cells is all header: it alone keeps nothing.
     const thRow = '<table><tbody><tr><th>Owner</th><th>Status</th></tr></tbody></table>';
     expect(scoreEdit(prose + thRow, thRow + `<p>${junk}</p>`.repeat(1), s).level).not.toBe('ignore');
+  });
+});
+
+describe('proposalPreview: what a proposed page would say (F1)', () => {
+  it('keeps the visible text, one line per heading, paragraph, list item and table cell', () => {
+    const page =
+      '<h1>Payments runbook</h1><p>Hello <strong>world</strong>, a &amp; b.</p>' +
+      '<ul><li><p>one</p></li><li>two</li></ul>' +
+      '<table><tbody><tr><th>Who</th><td>Dana   \n  Reyes</td></tr></tbody></table>';
+    const text = 'Payments runbook\nHello world, a & b.\none\ntwo\nWho\nDana Reyes';
+    expect(proposalPreview(page)).toEqual({ text, total: text.length, embeds: 0 });
+  });
+
+  it('leaves out markup, macro parameters, placeholders and adf-attribute text', () => {
+    const page =
+      '<ac:structured-macro ac:name="info"><ac:parameter ac:name="title">SECRETPARAM</ac:parameter>' +
+      '<ac:rich-text-body><p>Shown</p></ac:rich-text-body></ac:structured-macro>' +
+      '<p><ac:placeholder>Type something here</ac:placeholder></p>' +
+      '<ac:adf-extension><ac:adf-node type="panel"><ac:adf-attribute key="panel-type">warning</ac:adf-attribute>' +
+      '<ac:adf-content><p>Panel text</p></ac:adf-content></ac:adf-node></ac:adf-extension>' +
+      '<!-- a comment --><p><a href="https://example.com/x">link words</a></p>';
+    const out = proposalPreview(page);
+    expect(out.text).toBe('Shown\nPanel text\nlink words');
+    expect(out.text).not.toMatch(/SECRETPARAM|Type something|warning|example\.com|comment|</);
+  });
+
+  it(`cuts the text to ${PREVIEW_CHARS} characters and keeps the total`, () => {
+    const lines = Array.from({ length: 20 }, (_, k) => String(k).padStart(2, '0') + 'x'.repeat(98));
+    const out = proposalPreview(lines.map((l) => `<p>${l}</p>`).join(''));
+    const full = lines.join('\n');
+    expect(full.length).toBe(2019);
+    expect(out).toEqual({ text: full.slice(0, PREVIEW_CHARS), total: 2019, embeds: 0 });
+  });
+
+  it('never cuts between the two halves of a surrogate pair', () => {
+    const out = proposalPreview(`<p>${'a'.repeat(PREVIEW_CHARS - 1)}\u{1F600}b</p>`);
+    expect(out.text).toBe('a'.repeat(PREVIEW_CHARS - 1));
+    expect(out.total).toBe(PREVIEW_CHARS + 2);
+  });
+
+  it('an empty page has no text and nothing else', () => {
+    for (const page of ['', '<p> </p>', '<p><ac:placeholder>Write here</ac:placeholder></p>', '<ac:structured-macro ac:name="toc" />']) {
+      expect(proposalPreview(page)).toEqual({ text: '', total: 0, embeds: 0 });
+    }
+  });
+
+  it('counts images and macros with content when the page has them', () => {
+    const page =
+      '<ac:image><ri:attachment ri:filename="diagram.png" /></ac:image>' +
+      '<ac:structured-macro ac:name="jira"><ac:parameter ac:name="key">OPS-1</ac:parameter></ac:structured-macro>';
+    expect(proposalPreview(page)).toEqual({ text: '', total: 0, embeds: 2 });
   });
 });

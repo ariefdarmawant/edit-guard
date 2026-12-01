@@ -1,6 +1,7 @@
 /* Pure UI copy helpers, kept free of UI Kit imports so they can be unit tested. */
 import type { CommentsSetting, Incident, IncidentStatus, SettingsSource, SpaceSettings } from '../store/incidents';
 import type { ProposalStatus } from '../store/proposals';
+import type { ProposalPreview } from '../score/preview';
 import { lossSummary } from '../score/summary';
 
 const MINUTE = 60_000;
@@ -72,6 +73,23 @@ export function proposalKeepsText(keeps: readonly string[] | undefined, total: n
   if (!keeps.length) return 'It would leave no sections.';
   const more = (total ?? keeps.length) - keeps.length;
   return `It would leave these sections: ${keeps.join(', ')}${more > 0 ? `, and ${more} more` : ''}`;
+}
+
+/** Heading above what the proposed page would say. */
+export const PREVIEW_HEADING = 'What the page would say';
+
+/**
+ * What the proposed page would say, for the card: its lines and how much was cut ("and 2700 more
+ * characters"), or one sentence when there is nothing to quote: an empty page, a page left with only
+ * images or macros, or a proposal stored before previews existed.
+ */
+export function proposalPreviewCopy(p: ProposalPreview | undefined): { lines: string[]; more: string } | { message: string } {
+  if (p === undefined) return { message: 'A preview is not available for this proposal.' };
+  if (p.total === 0) {
+    return { message: p.embeds > 0 ? 'The page would have no text, only images or macros.' : 'The page would be empty.' };
+  }
+  const left = p.total - p.text.length;
+  return { lines: p.text.split('\n'), more: left > 0 ? `and ${left} more character${left === 1 ? '' : 's'}` : '' };
 }
 
 /**

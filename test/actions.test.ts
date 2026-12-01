@@ -439,6 +439,56 @@ describe('proposals', () => {
     });
   });
 
+  describe('F1: a preview of what the proposed page would say', () => {
+    it('is stored with the proposal: the visible text, cut at 1,500 characters, with the total', async () => {
+      const paragraphs = Array.from({ length: 100 }, (_, k) => `${String(k).padStart(3, '0')} ${`word${k} `.repeat(16)}`.slice(0, 100));
+      fake.addPage(PAGE, [paragraphs.map((t) => `<p>${t}</p>`).join('')]);
+      const kept = paragraphs.slice(0, 20);
+      const id = await propose(confirmed(`<h2>Kept</h2>${kept.map((t) => `<p>${t}</p>`).join('')}`));
+      const full = ['Kept', ...kept.map((t) => t.replace(/\s+/g, ' ').trim())].join('\n');
+      expect(full.length).toBeGreaterThan(1500);
+      expect((await store.getProposal(id))?.preview).toEqual({ text: full.slice(0, 1500), total: full.length, embeds: 0 });
+    });
+
+    it('is empty for a proposal that would empty the page', async () => {
+      const id = await propose(confirmed('<p></p>'));
+      expect((await store.getProposal(id))?.preview).toEqual({ text: '', total: 0, embeds: 0 });
+    });
+
+    it('is never in the tool answer or in list-flagged-edits', async () => {
+      const out = await actions.safe_update_page(confirmed('<p>Proposed words only</p>'), caller);
+      expect(out).toEqual({ status: 'proposed', proposalId: expect.any(String), message: PROPOSED_MESSAGE });
+      expect((await store.getProposal((out as { proposalId: string }).proposalId))?.preview?.text).toBe('Proposed words only');
+      const listed = JSON.stringify(await actions.list_flagged_edits({}));
+      expect(listed).toContain((out as { proposalId: string }).proposalId);
+      expect(listed).not.toMatch(/Proposed words|preview/);
+    });
+
+    it('is cleared once the proposal is approved', async () => {
+      fake.state.actor = APPROVER;
+      const id = await propose();
+      expect((await store.getProposal(id))?.preview).toBeDefined();
+      expect(await ui.approveProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'approved' });
+      expect((await store.getProposal(id))?.preview).toBeUndefined();
+    });
+
+    it('is cleared once the proposal is declined', async () => {
+      const id = await propose();
+      expect((await store.getProposal(id))?.preview).toBeDefined();
+      expect(await ui.declineProposal({ proposalId: id }, { pageId: PAGE }, approver)).toMatchObject({ status: 'declined' });
+      expect((await store.getProposal(id))?.preview).toBeUndefined();
+    });
+
+    it('is cleared once the proposal is closed as stale', async () => {
+      const old = await propose();
+      expect((await store.getProposal(old))?.preview).toBeDefined();
+      fake.page(PAGE).versions.push({ storage: emptied.before + '<p>more</p>', message: '', authorId: 'acct-human' });
+      await propose(confirmed(emptied.after, 2));
+      expect(await store.getProposal(old)).toMatchObject({ status: 'stale' });
+      expect((await store.getProposal(old))?.preview).toBeUndefined();
+    });
+  });
+
   describe('P3: the page comment', () => {
     it('mentions the person who ran the agent, says nothing changed, and quotes no page text or reason', async () => {
       await propose();
@@ -780,7 +830,8 @@ describe('proposals', () => {
       const removed = (await store.proposalsForPage(PAGE))[0].report.excerpt;
       expect(removed.length).toBeGreaterThan(0);
       expect(text).not.toContain(removed);
-      expect(text).not.toMatch(/excerpt|removedHeadings|keeps/);
+      expect(text).not.toMatch(/excerpt|removedHeadings|keeps|preview/);
+      expect((await store.getProposal(pending))?.preview?.text).toBe('Kept heading\nProposed words');
     });
 
     it('filters proposals by space like edits', async () => {

@@ -1411,6 +1411,51 @@ describe('pageStatus and the byline title: proposals', () => {
   });
 });
 
+describe('what the proposed page would say (F1)', () => {
+  const preview = { text: 'Summary\nPREVIEW words of the proposed page', total: 4321, embeds: 0 };
+
+  it('the byline, space and all-spaces rows carry the stored preview, without reading the body', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa`, preview });
+    const body = vi.spyOn(store, 'getProposalBody');
+    expect((await ui.pageStatus(onPage)).proposals?.[0].preview).toEqual(preview);
+    expect((await ui.spaceProposals({ spaceId: SPACE }))[0].preview).toEqual(preview);
+    expect((await ui.allSpacesProposals({})).rows[0].preview).toEqual(preview);
+    expect(body).not.toHaveBeenCalled();
+  });
+
+  it('a proposal stored before previews existed has none', async () => {
+    fake.addPage(PAGE, 2);
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa` });
+    const [row] = (await ui.pageStatus(onPage)).proposals ?? [];
+    expect(row.id).toBe(`${PAGE}:2:aaaaaaaa`);
+    expect('preview' in row).toBe(false);
+  });
+
+  it('a page the user cannot view carries no preview anywhere', async () => {
+    fake.addPage(PAGE, 2, { canView: false });
+    await addProposal({ id: `${PAGE}:2:aaaaaaaa`, preview });
+    const seen = JSON.stringify([
+      await ui.pageStatus(onPage),
+      await ui.spaceProposals({ spaceId: SPACE }),
+      await ui.allSpacesProposals({}),
+    ]);
+    expect(seen).not.toMatch(/PREVIEW|preview/);
+  });
+
+  it('the store clears it when the proposal leaves proposed, and a patch cannot set it', async () => {
+    fake.addPage(PAGE, 3);
+    const p = await addProposal({ id: `${PAGE}:2:aaaaaaaa`, preview });
+    expect(await store.updateProposal(p.id, { preview: { text: 'forged', total: 6, embeds: 0 } }, { expect: 'proposed' })).toMatchObject({ preview });
+    for (const [k, status] of (['approved', 'declined', 'stale', 'expired'] as const).entries()) {
+      const q = await addProposal({ id: `${PAGE}:2:0000000${k}`, preview });
+      const out = await store.updateProposal(q.id, { status }, { expect: 'proposed' });
+      expect(out && 'preview' in out).toBe(false);
+      expect((await store.getProposal(q.id))?.preview).toBeUndefined();
+    }
+  });
+});
+
 describe('proposal lists on the space and all-spaces pages', () => {
   it('lists the proposals of the space on pages the user can view, newest first', async () => {
     fake.addPage(PAGE, 2);
@@ -1443,6 +1488,7 @@ describe('proposal lists on the space and all-spaces pages', () => {
     expect(rows).toEqual([expect.objectContaining({ status: 'declined', resolvedBy: 'acct-me' })]);
     expect(rows[0].canDecide).toBeUndefined();
     expect(rows[0].excerpt).toBe('');
+    expect(rows[0].preview).toBeUndefined();
     expect(fake.client.pageOperations).not.toHaveBeenCalled();
   });
 

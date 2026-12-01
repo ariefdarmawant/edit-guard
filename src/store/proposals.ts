@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { kvs, WhereConditions } from '@forge/kvs';
 import type { DamageReport } from '../score/damage';
+import type { ProposalPreview } from '../score/preview';
 
 /*
  * Pending proposals: a destructive change an agent confirmed through an Edit Guard tool, stored instead of
@@ -50,6 +51,12 @@ export type Proposal = {
   keeps?: string[];
   /** How many sections the proposed body has in all. */
   keepsTotal?: number;
+  /**
+   * What the proposed page would say (src/score/preview.ts), made from the body when the proposal is
+   * stored, so the card never reads the chunked body. Cleared once decided. Absent on proposals stored
+   * before it existed.
+   */
+  preview?: ProposalPreview;
   status: ProposalStatus;
   chunks: number;
   /** SHA-256 (hex) of the whole proposed body. */
@@ -95,8 +102,8 @@ export interface ProposalStore {
   getProposal(id: string): Promise<Proposal | undefined>;
   /**
    * Merges `patch` only while the status is `opts.expect`: false when it is not, undefined when there is
-   * no such proposal. The ids, versions, author, time, reason and body fields never change. Leaving
-   * `proposed` clears the removed text and the proposed outline.
+   * no such proposal. The ids, versions, author, time, reason, body fields and preview never change.
+   * Leaving `proposed` clears the removed text, the proposed outline and the preview.
    */
   updateProposal(id: string, patch: Partial<Proposal>, opts: { expect: ProposalStatus }): Promise<Proposal | undefined | false>;
   /** The whole body, or undefined when a chunk is missing or it does not match its hash. */
@@ -121,6 +128,7 @@ export interface ProposalStore {
 
 const IMMUTABLE: ReadonlyArray<keyof Proposal> = [
   'id', 'pageId', 'spaceId', 'baseVersion', 'accountId', 'at', 'reason', 'tool', 'chunks', 'bodyHash', 'bodyChars',
+  'preview',
 ];
 
 const hashOf = (body: string) => createHash('sha256').update(body, 'utf8').digest('hex');
@@ -163,6 +171,7 @@ function applyPatch(cur: Proposal, patch: Partial<Proposal>, expect: ProposalSta
   if (next.status !== 'proposed') {
     next.report = { ...next.report, excerpt: '', removedHeadings: [] };
     if (next.keeps) next.keeps = [];
+    delete next.preview;
   }
   return next;
 }

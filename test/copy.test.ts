@@ -11,6 +11,8 @@ import {
   PROPOSAL_STATUS_LABELS,
   proposalKeepsText,
   proposalOutcomeText,
+  proposalPreviewCopy,
+  PREVIEW_HEADING,
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
@@ -168,5 +170,34 @@ describe('proposal copy (P2)', () => {
       expect(text).not.toMatch(/[—!]/);
     }
     expect(PROPOSAL_HEADING).toBe('An AI agent proposes a change');
+  });
+});
+
+describe('proposalPreviewCopy: what the page would say (F1)', () => {
+  it('has the heading the card shows', () => {
+    expect(PREVIEW_HEADING).toBe('What the page would say');
+  });
+
+  it('gives the preview line by line, with how much is not shown when it was cut', () => {
+    expect(proposalPreviewCopy({ text: 'Title\nBody', total: 10, embeds: 0 })).toEqual({ lines: ['Title', 'Body'], more: '' });
+    expect(proposalPreviewCopy({ text: 'a'.repeat(1500), total: 4200, embeds: 0 })).toEqual({
+      lines: ['a'.repeat(1500)],
+      more: 'and 2700 more characters',
+    });
+    expect(proposalPreviewCopy({ text: 'abc', total: 4, embeds: 0 })).toEqual({ lines: ['abc'], more: 'and 1 more character' });
+  });
+
+  it('says an empty page would be empty', () => {
+    expect(proposalPreviewCopy({ text: '', total: 0, embeds: 0 })).toEqual({ message: 'The page would be empty.' });
+  });
+
+  it('does not call a page empty when it would keep images or macros', () => {
+    expect(proposalPreviewCopy({ text: '', total: 0, embeds: 2 })).toEqual({
+      message: 'The page would have no text, only images or macros.',
+    });
+  });
+
+  it('says so for a proposal stored before previews existed', () => {
+    expect(proposalPreviewCopy(undefined)).toEqual({ message: 'A preview is not available for this proposal.' });
   });
 });

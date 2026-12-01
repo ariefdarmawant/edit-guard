@@ -13,6 +13,8 @@ export type StorageAnalysis = {
   stats: StorageStats;
   /** Normalised text of each block (paragraph, list item, table cell, heading, code body), in document order. */
   blocks: string[];
+  /** The blocks a reader sees: `blocks` without those inside ac:adf-attribute (node settings). */
+  visibleBlocks: string[];
   /** Normalised text of each h1-h6 that has text, in document order. */
   headings: string[];
   /**
@@ -153,6 +155,7 @@ export function analyzeStorage(storage: string): StorageAnalysis {
 function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[number, number]> } {
   const stats: StorageStats = { textChars: 0, images: 0, tables: 0, macros: 0, headings: 0, links: 0 };
   const blocks: string[] = [];
+  const visibleBlocks: string[] = [];
   const headings: string[] = [];
   const tableBlocks: number[][] = [];
   // Indices in `tableBlocks` of the tables open at this point, outermost first.
@@ -251,6 +254,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
     const chars = block.replace(/ /g, '').length;
     stats.textChars += chars;
     if (attributeDepth > 0) attributeChars += chars;
+    else visibleBlocks.push(block);
   };
 
   for (const t of tokens(storage)) {
@@ -379,7 +383,7 @@ function scan(storage: string): { analysis: StorageAnalysis; unclosed: Array<[nu
   flush();
   // Tables and macros never closed end with the input.
   for (let o = open.pop(); o; o = open.pop()) finish(o);
-  return { analysis: { stats, blocks, headings, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
+  return { analysis: { stats, blocks, visibleBlocks, headings, tableBlocks, outboundLinks, content, attributeChars }, unclosed: skipping };
 }
 
 export const storageStats = (storage: string): StorageStats => analyzeStorage(storage).stats;

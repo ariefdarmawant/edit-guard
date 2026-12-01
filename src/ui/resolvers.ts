@@ -19,6 +19,7 @@ import {
 import { keepIncident, keepMessage, lossSummary, restoreIfLatest } from '../guard/restore';
 import { realSleep, retrier, type Retry, type Sleep } from '../guard/retry';
 import type { Level } from '../score/damage';
+import type { ProposalPreview } from '../score/preview';
 import {
   createKvsStore,
   type Incident,
@@ -121,6 +122,8 @@ export type ProposalRow = {
   excerpt: string;
   keeps?: string[];
   keepsTotal?: number;
+  /** What the proposed page would say; absent once decided and on proposals stored before it existed. */
+  preview?: ProposalPreview;
   reason: string;
   resolvedBy?: string;
   resolvedAt?: string;
@@ -312,6 +315,7 @@ function toProposalRow(p: Proposal, view: PageView, now: number): ProposalRow {
     removedHeadings: p.report.removedHeadings ?? [],
     excerpt: p.report.excerpt,
     ...(p.keeps !== undefined ? { keeps: p.keeps, keepsTotal: p.keepsTotal } : {}),
+    ...(p.preview !== undefined ? { preview: p.preview } : {}),
     reason: p.reason,
     ...(p.resolvedBy !== undefined ? { resolvedBy: p.resolvedBy } : {}),
     ...(p.resolvedAt !== undefined ? { resolvedAt: p.resolvedAt } : {}),

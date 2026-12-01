@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import * as confluence from '../confluence/client';
 import { Conflict, ConfluenceError, isNotWritten, isRefusal } from '../confluence/client';
+import { proposalPreview } from '../score/preview';
 import { lossSummary } from '../score/summary';
 import { scoreEdit, wipeShaped, type DamageReport } from '../score/damage';
 import { closeProposal, notifyProposal, proposalStatus, settleApplied } from '../guard/proposals';
@@ -733,6 +734,7 @@ export function createMcpActions(deps: McpDeps) {
       at: new Date(now()).toISOString(),
       tool,
       ...(sections ? { keeps: sections.slice(0, MAX_KEEPS).map((s) => s.title), keepsTotal: sections.length } : {}),
+      preview: proposalPreview(storage),
       status: 'proposed',
     };
     let stored: Proposal;

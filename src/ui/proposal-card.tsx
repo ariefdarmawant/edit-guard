@@ -19,9 +19,11 @@ import { call, failed, ProposalLozenge, when } from './common';
 import {
   agentReasonText,
   PROPOSAL_HEADING,
+  PREVIEW_HEADING,
   PROPOSAL_STALE_TEXT,
   proposalKeepsText,
   proposalOutcomeText,
+  proposalPreviewCopy,
   removedSectionsText,
 } from './copy';
 
@@ -54,10 +56,40 @@ function PageLine({ r }: { r: ProposalRow }) {
   );
 }
 
+/** What the proposed page would say: the stored preview, one line per block, and how much was cut. */
+function PreviewBox({ r }: { r: ProposalRow }) {
+  const preview = proposalPreviewCopy(r.preview);
+  return (
+    <Stack space="space.050">
+      <Text size="small" color="color.text.subtle">
+        {PREVIEW_HEADING}
+      </Text>
+      {'message' in preview ? (
+        <Text>{preview.message}</Text>
+      ) : (
+        <>
+          <Box xcss={quote}>
+            <Stack space="space.050">
+              {preview.lines.map((line, k) => (
+                <Text key={k}>{line}</Text>
+              ))}
+            </Stack>
+          </Box>
+          {preview.more ? (
+            <Text size="small" color="color.text.subtle">
+              {preview.more}
+            </Text>
+          ) : null}
+        </>
+      )}
+    </Stack>
+  );
+}
+
 /**
  * One proposal waiting for a person (or that the page moved past): who ran the agent and when, its reason
- * marked as not checked, what it would remove, what it would leave, and the buttons for people who can
- * edit the page. A stale one offers Decline only.
+ * marked as not checked, what it would remove, what it would leave, what the page would say, and the
+ * buttons for people who can edit the page. A stale one offers Decline only.
  */
 export function ProposalCard({
   r,
@@ -111,6 +143,7 @@ export function ProposalCard({
           </Stack>
         ) : null}
         {keeps ? <Text>{keeps}</Text> : null}
+        <PreviewBox r={r} />
         {stale ? <SectionMessage appearance="warning">{PROPOSAL_STALE_TEXT}</SectionMessage> : null}
         {r.canDecide ? (
           <ButtonGroup label="Decide on this proposal">
