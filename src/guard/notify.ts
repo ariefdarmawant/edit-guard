@@ -7,9 +7,11 @@ import { CAP_NOTE } from './cap';
 
 /**
  * `restored`: Edit Guard put the page back. `flagged`: a person must look. `left`: a wipe Edit Guard did
- * not put back because the space's automatic restore is off (see commentKind).
+ * not put back because the space's automatic restore is off (see commentKind). `changed`: a wipe Edit
+ * Guard did not put back because the page changed again before the auto-restore (or during it, and the
+ * restore was undone so the newer edit is back).
  */
-export type CommentKind = 'restored' | 'flagged' | 'left';
+export type CommentKind = 'restored' | 'flagged' | 'left' | 'changed';
 
 type Told = Pick<Incident, 'report' | 'restoreCapped'>;
 
@@ -35,7 +37,7 @@ export const sharesCapComment = (i: Told): boolean => i.restoreCapped === true &
  */
 export function shouldComment(setting: CommentsSetting, kind: CommentKind, i?: Told): boolean {
   if (setting === 'off') return false;
-  if (kind === 'left' || (i && mustTell(i))) return true;
+  if (kind === 'left' || kind === 'changed' || (i && mustTell(i))) return true;
   return setting === 'all' || kind === 'restored';
 }
 
@@ -81,6 +83,12 @@ export function commentBody(kind: CommentKind, i: Incident): string {
       `Edit ${i.version}${by} emptied this page or removed most of it (${lost}). ` +
       'Edit Guard did not put it back because automatic restore is off in this space. ' +
       'To put the page back, open Edit Guard on this page and choose Restore.';
+  } else if (kind === 'changed') {
+    // No Restore button here: Edit Guard does not restore over later edits (src/ui/byline.tsx).
+    text =
+      `Edit ${i.version}${by} emptied this page or removed most of it (${lost}). ` +
+      'Edit Guard did not put it back because the page changed again before Edit Guard could restore it. ' +
+      'Open Edit Guard on this page to compare the versions, and restore by hand if needed.';
   } else {
     const what = i.report.stub
       ? `replaced the page with a short note, removing ${lost}`

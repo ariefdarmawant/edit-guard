@@ -49,6 +49,13 @@ export const removedSectionsText = (titles: readonly string[] | undefined): stri
 /** An agent's reason is its own claim about its write: shown as such, never as a verified fact. */
 export const agentReasonText = (reason: string): string => `The agent gave this reason (not checked): ${reason}`;
 
+/** Under the page comments setting (space and site): what is commented on whatever the choice, short of Never. */
+export const COMMENTS_HELP =
+  'The comment mentions the person who made the edit, so Confluence tells them, and says what was removed in ' +
+  "counts only, never the text. An AI agent's change, a page replaced by a short note or by content from " +
+  'elsewhere, and a wiped page Edit Guard did not put back (automatic restore off, the restore limit reached, ' +
+  'or the page edited again first) always get a comment unless this is Never.';
+
 /** Heading of an agent's change waiting for a person. */
 export const PROPOSAL_HEADING = 'An AI agent proposes a change';
 
@@ -77,10 +84,13 @@ export function proposalKeepsText(keeps: readonly string[] | undefined, total: n
 
 /** Heading above what the proposed page would say. */
 export const PREVIEW_HEADING = 'What the page would say';
+/** The card shows at most this many lines of the preview; the rest counts as not shown. */
+export const PREVIEW_LINES = 60;
 
 /**
- * What the proposed page would say, for the card: its lines and how much was cut ("and 2700 more
- * characters"), or one sentence when there is nothing to quote: an empty page, a page left with only
+ * What the proposed page would say, for the card: at most PREVIEW_LINES lines and how much is not shown
+ * ("and 2,700 more characters": what the stored cut left out plus the lines past the cap, line breaks
+ * included), or one sentence when there is nothing to quote: an empty page, a page left with only
  * images or macros, or a proposal stored before previews existed.
  */
 export function proposalPreviewCopy(p: ProposalPreview | undefined): { lines: string[]; more: string } | { message: string } {
@@ -88,8 +98,12 @@ export function proposalPreviewCopy(p: ProposalPreview | undefined): { lines: st
   if (p.total === 0) {
     return { message: p.embeds > 0 ? 'The page would have no text, only images or macros.' : 'The page would be empty.' };
   }
-  const left = p.total - p.text.length;
-  return { lines: p.text.split('\n'), more: left > 0 ? `and ${left} more character${left === 1 ? '' : 's'}` : '' };
+  const lines = p.text.split('\n').slice(0, PREVIEW_LINES);
+  const left = p.total - lines.join('\n').length;
+  return {
+    lines,
+    more: left > 0 ? `and ${left.toLocaleString('en-US')} more character${left === 1 ? '' : 's'}` : '',
+  };
 }
 
 /**

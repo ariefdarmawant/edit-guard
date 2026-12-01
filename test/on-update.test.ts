@@ -104,6 +104,10 @@ let error: ReturnType<typeof vi.spyOn>;
 const LEFT_COMMENT =
   /^<p>Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> emptied this page or removed most of it \(.+\)\. Edit Guard did not put it back because automatic restore is off in this space\. To put the page back, open Edit Guard on this page and choose Restore\.<\/p>$/;
 
+/** The comment on a wipe left in place because the page changed again before the auto-restore (fix round 1). */
+const CHANGED_COMMENT =
+  /^<p>Edit 2 by <ac:link><ri:user ri:account-id="acct-editor" \/><\/ac:link> emptied this page or removed most of it \(.+\)\. Edit Guard did not put it back because the page changed again before Edit Guard could restore it\. Open Edit Guard on this page to compare the versions, and restore by hand if needed\.<\/p>$/;
+
 const AUTO_RESTORE_SITE = { autoRestore: true, sensitivity: 'normal', comments: 'auto-restores' } as const;
 
 beforeEach(async () => {
@@ -282,8 +286,11 @@ describe('onPageUpdate', () => {
           restoredVersion: 4,
           newerVersion: 3,
           undoVersion: 5,
+          notify: 'posted',
         },
       ]);
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(CHANGED_COMMENT);
     });
 
     it('leaves the page alone when yet another edit lands before the undo', async () => {
@@ -305,6 +312,8 @@ describe('onPageUpdate', () => {
       expect(lines()).toEqual([
         { pageId: PAGE, version: 2, level: 'wipe', action: 'restore-raced', restoredVersion: 4, newerVersion: 3 },
       ]);
+      // The restore stayed under later edits, so "not put back" would be wrong: the comments setting decides.
+      expect(client.createFooterComment).not.toHaveBeenCalled();
     });
   });
 
@@ -339,7 +348,9 @@ describe('onPageUpdate', () => {
     const [i] = await incidents();
     expect(i).toMatchObject({ status: 'changed-since', version: 2 });
     expect(i.restoredVersion).toBeUndefined();
-    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since' }]);
+    expect(lines()).toEqual([{ pageId: PAGE, version: 2, level: 'wipe', action: 'changed-since', notify: 'posted' }]);
+    expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+    expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(CHANGED_COMMENT);
   });
 
   it.each([
@@ -392,12 +403,12 @@ describe('onPageUpdate', () => {
       expect(comments(client)[0].storage).toMatch(LEFT_COMMENT);
     });
 
-    it('comments the flag text when the page changed before the auto-restore', async () => {
+    it('comments why the wipe stays when the page changed before the auto-restore (fix round 1)', async () => {
       const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       addVersion('<p>Someone started writing again.</p>');
       await onPageUpdate(event(2), deps(client));
       expect(comments(client)).toHaveLength(1);
-      expect(comments(client)[0].storage).toMatch(/^<p>Edit Guard flagged edit 2/);
+      expect(comments(client)[0].storage).toMatch(CHANGED_COMMENT);
     });
 
     it('does not comment when a person decided during the restore', async () => {
@@ -538,12 +549,41 @@ describe('onPageUpdate', () => {
       expect(String(client.createFooterComment.mock.calls[0][1])).toMatch(LEFT_COMMENT);
     });
 
-    it('with auto-restores does not comment when the page changed before the auto-restore', async () => {
+    it('with auto-restores comments once when the page changed before the auto-restore (fix round 1)', async () => {
       await set('auto-restores');
       const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
       addVersion('<p>Someone started writing again.</p>');
       await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      const [pageId, body, as] = client.createFooterComment.mock.calls[0];
+      expect([pageId, as]).toEqual([PAGE, 'app']);
+      expect(String(body)).toMatch(CHANGED_COMMENT);
+      const [i] = await incidents();
+      expect(String(body)).not.toContain(i.report.excerpt.slice(0, 20));
+      // The same event again: one comment per incident.
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate({ ...event(2), eventType: 'avi:confluence:snapshotted:page' }, deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+    });
+
+    it('with off does not comment when the page changed before the auto-restore (fix round 1)', async () => {
+      await set('off');
+      const { client, addVersion } = fakeClient([{ storage: emptied.before }, { storage: emptied.after }]);
+      addVersion('<p>Someone started writing again.</p>');
+      await onPageUpdate(event(2), deps(client));
       expect(client.createFooterComment).not.toHaveBeenCalled();
+    });
+
+    it('a restored wipe gets only the restored comment (fix round 1)', async () => {
+      await set('auto-restores');
+      const client = wipeClient();
+      await onPageUpdate(event(2), deps(client));
+      await onPageUpdate(event(2), deps(client));
+      expect(client.createFooterComment).toHaveBeenCalledTimes(1);
+      const body = String(client.createFooterComment.mock.calls[0][1]);
+      expect(body).toMatch(/^<p>Edit Guard put back version 1 as version 3\./);
+      expect(body).not.toMatch(CHANGED_COMMENT);
+      expect(body).not.toMatch(LEFT_COMMENT);
     });
 
     it('with all comments on a flagged edit', async () => {
@@ -612,7 +652,7 @@ describe('onPageUpdate', () => {
       expect(versions.at(-1)!.storage).toBe(emptied.after);
       // A person is asked to review it; nobody is told the page was put back.
       expect(client.createFooterComment.mock.calls.map((c) => String(c[1]))).toEqual([
-        expect.stringMatching(/^<p>Edit Guard flagged edit 2/),
+        expect.stringMatching(CHANGED_COMMENT),
       ]);
     });
 

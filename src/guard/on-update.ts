@@ -169,10 +169,16 @@ const statusOf = (err: unknown): number | undefined =>
       ? err.responseDetails.status
       : undefined;
 
-/** Which comment an outcome calls for: the page is back, a person must look, or none. */
+/**
+ * Which comment an outcome calls for: the page is back; the wipe stays because the page changed again
+ * before the restore (or during it, and the restore was undone); a person must look (a raced restore
+ * that later edits kept on the page); or none.
+ */
 function commentFor(o: RestoreOutcome): CommentKind | undefined {
   if (!o.recorded) return undefined; // a person decided meanwhile; they need no comment
-  return o.kind === 'restored' ? 'restored' : 'flagged';
+  if (o.kind === 'restored') return 'restored';
+  if (o.kind === 'changed-since' || o.undoVersion !== undefined) return 'changed';
+  return 'flagged';
 }
 
 /**

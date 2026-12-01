@@ -13,6 +13,8 @@ import {
   proposalOutcomeText,
   proposalPreviewCopy,
   PREVIEW_HEADING,
+  PREVIEW_LINES,
+  COMMENTS_HELP,
   removedSectionsText,
   restoredAsText,
   SENSITIVITY_OPTIONS,
@@ -182,7 +184,7 @@ describe('proposalPreviewCopy: what the page would say (F1)', () => {
     expect(proposalPreviewCopy({ text: 'Title\nBody', total: 10, embeds: 0 })).toEqual({ lines: ['Title', 'Body'], more: '' });
     expect(proposalPreviewCopy({ text: 'a'.repeat(1500), total: 4200, embeds: 0 })).toEqual({
       lines: ['a'.repeat(1500)],
-      more: 'and 2700 more characters',
+      more: 'and 2,700 more characters',
     });
     expect(proposalPreviewCopy({ text: 'abc', total: 4, embeds: 0 })).toEqual({ lines: ['abc'], more: 'and 1 more character' });
   });
@@ -197,7 +199,40 @@ describe('proposalPreviewCopy: what the page would say (F1)', () => {
     });
   });
 
+  it('formats a large count with thousands separators', () => {
+    expect(proposalPreviewCopy({ text: 'x', total: 1_234_568, embeds: 0 })).toEqual({ lines: ['x'], more: 'and 1,234,567 more characters' });
+  });
+
+  it(`shows at most ${60} lines and counts the rest, line breaks included, as not shown (fix round 1)`, () => {
+    expect(PREVIEW_LINES).toBe(60);
+    const all = Array.from({ length: 100 }, (_, k) => `L${k}`);
+    const text = all.join('\n');
+    const shown = all.slice(0, 60);
+    const out = proposalPreviewCopy({ text, total: text.length + 500, embeds: 0 });
+    expect(out).toEqual({ lines: shown, more: `and ${(text.length + 500 - shown.join('\n').length).toLocaleString('en-US')} more characters` });
+    // Not cut in storage, cut only by the line cap.
+    const uncut = proposalPreviewCopy({ text, total: text.length, embeds: 0 });
+    expect('lines' in uncut && uncut.more).toBe(`and ${text.length - shown.join('\n').length} more characters`);
+  });
+
+  it('exactly 60 lines, not cut, show in full', () => {
+    const text = Array.from({ length: 60 }, (_, k) => `L${k}`).join('\n');
+    expect(proposalPreviewCopy({ text, total: text.length, embeds: 0 })).toEqual({ lines: text.split('\n'), more: '' });
+  });
+
   it('says so for a proposal stored before previews existed', () => {
     expect(proposalPreviewCopy(undefined)).toEqual({ message: 'A preview is not available for this proposal.' });
+  });
+});
+
+describe('COMMENTS_HELP: the page comments setting (fix round 1)', () => {
+  it('names every comment posted whatever the setting, short of Never, the wipe left in place included', () => {
+    expect(COMMENTS_HELP).toBe(
+      'The comment mentions the person who made the edit, so Confluence tells them, and says what was removed in ' +
+        "counts only, never the text. An AI agent's change, a page replaced by a short note or by content from " +
+        'elsewhere, and a wiped page Edit Guard did not put back (automatic restore off, the restore limit reached, ' +
+        'or the page edited again first) always get a comment unless this is Never.',
+    );
+    expect(COMMENTS_HELP).not.toMatch(/[\u2014!]/);
   });
 });

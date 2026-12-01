@@ -3,7 +3,7 @@ import React, { useEffect, useState } from 'react';
 import { Inline, Label, LoadingButton, RadioGroup, SectionMessage, Stack, Text, Toggle, User } from '@forge/react';
 import type { CommentsSetting, SpaceSettings } from '../store/incidents';
 import type { SaveResult } from './resolvers';
-import { COMMENT_OPTIONS, SENSITIVITY_OPTIONS, when } from './copy';
+import { COMMENT_OPTIONS, COMMENTS_HELP, SENSITIVITY_OPTIONS, when } from './copy';
 
 const commentsOf = (value: string): CommentsSetting =>
   COMMENT_OPTIONS.find((o) => o.value === value)?.value ?? 'auto-restores';
@@ -84,9 +84,7 @@ export function SettingsForm({ settings, canEdit, saveLabel, saveNote, onSave, o
           onChange={(e) => setDraft({ ...draft, comments: commentsOf(e.target.value) })}
         />
         <Text size="small" color="color.text.subtle">
-          The comment mentions the person who made the edit, so Confluence tells them, and says what was removed in
-          counts only, never the text. An AI agent's change, a page replaced by a short note or by content from
-          elsewhere, and a page Edit Guard stopped restoring always get a comment unless this is Never.
+          {COMMENTS_HELP}
         </Text>
       </Stack>
       <Stack space="space.050">

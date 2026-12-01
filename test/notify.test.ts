@@ -228,3 +228,27 @@ describe('round 3: a wipe left in place because automatic restore is off (F2)', 
     expect(sharesCapComment(left)).toBe(false);
   });
 });
+
+describe('fix round 1: a wipe left in place because the page changed again before the restore', () => {
+  const changed = incident({ status: 'changed-since' });
+
+  it('says why it was not put back and where to compare, in counts only', () => {
+    expect(commentBody('changed', changed)).toBe(
+      `<p>Edit 12 by ${mention} emptied this page or removed most of it (92% of text, 2 tables, 1 heading). ` +
+        'Edit Guard did not put it back because the page changed again before Edit Guard could restore it. ' +
+        'Open Edit Guard on this page to compare the versions, and restore by hand if needed.</p>',
+    );
+    expect(commentBody('changed', changed)).not.toMatch(/SECRET|Escalation|[—!]/);
+    expect(commentBody('changed', incident({ editorId: '' }))).toMatch(/^<p>Edit 12 emptied this page /);
+  });
+
+  it('is always commented on, unless comments are off', () => {
+    expect(shouldComment('auto-restores', 'changed', changed)).toBe(true);
+    expect(shouldComment('all', 'changed', changed)).toBe(true);
+    expect(shouldComment('off', 'changed', changed)).toBe(false);
+  });
+
+  it('commentKind leaves it as it is', () => {
+    expect(commentKind('changed', changed, true)).toBe('changed');
+  });
+});
